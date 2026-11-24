@@ -651,6 +651,15 @@ double-install/double-index the same ZIMs (same `zim_dir` on disk, two writers).
 Run at most one `serve` per `zim_dir`, not just per database. The server logs a
 one-time startup warning about this.
 
+**Container restarts.** `docker stop` / `docker restart` clean up the
+per-`zim_dir` lock file (`<zim_dir>/.zimservice.lock`): SIGTERM is routed
+through the graceful-shutdown path, whose guard drop unlinks it. If a SIGKILL
+path (`docker kill`, OOM kill, crash) still leaves a stale file behind, the
+next start self-heals it: a recorded PID that reads "alive" in the *new*
+container's PID namespace is checked against the lock file's creation
+timestamp — a process that started *after* the file was written cannot be its
+holder, so the file is stolen and startup proceeds.
+
 ### Legacy databases / upgrades
 
 `serve` (and the other mutating subcommands) apply pending migrations from

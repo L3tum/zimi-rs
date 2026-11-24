@@ -373,6 +373,21 @@ fn spawn_advisory_lock_monitor(
 /// live PID still refuses, and the operator deletes the file manually as
 /// before.
 ///
+/// **Container-restart case (2026-11).** PIDs are *namespace-local*: after a
+/// container restart the probes above (`kill(pid, 0)`, `/proc/<pid>/comm`)
+/// describe the **new** container's process table, where the dead
+/// holder's small PID (e.g. 7) is often live again — frequently under the
+/// new zimservice's own process image (deterministic entrypoint → the same
+/// PID assignment), which would make a restarted container refuse to start
+/// on its *own* stale lock forever. The extra check
+/// (`holder_started_after_lock_file`) catches exactly this: a live
+/// "holder" that demonstrably started **after** the lock file's recorded
+/// creation timestamp cannot be its writer, so the lock is stolen. (The
+/// primary fix is on the shutdown side — `cmd_serve` now treats SIGTERM as
+/// a graceful-shutdown signal, so `docker stop` unlinks the lock file
+/// through the guard drop; this check self-heals the residue the SIGKILL
+/// paths — `docker kill`, OOM, crash, power loss — still leave behind.)
+///
 /// Returns the lock path on success (keep it for cleanup on guard drop).
 fn acquire_zim_dir_pid_lock(config: &Config) -> anyhow::Result<std::path::PathBuf> {
     let lock_path = config.zim_dir.join(".zimservice.lock");
@@ -388,32 +403,48 @@ fn acquire_zim_dir_pid_lock(config: &Config) -> anyhow::Result<std::path::PathBu
         let created_ts: Option<u64> = lines.next().and_then(|l| l.trim().parse().ok());
         if existing_pid != 0 && pid_is_alive(existing_pid) {
             if pid_lock_holder_is_zimservice(existing_pid) {
-                // Live zimservice process holds the lock — bail.
-                let age_note = match created_ts {
-                    Some(ts) => format!(" (lock created at unix {ts})"),
-                    None => String::new(),
-                };
-                anyhow::bail!(
-                    "another zimservice instance (PID {existing_pid}{age_note}) is \
-                     using this zim_dir ({}) — stopping. Stop the other \
-                     instance, or delete {} if it is stale.",
-                    config.zim_dir.display(),
+                // A live process named zimservice holds the PID — *unless*
+                // it demonstrably started after this lock file was created
+                // (the container-restart case in the fn doc): that process
+                // cannot be the file's writer, so steal instead of refusing.
+                match holder_started_after_lock_file(existing_pid, created_ts) {
+                    Some(note) => {
+                        tracing::info!(
+                            "stealing instance lock file {}: {note}",
+                            lock_path.display()
+                        );
+                    }
+                    None => {
+                        // Live zimservice process holds the lock — bail.
+                        let age_note = match created_ts {
+                            Some(ts) => format!(" (lock created at unix {ts})"),
+                            None => String::new(),
+                        };
+                        anyhow::bail!(
+                            "another zimservice instance (PID {existing_pid}{age_note}) is \
+                             using this zim_dir ({}) — stopping. Stop the other \
+                             instance, or delete {} if it is stale.",
+                            config.zim_dir.display(),
+                            lock_path.display()
+                        );
+                    }
+                }
+            } else {
+                // Live PID that is not a zimservice process: the kernel
+                // reused the crashed holder's PID — the lock is stale, steal
+                // it.
+                tracing::info!(
+                    "stealing instance lock file {}: recorded PID {existing_pid} \
+                     is alive but is not a zimservice process (PID reuse after \
+                     the holder crashed) — treating the lock as stale",
                     lock_path.display()
                 );
             }
-            // Live PID that is not a zimservice process: the kernel reused
-            // the crashed holder's PID — the lock is stale, steal it.
-            tracing::info!(
-                "stealing instance lock file {}: recorded PID {existing_pid} \
-                 is alive but is not a zimservice process (PID reuse after \
-                 the holder crashed) — treating the lock as stale",
-                lock_path.display()
-            );
         }
-        // Stale lock (dead PID, unreadable, or a reused PID) — steal it.
+        // Stale lock (dead PID, unreadable, or a re-used PID) — steal it.
         tracing::info!(
-            "removing stale instance lock file {} (PID {existing_pid} not \
-             alive or not a zimservice process)",
+            "removing stale instance lock file {} (holder PID {existing_pid} \
+             no longer owns it)",
             lock_path.display()
         );
         std::fs::remove_file(&lock_path)
@@ -468,6 +499,88 @@ fn pid_lock_holder_is_zimservice(pid: u32) -> bool {
         let _ = pid;
         true
     }
+}
+
+/// Wall-clock tolerance (seconds) when comparing the apparent lock
+/// holder's process start time against the lock file's recorded creation
+/// timestamp. Both readings come from the same host clock (the lock
+/// timestamp is wall-clock; the process start time is reconstructed from
+/// the same host's uptime), so the only skew source is an NTP adjustment
+/// between the two container runs — five seconds covers measurement error
+/// (sub-second) and typical slews without accepting an unrealistic
+/// "genuine holder whose start time is measured more than five seconds
+/// after the lock file" case (a genuine holder always started *before*
+/// writing the lock, so its true gap is ≤ 0).
+const HOLDER_START_TOLERANCE_SECS: u64 = 5;
+
+/// Container-restart detection for the S2 PID lock (2026-11): `Some(note)`
+/// when the process currently at `pid` demonstrably started **after**
+/// `created_ts` (this lock file's recorded creation timestamp). That is
+/// impossible for the file's actual writer — a process writes the lock
+/// *during* its own run, so a genuine holder always started before the
+/// file — and it is exactly the signature of the kernel re-using the dead
+/// holder's PID inside a *new* PID namespace (container restart): PIDs are
+/// namespace-local, so after a restart `kill(pid, 0)` and
+/// `/proc/<pid>/comm` probe the new container's process table, where the
+/// same small PID (e.g. 7) is often live again — under the new
+/// zimservice's own process image in the deterministic-entrypoint case.
+/// Without this check such a restart refuses startup forever: the process
+/// "holding" the lock is the starting instance itself.
+///
+/// Returns `None` (→ keep the historical refuse behavior) when either time
+/// cannot be established: non-Linux (no /proc), unreadable /proc entries,
+/// or a legacy one-line lock file without a creation timestamp.
+fn holder_started_after_lock_file(pid: u32, created_ts: Option<u64>) -> Option<String> {
+    let created_ts = created_ts?;
+    let start_unix = process_start_unix_time(pid)?;
+    (start_unix > created_ts + HOLDER_START_TOLERANCE_SECS).then(|| {
+        format!(
+            "recorded PID {pid} is alive (and named zimservice) but started \
+             at unix {start_unix} — after this lock file was created (unix \
+             {created_ts}): the PID was re-used inside a new PID namespace \
+             (container restart) and the original holder is gone"
+        )
+    })
+}
+
+/// Wall-clock unix-seconds start time of `pid`: `/proc/<pid>/stat` field 22
+/// (`starttime`, clock ticks after boot) converted with
+/// `sysconf(_SC_CLK_TCK)` and anchored to the boot time derived from
+/// `/proc/uptime` (`boot = now − uptime`). `None` on non-Linux or any
+/// unreadable/unparseable component — callers then fall back to the
+/// conservative (refuse) behavior.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // one narrow FFI probe: `sysconf(_SC_CLK_TCK)`
+fn process_start_unix_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `comm` (field 2) is parenthesized and may contain spaces or `)` —
+    // split after the *last* `)` so the following field numbering stays
+    // stable (field 3 `state` = index 0 below).
+    let after_comm = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[after_comm + 2..].split_whitespace().collect();
+    // Field 22 (`starttime`) = index 19 after `comm`.
+    let start_ticks: u64 = fields.get(19)?.parse().ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as i64;
+    if !(1..=u32::MAX as i64).contains(&hz) {
+        return None;
+    }
+    let uptime_s: f64 = std::fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    let boot_unix = now_unix - uptime_s;
+    Some((boot_unix + start_ticks as f64 / hz as f64).max(0.0) as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_start_unix_time(_pid: u32) -> Option<u64> {
+    None
 }
 
 /// Acquire the single-instance guards (advisory lock + PID lock). Returns `None`
@@ -756,6 +869,77 @@ mod tests {
             std::process::id().to_string(),
             "a live holder's lock file must not be stolen"
         );
+    }
+
+    /// (g) Container-restart scenario (2026-11): a lock file recording our
+    /// own live PID **plus** a creation timestamp from well before this
+    /// process started — the signature of the dead holder's PID being
+    /// re-used inside a new PID namespace (here simulated by "we are that
+    /// re-used PID"). Historically this exact case refused startup
+    /// forever (the live-holder refusal); now it must be stolen.
+    /// (The inverse — a live holder that started *before* the lock file —
+    /// still refuses: `pid_lock_live_own_pid_is_refused` uses a one-line
+    /// legacy file with no timestamp, which cannot prove reuse.)
+    /// Linux only — the start-time evidence reads /proc.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pid_lock_container_restart_reused_pid_is_stolen() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_zim_dir(dir.path());
+        let path = lock_file(dir.path());
+        let old_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 3600; // an hour "ago" — far beyond the tolerance
+        std::fs::write(&path, format!("{}\n{old_ts}", std::process::id())).unwrap();
+        let new_path = acquire_zim_dir_pid_lock(&config).unwrap();
+        assert_eq!(new_path, path);
+        assert_eq!(
+            std::fs::read_to_string(&new_path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap_or(""),
+            std::process::id().to_string(),
+            "a PID re-used after a container restart must not block startup"
+        );
+    }
+
+    /// (h) The start-time evidence itself: our own process's start time
+    /// must reconstruct to "recent past", and the reuse detector must fire
+    /// for a "lock created before us" timestamp, stay quiet for one
+    /// "created after us", and stay quiet for a legacy timestamp-less
+    /// file. Linux only — the evidence reads /proc.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn holder_started_after_lock_file_arms() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Sanity: our own start time reconstructs to the recent past.
+        let our_start =
+            process_start_unix_time(std::process::id()).expect("our own start time readable");
+        assert!(
+            our_start <= now && now - our_start <= 3600,
+            "our start time {our_start} must be in the recent past (now {now})"
+        );
+        // Lock created an hour before us → the process at our PID started
+        // after the file → reuse signature → Some.
+        assert!(
+            holder_started_after_lock_file(std::process::id(), Some(now - 3600)).is_some(),
+            "a process that started after the lock file was created is a re-used PID"
+        );
+        // Lock created in the "future" (i.e. after this process started) →
+        // consistent with a genuine holder → None.
+        assert!(
+            holder_started_after_lock_file(std::process::id(), Some(now + 3600)).is_none(),
+            "a process that started before the lock file may be the genuine holder"
+        );
+        // Legacy one-line file (no timestamp) → cannot prove reuse → None
+        // (the historical refuse behavior is preserved).
+        assert!(holder_started_after_lock_file(std::process::id(), None).is_none());
     }
 
     #[test]

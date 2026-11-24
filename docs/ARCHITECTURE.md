@@ -186,9 +186,18 @@ Enforcement (`src/startup/`):
    the process lifetime by `SingleInstanceGuard` (a pooled connection could be
    recycled and silently release the lock). `cmd_serve` refuses to start when
    the lock is already held.
-2. **Per-`zim_dir` PID lockfile.** `<zim_dir>/.zimservice.lock` records the
-   holder PID; a live holder blocks startup, a dead holder's stale file is
-   stolen, and the guard unlinks it on drop. The advisory lock is
+2. **Per-`zim_dir` PID lockfile.** `<zim_dir>/.zimservice.lock` records
+   the holder PID plus a creation timestamp; a live holder blocks startup,
+   a dead holder's stale file is stolen, and the guard unlinks it on drop.
+   The liveness check is namespace-aware (2026-11): PIDs are
+   container-namespace-local, so after a container restart the recorded
+   PID often reads "alive" in the *new* namespace — a live "holder" that
+   demonstrably started *after* the lock file's creation timestamp
+   (reconstructed from `/proc/<pid>/stat`'s start time) cannot be its
+   writer, so the file is stolen. Complementarily, `cmd_serve` treats
+   SIGTERM as a graceful-shutdown signal (Docker's stop signal), so
+   `docker stop`/`restart` ends with the guard drop that unlinks the file
+   instead of leaving residue behind. The advisory lock is
    per-database and cannot exclude a different-database deployment on the same
    disk, so the PID lock covers that case (a one-time startup warning
    documents the remaining risk).

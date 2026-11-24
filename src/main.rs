@@ -25,6 +25,46 @@ const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 /// H2: how often the supervisor polls the background tasks' `JoinHandle`s
 /// for an early death (panic or normal early return) before shutdown.
 const TASK_SUPERVISOR_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The SIGTERM branch of `cmd_serve`'s graceful-shutdown `select!`: resolves
+/// when the process receives SIGTERM — the stop signal Docker (and most
+/// container runtimes and init systems) send on `stop`/`restart`.
+///
+/// Why it exists (2026-11, container-restart lock-file bug): Rust's
+/// *default* action for SIGTERM is immediate termination **without
+/// unwinding**, so `docker stop` was killing the process before
+/// `SingleInstanceGuard`'s `Drop` ran — leaving `.zimservice.lock` behind
+/// on the persistent `zim_dir` volume for the next start. The PID recorded
+/// there then read "alive" inside the *new* container's PID namespace
+/// (PIDs are namespace-local, and the same small PID is often live again —
+/// under the new zimservice's own process image in the deterministic-
+/// entrypoint case), so the restarted instance refused to start on its
+/// *own* stale lock. This is the primary fix: with SIGTERM routed through
+/// the graceful-shutdown path, `docker stop` ends with the guard drop that
+/// unlinks the lock file. (`startup::guards` additionally self-heals the
+/// residue the SIGKILL paths — `docker kill`, OOM, crash, power loss —
+/// still leave behind; see `holder_started_after_lock_file`.)
+///
+/// On non-unix there is no SIGTERM: the future never resolves and the
+/// `select!` branch is inert.
+#[cfg(unix)]
+async fn terminated() {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut sigterm) => {
+            sigterm.recv().await;
+            tracing::info!("SIGTERM received — shutting down gracefully");
+        }
+        // Handler registration failed (practically impossible on unix):
+        // fall back to the historical behavior (branch never fires).
+        Err(_) => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminated() {
+    std::future::pending::<()>().await;
+}
+
 #[derive(Parser)]
 #[command(
     name = "zimservice",
@@ -298,8 +338,14 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
         .with_graceful_shutdown(async move {
             // H2: shut down on Ctrl-C **or** the supervisor's die flag
             // (a background task died — already logged by the supervisor).
+            // On unix also on SIGTERM — the signal `docker stop` / `docker
+            // restart` send (see `terminated`): without this branch the
+            // default SIGTERM action terminates the process without
+            // unwinding, skipping the guard drop that unlinks
+            // `.zimservice.lock`.
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
+                _ = terminated() => {}
                 _ = died_rx.wait_for(|died: &bool| *died) => {}
             }
         })
@@ -620,6 +666,41 @@ mod tests {
         for (_, handle) in &survivors {
             handle.abort(); // test cleanup — leave nothing pending
         }
+    }
+
+    // ── Container-restart fix: SIGTERM as a graceful-shutdown signal ──────
+
+    /// Regression (2026-11): `terminated()` must resolve on SIGTERM — the
+    /// signal `docker stop` sends — so `cmd_serve`'s graceful-shutdown path
+    /// (and with it the guard drop that unlinks `.zimservice.lock`) runs
+    /// instead of the default SIGTERM action (immediate termination without
+    /// unwinding). Unix only — on non-unix there is no SIGTERM and the
+    /// future is inert by design.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(unsafe_code)] // one narrow FFI call: SIGTERM to this process
+    async fn terminated_resolves_on_sigterm() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let resolved = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = resolved.clone();
+        let waiter = tokio::spawn(async move {
+            terminated().await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        // Handler registration happens synchronously inside
+        // `tokio::signal::unix::signal` (before `recv()`), so the spawned
+        // task installs it within moments; give it a beat, then send
+        // SIGTERM to this process. With the handler installed the test
+        // process *survives* the signal (without the fix this test would
+        // die with the default action).
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let rc = unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(rc, 0, "sending SIGTERM to ourselves must succeed");
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("terminated() must resolve after SIGTERM")
+            .expect("waiter task must not panic");
+        assert!(resolved.load(Ordering::SeqCst), "flag must be set");
     }
 
     // ── T9d: CLI parse tests ───────────────────────────────────────────────
