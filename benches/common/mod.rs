@@ -261,6 +261,10 @@ pub async fn build_state(pool: &Pool, settings: &SettingsCache) -> Result<AppSta
         degradation: DegradationTracker::default(),
         build_probe: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         index_building: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        // Benches never pull `/catalog`; the feed cache stays at its empty
+        // default (the handler would fetch on first use, which never happens
+        // in a bench).
+        feed_cache: std::sync::Arc::new(zimservice::torrent::opds::FeedCache::new()),
         // Benches never pull `/diagnostic` and never run the auto-embed
         // loop, so the snapshot stays at its "never probed" default
         // (`at_unix: 0`) — same contract as `startup::build_state`.

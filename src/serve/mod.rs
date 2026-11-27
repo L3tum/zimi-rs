@@ -136,10 +136,13 @@ pub fn build_router(state: AppState) -> Router {
             "/downloads/{id}",
             axum::routing::delete(handlers::cancel_download),
         )
+        // Catalog browser (OPDS feed + downloaded marking)
+        .route("/catalog", axum::routing::get(handlers::catalog_list))
         // Web UI
         .route("/", axum::routing::get(handlers::web_index))
         .route("/search.html", axum::routing::get(handlers::web_search))
         .route("/settings.html", axum::routing::get(handlers::web_settings))
+        .route("/catalog.html", axum::routing::get(handlers::web_catalog))
         .route("/style.css", axum::routing::get(handlers::web_style_css))
         .route("/common.js", axum::routing::get(handlers::web_common_js))
         .route("/index.js", axum::routing::get(handlers::web_index_js))
@@ -148,6 +151,7 @@ pub fn build_router(state: AppState) -> Router {
             "/settings.js",
             axum::routing::get(handlers::web_settings_js),
         )
+        .route("/catalog.js", axum::routing::get(handlers::web_catalog_js))
         // OpenAPI
         .route("/openapi.json", axum::routing::get(openapi::openapi_json))
         // Collections

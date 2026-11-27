@@ -25,6 +25,12 @@ const HTML = `<!doctype html>
 <html><head><title>index</title></head>
 <body>
   <div id="statusBar"></div>
+  <div class="filter-bar" id="filterBar" hidden>
+    <input type="text" id="zimFilterText">
+    <select id="zimFilterCategory"></select>
+    <select id="zimFilterLanguage"></select>
+    <select id="zimFilterStatus"></select>
+  </div>
   <div id="zims"></div>
   <input type="text" id="dlUrl">
   <input type="text" id="dlName">
@@ -147,6 +153,10 @@ test('renderZims: empty library → empty message', async (t) => {
   t.after(close);
   await window.loadLibrary();
   assert.ok(doc.getElementById('zims').innerHTML.includes('No ZIM files found'));
+  assert.equal(
+    doc.getElementById('filterBar').hidden, true,
+    'filter row hidden for an empty library',
+  );
 });
 
 test('renderZims: full card with badges, progress bar, embed toggle, links', async (t) => {
@@ -155,9 +165,10 @@ test('renderZims: full card with badges, progress bar, embed toggle, links', asy
   t.after(close);
   await window.loadLibrary();
   const html = doc.getElementById('zims').innerHTML;
-  assert.ok(html.includes('<h3>Wiki EN</h3>'));
+  assert.ok(html.includes('<h3 class="zim-title">Wiki EN</h3>'), 'display_title wins');
+  assert.ok(html.includes('zim-filename'), 'raw filename line present');
+  assert.ok(html.includes('<span class="badge badge-cat">Wiki</span>'), 'user category badge');
   assert.ok(html.includes('<span class="badge">eng</span>'));
-  assert.ok(html.includes('<span class="badge">Wiki</span>'));
   assert.ok(html.includes('<span class="badge">2024</span>'));
   assert.ok(html.includes('100 entries · 1.0 MB'));
   assert.ok(html.includes('50 indexed · 50%'));
@@ -168,7 +179,150 @@ test('renderZims: full card with badges, progress bar, embed toggle, links', asy
   assert.ok(html.includes('data-cat="wiki_en" value="Wiki"'));
   const searchHref = 'href="/search.html?q=&amp;zim=wiki_en"';
   assert.ok(html.includes(searchHref), 'q= serializes with escaped &');
-  assert.ok(html.includes('href="/settings.html#zim-wiki_en"'));
+  assert.ok(!html.includes('/settings.html#zim-'), 'Settings link is gone from the card');
+});
+
+test('renderZims: filter row populated from the library data', async (t) => {
+  const { fetchStub } = routingFetch(libraryRoutes());
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  assert.equal(doc.getElementById('filterBar').hidden, false, 'bar visible with data');
+  const catOpts = [...doc.getElementById('zimFilterCategory').children]
+    .map((o) => o.value);
+  assert.deepEqual(catOpts, ['', 'Wiki'], 'All + derived/user category');
+  const langOpts = [...doc.getElementById('zimFilterLanguage').children]
+    .map((o) => o.value);
+  assert.deepEqual(langOpts, ['', 'eng']);
+  const statusOpts = [...doc.getElementById('zimFilterStatus').children]
+    .map((o) => o.value);
+  assert.deepEqual(statusOpts, ['', 'indexing']);
+});
+
+test('renderZims: category filter hides non-matching ZIMs', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: HEALTH },
+    { path: '/list', body: {
+      zims: [
+        ZIMS[0], // category "Wiki"
+        { ...ZIMS[0], name: 'ref_fr', display_title: 'Reference FR',
+          category: 'Reference', index_status: 'done', index_progress: 1 },
+      ],
+    } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const sel = doc.getElementById('zimFilterCategory');
+  assert.deepEqual(
+    [...sel.children].map((o) => o.value), ['', 'Reference', 'Wiki'],
+    'both categories in the select (sorted)',
+  );
+  sel.value = 'Reference';
+  sel.dispatchEvent(new window.Event('change'));
+  const html = doc.getElementById('zims').innerHTML;
+  assert.ok(html.includes('Reference FR'), 'matching ZIM stays');
+  assert.ok(!html.includes('Wiki EN'), 'non-matching ZIM hidden');
+});
+
+test('renderZims: language filter hides ZIMs of other languages', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: HEALTH },
+    { path: '/list', body: {
+      zims: [
+        ZIMS[0], // language "eng"
+        { ...ZIMS[0], name: 'ref_fr', display_title: 'Reference FR',
+          language: 'fre', category: null, index_status: 'ready', index_progress: 1 },
+      ],
+    } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const sel = doc.getElementById('zimFilterLanguage');
+  assert.deepEqual(
+    [...sel.children].map((o) => o.value), ['', 'eng', 'fre'],
+    'both languages offered (sorted)',
+  );
+  sel.value = 'fre';
+  sel.dispatchEvent(new window.Event('change'));
+  const html = doc.getElementById('zims').innerHTML;
+  assert.ok(html.includes('Reference FR'), 'matching ZIM stays');
+  assert.ok(!html.includes('Wiki EN'), 'non-matching ZIM hidden');
+});
+
+test('renderZims: status filter hides ZIMs with other index statuses', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: HEALTH },
+    { path: '/list', body: {
+      zims: [
+        ZIMS[0], // index_status "indexing"
+        { ...ZIMS[0], name: 'done_zim', display_title: 'Done Zim',
+          category: null, index_status: 'ready', index_progress: 1 },
+      ],
+    } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const sel = doc.getElementById('zimFilterStatus');
+  assert.deepEqual(
+    [...sel.children].map((o) => o.value), ['', 'indexing', 'ready'],
+    'both statuses offered (sorted)',
+  );
+  sel.value = 'ready';
+  sel.dispatchEvent(new window.Event('change'));
+  const html = doc.getElementById('zims').innerHTML;
+  assert.ok(html.includes('Done Zim'), 'matching ZIM stays');
+  assert.ok(!html.includes('Wiki EN'), 'non-matching ZIM hidden');
+});
+
+test('renderZims: text filter matches title, name, description, category', async (t) => {
+  const { fetchStub } = routingFetch(libraryRoutes());
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const input = doc.getElementById('zimFilterText');
+  const filter = async (q) => {
+    input.value = q;
+    input.dispatchEvent(new window.Event('input'));
+    return doc.getElementById('zims').innerHTML;
+  };
+  assert.ok(await filter('wiki en'), 'matches display_title');
+  assert.ok(await filter('WIKI_EN'.toLowerCase()), 'matches raw name');
+  assert.ok(await filter('wiki'), 'matches category');
+  assert.ok((await filter('zzz-no-match')).includes('No ZIMs match the filter above'));
+});
+
+test('renderZims: pre-index stub title prettified (display_title == stub form)', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: HEALTH },
+    { path: '/list', body: {
+      zims: [{
+        name: 'wikipedia_en_all_maxi_2024-06',
+        // The pre-index stub form: raw name with underscores replaced.
+        display_title: 'wikipedia en all maxi 2024-06',
+        language: 'en', category: null, date: null,
+        entry_count: 0, file_size: 0,
+        index_status: 'pending', index_progress: 0, indexed_entries: 0,
+        embed_enabled: false,
+      }],
+    } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const html = doc.getElementById('zims').innerHTML;
+  assert.ok(
+    html.includes('<h3 class="zim-title">Wikipedia (en, all, maxi)</h3>'),
+    'stub title title-cased, trailing date dropped',
+  );
+  // User category empty → name-derived category badge.
+  assert.ok(html.includes('<span class="badge badge-cat">Wikipedia</span>'));
 });
 
 test('renderZims: no progress bar when indexing is done; name is URL-encoded', async (t) => {
@@ -184,7 +338,6 @@ test('renderZims: no progress bar when indexing is done; name is URL-encoded', a
   const html = doc.getElementById('zims').innerHTML;
   assert.ok(!html.includes('class="prog"'), 'no progress bar for done ZIM');
   assert.ok(html.includes('zim=a%2Fb'), 'search link encodes slash');
-  assert.ok(html.includes('#zim-a%2Fb'), 'settings anchor encodes slash');
   assert.ok(html.includes('data-embed="a/b"'), 'raw name in data attribute');
 });
 

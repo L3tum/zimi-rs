@@ -93,7 +93,8 @@ jobs:
         env:
           ZIMSERVICE_WEB_CHECK_STRICT: "1"
   # Real JS lint (eslint) of the embedded web UI: web/common.js + the
-  # per-page scripts (web/index.js, web/search.js, web/settings.js). Kept as
+  # per-page scripts (web/index.js, web/search.js, web/settings.js,
+  # web/catalog.js). Kept as
   # a separate job (not folded into `lint`) because it needs `npm install`
   # before `make web-lint`; it runs with ZIMSERVICE_WEB_CHECK_STRICT=1, so
   # any lint finding fails this job and therefore the PR — a full blocking
@@ -181,6 +182,17 @@ jobs:
           ZIM_DIR="$FIXTURE_DIR" \
           DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \
           ZIMSERVICE_REQUIRE_DB=1 target/release/zimservice index --zim tiny
+
+          # Point the catalog at nothing: the browser flow runs the real
+          # page, and GET /catalog would otherwise perform a REAL network
+          # fetch of the default Kiwix feed (opds.kiwix.com) inside the
+          # job — nondeterministic and slow. With an empty
+          # torrent.opds_url the page deterministically shows its
+          # "not configured" state. The defaults were seeded into the
+          # settings table by the list/index commands above, so this
+          # UPDATE always hits exactly one row.
+          psql "postgres://zimservice:zimservice@postgres:5432/zimservice" \
+            -c "UPDATE settings SET value = '' WHERE key = 'torrent.opds_url'"
 
           ZIM_DIR="$FIXTURE_DIR" \
           DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \

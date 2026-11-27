@@ -257,6 +257,7 @@ pub fn assemble_state(
                 at_unix: 0,
             },
         )),
+        feed_cache: Arc::new(zimservice::torrent::opds::FeedCache::new()),
         notify: None,
     }
 }

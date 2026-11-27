@@ -9,7 +9,9 @@
 use crate::db::Pool;
 use crate::error::{Error, Result};
 use crate::netguard::validate_download_url;
-use crate::torrent::opds::{check_updates, OpdsUpdate};
+use crate::torrent::opds::{
+    cache_entries_from_feed, entries_to_feed, fetch_catalog, find_updates, OpdsEntry, OpdsUpdate,
+};
 
 use super::DownloadPoller;
 
@@ -40,7 +42,25 @@ impl DownloadPoller {
         // per-hop validate + resolve + pin by `fetch_catalog` (SEC-1).
         let allow_private = p.allow_private_networks;
         validate_download_url(&url, allow_private)?;
-        let updates = check_updates(&self.settings, &url, &self.zims).await?;
+        // Shared feed cache (2026-11 review, Arch m1 / Perf m3): the
+        // `GET /catalog` browser and this auto-update check consume the
+        // SAME multi-MB feed — reuse a fresh cached view (either side's
+        // fetch) instead of fetching twice; publish the feed when WE are
+        // the side that fetched. Worst-case feed staleness for the check
+        // becomes the shared one-hour TTL when the browser populated the
+        // cache just before a check cycle — accepted for a feed that
+        // changes on the scale of days (PLAN.md review decisions).
+        let feed: Vec<OpdsEntry> = match self.feed_cache.fresh(&url) {
+            Some((cached, _)) => entries_to_feed(&cached),
+            None => {
+                let fetched = fetch_catalog(&self.settings, &url).await?;
+                self.feed_cache
+                    .store(&url, cache_entries_from_feed(&fetched));
+                fetched
+            }
+        };
+        let local = self.zims.list_name_dates();
+        let updates = find_updates(&feed, &local);
         queue_opds_updates(&self.db, &updates).await
     }
 }
@@ -186,6 +206,7 @@ mod tests {
             pool,
             settings,
             zims,
+            std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
             None,
             String::new(),

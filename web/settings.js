@@ -3,11 +3,6 @@
 // ── Magic constants (timing) ─────────────────────────────────────
 // How long the save-bar success/error message lingers before clearing (ms).
 const SAVE_MESSAGE_CLEAR_MS = 6000;
-// How long a ZIM row's flash highlight stays on after scrolling to it (ms).
-const ZIM_FLASH_DURATION_MS = 1600;
-// Delay before flashing the row targeted by a #zim-<name> anchor (ms), so the
-// layout settles first.
-const ANCHOR_FLASH_DELAY_MS = 60;
 
 // Field metadata: label, description, input type. `int`/`float`/`password`/
 // `select` default to text. `config_only` settings render disabled with a 🔒
@@ -201,7 +196,6 @@ async function load() {
     for (const [key, info] of Object.entries(fields))
       originals[`${cat}.${key}`] = info.value;
   render();
-  loadZimRows();
 }
 
 function inputFor(fullKey, info) {
@@ -347,97 +341,6 @@ async function saveAll() {
   }
 }
 
-// ── Per-ZIM section ────────────────────────────────────────────────────
-// Per-page parts of the shared zimControls() markup (see web/common.js).
-const ZIM_ROW_CONTROLS = {
-  toggleTitle: 'Embedding for this ZIM',
-  embedAttr: 'zembed',
-  catAttr: 'zcat',
-  msgClass: 'zmsg',
-  msgAttr: 'zmsg',
-  msgText: 'saved ✓',
-};
-let zimsData = [];
-let zimTimers = {};
-
-async function loadZimRows() {
-  const wrap = document.getElementById('zimRows');
-  try {
-    const data = await apiJson('/list');
-    zimsData = data.zims || [];
-  } catch (e) {
-    wrap.innerHTML = `<div class="sub">Could not load ZIM list: ${esc(e.message)}</div>`;
-    return;
-  }
-  if (!zimsData.length) {
-    wrap.innerHTML = '<div class="sub">No ZIMs in the library.</div>';
-    return;
-  }
-  wrap.innerHTML = zimsData.map(z => `
-    <div class="zim-row" id="zim-${encodeURIComponent(z.name)}">
-      <span class="zname" title="${esc(z.name)}">${esc(z.display_title)}</span>
-      ${zimControls(z, ZIM_ROW_CONTROLS)}
-    </div>
-  `).join('');
-  handleAnchor();
-}
-
-function flashZim(name) {
-  // Row ids are built from encodeURIComponent(z.name) at render time (the
-  // index page's Settings links use #zim-${encodeURIComponent(...)}, decoded
-  // by handleAnchor), so the lookup must use the same construction.
-  const row = document.getElementById('zim-' + encodeURIComponent(name));
-  if (!row) return;
-  row.classList.add('flash');
-  row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  setTimeout(() => row.classList.remove('flash'), ZIM_FLASH_DURATION_MS);
-}
-function handleAnchor() {
-  if (!location.hash) return;
-  const name = location.hash.slice(1);
-  if (name.startsWith('zim-')) {
-    setTimeout(() => flashZim(decodeURIComponent(name.slice(4))), ANCHOR_FLASH_DELAY_MS);
-  }
-}
-
-async function putZim(name, patch) {
-  await apiJson(`/settings/zim/${encodeURIComponent(name)}`, {
-    method: 'PUT',
-    body: JSON.stringify(patch),
-  });
-  const msg = document.querySelector(`[data-zmsg="${CSS.escape(name)}"]`);
-  if (msg) { msg.style.opacity = 1; setTimeout(() => msg.style.opacity = 0, SAVED_MARKER_FADE_MS); }
-}
-
-document.getElementById('zimRows').addEventListener('change', async (e) => {
-  const name = e.target.dataset.zembed;
-  if (!name) return;
-  try {
-    await putZim(name, { embed_enabled: e.target.checked });
-    const z = zimsData.find(x => x.name === name);
-    if (z) z.embed_enabled = e.target.checked;
-    toast(`Embedding ${e.target.checked ? 'enabled' : 'disabled'} for ${name}`);
-  } catch (err) {
-    toast('Save failed: ' + err.message, false);
-    e.target.checked = !e.target.checked;
-  }
-});
-
-document.getElementById('zimRows').addEventListener('input', (e) => {
-  const name = e.target.dataset.zcat;
-  if (!name) return;
-  clearTimeout(zimTimers[name]);
-  zimTimers[name] = setTimeout(async () => {
-    const z = zimsData.find(x => x.name === name);
-    const val = e.target.value.trim();
-    if (!z || val === (z.category || '')) return;
-    try {
-      await putZim(name, { category: val || null });
-      z.category = val || null;
-    } catch (err) { toast('Category save failed: ' + err.message, false); }
-  }, CATEGORY_SAVE_DEBOUNCE_MS);
-});
-
 // No inline handlers: the save button is static, the show/hide password
 // buttons are re-rendered by render(), so delegate.
 document.getElementById('save').addEventListener('click', saveAll);
@@ -450,4 +353,3 @@ load().catch(e => {
   const msg = `<div class="sub">Failed to load settings: ${esc(e.message)}</div>`;
   document.getElementById('sections').innerHTML = msg;
 });
-window.addEventListener('hashchange', handleAnchor);

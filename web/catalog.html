@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Catalog — zimservice</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%2358a6ff'/%3E%3Ctext x='50' y='70' font-size='62' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'%3EZ%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<style>
+.container { max-width: 1100px; margin: 0 auto; padding: 24px; }
+h1 { font-size: 24px; margin-bottom: 8px; }
+.status-bar { font-size: 13px; color: var(--muted); margin-bottom: 16px; }
+.filters { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+.filters label { font-size: 12px; color: var(--muted); }
+.filters input[type=text] { width: 280px; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: #0d1117; color: var(--fg); font-size: 13px; }
+.filters input:focus { outline: none; border-color: var(--accent); }
+.filters select { padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--card); color: var(--fg); font-size: 13px; }
+.filters .count { font-size: 12px; color: var(--muted); margin-left: auto; }
+table.cat { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.cat th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); padding: 8px 12px; border-bottom: 1px solid var(--border); }
+table.cat td { padding: 10px 12px; border-bottom: 1px solid #21262d; vertical-align: middle; }
+table.cat tr:last-child td { border-bottom: none; }
+table.cat tbody tr:hover { background: rgba(88,166,255,.04); }
+.t-title { font-weight: 600; color: var(--fg); }
+.t-title .cat-chip { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 10px; font-size: 10px; font-weight: 500; background: #21262d; border: 1px solid var(--border); color: var(--muted); vertical-align: 1px; }
+.t-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); margin-top: 3px; word-break: break-all; }
+.t-updated { color: var(--muted); white-space: nowrap; font-size: 12px; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.badge-lang { background: #21262d; color: var(--muted); }
+.badge-downloaded { background: #1a3a2a; color: var(--green); }
+.badge-available { background: #21262d; color: var(--muted); }
+.badge-queued { background: #3d2e00; color: var(--yellow); }
+.btn { display: inline-block; padding: 5px 12px; border-radius: 6px; font-size: 12px; cursor: pointer; border: 1px solid var(--border); background: var(--card); color: var(--fg); text-decoration: none; white-space: nowrap; }
+.btn:hover { border-color: var(--accent); }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.btn-primary { background: #238636; border-color: #2ea043; color: white; }
+.btn-primary:hover:not(:disabled) { background: #2ea043; }
+.empty { color: var(--muted); font-size: 13px; padding: 24px 0; text-align: center; }
+.empty a { color: var(--accent); }
+.more-wrap { display: flex; justify-content: center; padding: 12px 0; }
+.cat-footer { font-size: 12px; color: var(--muted); margin-top: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<nav class="nav">
+  <span class="brand">zimservice</span>
+  <a href="/">Library</a>
+  <a href="/search.html">Search</a>
+  <a href="/catalog.html" class="active">Catalog</a>
+  <a href="/settings.html">Settings</a>
+</nav>
+<div class="container">
+  <h1>Catalog</h1>
+  <div class="status-bar" id="statusBar">Loading catalog…</div>
+  <div class="filters" id="filtersBar" hidden>
+    <input type="text" id="q" aria-label="Filter catalog entries by title or name" placeholder="Filter by title or name…" autocomplete="off">
+    <select id="catFilter" aria-label="Filter by category"></select>
+    <select id="langFilter" aria-label="Filter by language"></select>
+    <select id="availFilter" aria-label="Filter by download state">
+      <option value="">All</option>
+      <option value="not">Not downloaded</option>
+      <option value="yes">Downloaded</option>
+    </select>
+    <span class="count" id="count"></span>
+  </div>
+  <table class="cat" id="catTable" hidden>
+    <thead>
+      <tr><th>Title</th><th>Updated</th><th>Status</th><th></th></tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div class="more-wrap" id="moreWrap" hidden>
+    <button class="btn" id="moreBtn">Show more</button>
+  </div>
+  <div class="cat-footer" id="catFooter" hidden></div>
+  <div class="empty" id="emptyBox" hidden></div>
+  <div class="empty" id="notConfigured" hidden>
+    No catalog URL configured — set <code>torrent.opds_url</code> in
+    <a href="/settings.html">Settings</a> (the Kiwix catalog is
+    <code>https://opds.kiwix.com/opds_catalog</code>).
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script src="/common.js"></script>
+<script src="/catalog.js"></script>
+</body>
+</html>

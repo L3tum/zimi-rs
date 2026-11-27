@@ -1283,6 +1283,11 @@ mod tests {
             KEY_GENERAL_ZIM_DIR.into(),
             serde_json::json!("/srv/private/zims"),
         );
+        // A private LAN mirror feed (the case the flag exists for):
+        values.insert(
+            KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!("http://192.168.1.7:8080/mirrors/opds"),
+        );
         let cache = SettingsCache::new_with_map(dead_pool(), values, HashMap::new());
 
         // Unauthenticated: topology values are replaced, everything else kept.
@@ -1291,11 +1296,13 @@ mod tests {
         assert_eq!(g["torrent"]["username"]["value"], "[redacted]");
         assert_eq!(g["embedding"]["endpoint"]["value"], "[redacted]");
         assert_eq!(g["general"]["zim_dir"]["value"], "[redacted]");
+        assert_eq!(g["torrent"]["opds_url"]["value"], "[redacted]");
         let dumped = g.to_string();
         assert!(!dumped.contains("10.0.0.5"));
         assert!(!dumped.contains("10.0.0.6"));
         assert!(!dumped.contains("qbit-admin"));
         assert!(!dumped.contains("/srv/private/zims"));
+        assert!(!dumped.contains("192.168.1.7"));
 
         // Authenticated: full values.
         let g2 = cache.all_grouped_for(true);
@@ -1306,6 +1313,10 @@ mod tests {
             "http://10.0.0.6:8000/embed"
         );
         assert_eq!(g2["general"]["zim_dir"]["value"], "/srv/private/zims");
+        assert_eq!(
+            g2["torrent"]["opds_url"]["value"],
+            "http://192.168.1.7:8080/mirrors/opds"
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@
 // through settings.js's saveAll().
 //
 // The top-level load() fires at script boot, so every test's routes must
-// include /settings (and /list for the per-ZIM section).
+// include /settings.
 //
 // Run: node --test tests/web/settings.test.mjs   (or: make web-test)
 
@@ -21,16 +21,12 @@ import assert from 'node:assert/strict';
 import { bootScripts, tick } from './jsdom.mjs';
 
 // Minimal skeleton of web/settings.html: everything settings.js touches by
-// id (sections, zimRows, save, msg) plus the #toast element used by the
-// shared toast() helper in common.js.
+// id (sections, save, msg) plus the #toast element used by the shared
+// toast() helper in common.js.
 const HTML = `<!doctype html>
 <html><head><title>settings</title></head>
 <body>
   <div id="sections"><div class="sub">Loading…</div></div>
-  <div class="section">
-    <h2>Per-ZIM</h2>
-    <div id="zimRows"><div class="sub">Loading…</div></div>
-  </div>
   <div class="save-bar">
     <button class="save-btn" id="save" disabled>Save</button>
     <div class="msg" id="msg"></div>
@@ -44,13 +40,10 @@ const NO_FETCH = () => {
 };
 
 /**
- * Boot common.js + settings.js in a fresh jsdom window. `hash` is appended to
- * http://localhost/settings.html (include the "#") to exercise the
- * #zim-<name> anchor-flash path. `close` MUST be registered with `t.after`
- * (an open window hangs the run).
+ * Boot common.js + settings.js in a fresh jsdom window. `close` MUST be
+ * registered with `t.after` (an open window hangs the run).
  */
-function loadSettings({ fetch: fetchFn, prompt, hash = '' } = {}) {
-  const scrollCalls = [];
+function loadSettings({ fetch: fetchFn, prompt } = {}) {
   const { window, doc, errors, timers } = bootScripts(
     HTML,
     ['common.js', 'settings.js'],
@@ -58,16 +51,11 @@ function loadSettings({ fetch: fetchFn, prompt, hash = '' } = {}) {
       fetchHandler: fetchFn ?? NO_FETCH,
       promptHandler: prompt,
       timers: true,
-      url: `http://localhost/settings.html${hash}`,
-      beforeParse: (w) => {
-        // jsdom has no scrollIntoView implementation (it would log
-        // "not implemented"); record the calls the anchor-flash makes.
-        w.Element.prototype.scrollIntoView = function () { scrollCalls.push(this); };
-      },
+      url: 'http://localhost/settings.html',
     },
   );
   assert.deepEqual(errors, [], errors.map((e) => e.message).join('; '));
-  return { window, doc, timers, scrollCalls, close: () => window.close() };
+  return { window, doc, timers, close: () => window.close() };
 }
 
 // Stubbed fetch that routes by URL path (last match wins) and records every
@@ -127,14 +115,11 @@ const SETTINGS_SAVED = {
   search: { ...SETTINGS.search, default_limit: { value: 25 } },
 };
 
-const listRoute = { path: '/list', body: { zims: [] } };
 const settingsRoutes = (extra = []) => [
   { path: '/settings', body: SETTINGS },
-  listRoute,
   ...extra,
 ];
 
-const ZIMS = [{ name: 'wiki_en', display_title: 'Wiki EN', embed_enabled: true, category: 'Wiki' }];
 
 // ── load / render / inputFor ────────────────────────────────────────────
 
@@ -149,8 +134,6 @@ test('load: renders sections in CAT_ORDER with unknown category last', async (t)
   assert.ok(pos('Search') < pos('Torrent (qBittorrent)'), 'Search before Torrent');
   assert.ok(pos('Torrent (qBittorrent)') < pos('Access'), 'Torrent before Access');
   assert.ok(pos('Access') < pos('<h2>extra_cat</h2>'), 'unknown category appended last');
-  // load() also fetches the ZIM list for the per-ZIM section.
-  assert.ok(doc.getElementById('zimRows').innerHTML.includes('No ZIMs in the library.'));
 });
 
 test('inputFor: zim_dir renders label, desc, disabled text input (no restart tag)', async (t) => {
@@ -363,7 +346,6 @@ test('saveAll: PUTs only changed keys, shows success, reloads, re-enables button
   let saved = false;
   const ok = (body) => ({ status: 200, ok: true, json: async () => body });
   const { fetchStub, calls } = routingFetch([
-    listRoute,
     {
       path: '/settings',
       body: ({ opts }) => {
@@ -413,7 +395,6 @@ test('saveAll: PUTs only changed keys, shows success, reloads, re-enables button
 test('saveAll: per-field errors from the server → error message', async (t) => {
   const ok = (body) => ({ status: 200, ok: true, json: async () => body });
   const { fetchStub } = routingFetch([
-    listRoute,
     {
       path: '/settings',
       body: ({ opts }) => {
@@ -442,7 +423,6 @@ test('saveAll: 401 → prompt → one retry with Bearer token → saved', async 
   let saved = false;
   const ok = (body) => ({ status: 200, ok: true, json: async () => body });
   const { fetchStub, calls } = routingFetch([
-    listRoute,
     {
       path: '/settings',
       body: ({ opts }) => {
@@ -486,7 +466,6 @@ test('saveAll: 401 → prompt → one retry with Bearer token → saved', async 
 test('saveAll: 401 with cancelled prompt → no retry, error shown', async (t) => {
   let putCalls = 0;
   const { fetchStub } = routingFetch([
-    listRoute,
     {
       path: '/settings',
       body: ({ opts }) => {
@@ -515,7 +494,6 @@ test('saveAll: 403 → no auth retry at all, error shown', async (t) => {
   let prompts = 0;
   let putCalls = 0;
   const { fetchStub } = routingFetch([
-    listRoute,
     {
       path: '/settings',
       body: ({ opts }) => {
@@ -546,7 +524,6 @@ test('saveAll: 403 → no auth retry at all, error shown', async (t) => {
 
 test('saveAll: network error → "Error: <msg>" message', async (t) => {
   const { fetchStub } = routingFetch([
-    listRoute,
     {
       path: '/settings',
       body: ({ opts }) => {
@@ -597,144 +574,4 @@ test('sections click: delegated .show-pass toggles the sibling input', async (t)
   doc.getElementById('sections').appendChild(plain);
   plain.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
   assert.equal(inp.type, 'text', 'unchanged');
-});
-
-// ── Per-ZIM rows ────────────────────────────────────────────────────────
-
-test('loadZimRows: renders one row per ZIM with embed + category controls', async (t) => {
-  const { fetchStub } = routingFetch([
-    { path: '/settings', body: SETTINGS },
-    { path: '/list', body: { zims: ZIMS } },
-  ]);
-  const { doc, close } = loadSettings({ fetch: fetchStub });
-  t.after(close);
-  await tick();
-  const row = doc.getElementById('zim-wiki_en');
-  assert.ok(row, 'row id built from the ZIM name');
-  assert.equal(row.querySelector('[data-zembed="wiki_en"]').checked, true);
-  assert.equal(row.querySelector('[data-zcat="wiki_en"]').value, 'Wiki');
-});
-
-test('loadZimRows: /list failure → error sub-message', async (t) => {
-  const { fetchStub } = routingFetch([
-    { path: '/settings', body: SETTINGS },
-    { path: '/list', body: () => { throw new Error('nope <x>'); } },
-  ]);
-  const { doc, close } = loadSettings({ fetch: fetchStub });
-  t.after(close);
-  await tick();
-  const sub = doc.querySelector('#zimRows .sub');
-  assert.equal(sub.textContent, 'Could not load ZIM list: nope <x>');
-});
-
-test('zim embed toggle: change → PUT embed_enabled + toast', async (t) => {
-  const { fetchStub, calls } = routingFetch([
-    { path: '/settings', body: SETTINGS },
-    { path: '/list', body: { zims: ZIMS } },
-    { path: '/settings/zim/wiki_en', body: {} },
-  ]);
-  const { window, doc, close } = loadSettings({ fetch: fetchStub });
-  t.after(close);
-  await tick();
-  const cb = doc.querySelector('[data-zembed="wiki_en"]');
-  cb.checked = false;
-  cb.dispatchEvent(new window.Event('change', { bubbles: true }));
-  await tick();
-  const put = calls.find((c) => c.url === '/settings/zim/wiki_en');
-  assert.equal(put.opts.method, 'PUT');
-  assert.deepEqual(JSON.parse(put.opts.body), { embed_enabled: false });
-  assert.equal(doc.getElementById('toast').textContent, 'Embedding disabled for wiki_en');
-});
-
-test('zim embed toggle: API failure → error toast + checkbox reverted', async (t) => {
-  const { fetchStub } = routingFetch([
-    { path: '/settings', body: SETTINGS },
-    { path: '/list', body: { zims: ZIMS } },
-    { path: '/settings/zim/wiki_en', body: () => { throw new Error('denied'); } },
-  ]);
-  const { window, doc, close } = loadSettings({ fetch: fetchStub });
-  t.after(close);
-  await tick();
-  const cb = doc.querySelector('[data-zembed="wiki_en"]');
-  cb.checked = false;
-  cb.dispatchEvent(new window.Event('change', { bubbles: true }));
-  await tick();
-  assert.equal(cb.checked, true, 'checkbox reverted');
-  const toastEl = doc.getElementById('toast');
-  assert.equal(toastEl.textContent, 'Save failed: denied');
-  assert.ok(toastEl.className.includes('err'));
-});
-
-test('zim category: debounced PUT {category}; unchanged value → no request', async (t) => {
-  const { fetchStub, calls } = routingFetch([
-    { path: '/settings', body: SETTINGS },
-    { path: '/list', body: { zims: ZIMS } },
-    { path: '/settings/zim/wiki_en', body: {} },
-  ]);
-  const { window, doc, timers, close } = loadSettings({ fetch: fetchStub });
-  t.after(close);
-  await tick();
-  const cat = doc.querySelector('[data-zcat="wiki_en"]');
-  // Unchanged ("Wiki") → no PUT even after the debounce window.
-  cat.value = 'Wiki';
-  cat.dispatchEvent(new window.Event('input', { bubbles: true }));
-  await timers.flush(1000);
-  assert.equal(
-    calls.filter((c) => c.url.startsWith('/settings/zim/')).length, 0, 'unchanged is a no-op',
-  );
-  // Changed → PUT after 800ms.
-  cat.value = '  Reference  ';
-  cat.dispatchEvent(new window.Event('input', { bubbles: true }));
-  await timers.flush(800);
-  const put = calls.find((c) => c.url === '/settings/zim/wiki_en');
-  assert.deepEqual(JSON.parse(put.opts.body), { category: 'Reference' }, 'trimmed');
-});
-
-test('zim category: PUT failure → error toast, no crash', async (t) => {
-  const { fetchStub } = routingFetch([
-    { path: '/settings', body: SETTINGS },
-    { path: '/list', body: { zims: ZIMS } },
-    { path: '/settings/zim/wiki_en', body: () => { throw new Error('locked'); } },
-  ]);
-  const { window, doc, timers, close } = loadSettings({ fetch: fetchStub });
-  t.after(close);
-  await tick();
-  const cat = doc.querySelector('[data-zcat="wiki_en"]');
-  cat.value = 'Nope';
-  cat.dispatchEvent(new window.Event('input', { bubbles: true }));
-  await timers.flush(800);
-  assert.equal(doc.getElementById('toast').textContent, 'Category save failed: locked');
-});
-
-// ── Anchor flash (#zim-<name>) ──────────────────────────────────────────
-
-test('anchor #zim-<name>: flashes the row, then removes the flash class', async (t) => {
-  const { fetchStub } = routingFetch([
-    { path: '/settings', body: SETTINGS },
-    { path: '/list', body: { zims: ZIMS } },
-  ]);
-  const hash = '#zim-wiki_en';
-  const { doc, timers, scrollCalls, close } = loadSettings({ fetch: fetchStub, hash });
-  t.after(close);
-  await tick();
-  const row = doc.getElementById('zim-wiki_en');
-  assert.equal(row.classList.contains('flash'), false, 'flash is applied on the 60ms timer');
-  await timers.flush(100);
-  assert.equal(row.classList.contains('flash'), true);
-  assert.equal(scrollCalls.length, 1, 'row scrolled into view');
-  assert.equal(scrollCalls[0], row);
-  await timers.flush(2000);
-  assert.equal(row.classList.contains('flash'), false, 'flash cleared after 1600ms');
-});
-
-test('anchor without #zim- prefix is ignored', async (t) => {
-  const { fetchStub } = routingFetch([
-    { path: '/settings', body: SETTINGS },
-    { path: '/list', body: { zims: ZIMS } },
-  ]);
-  const { doc, timers, close } = loadSettings({ fetch: fetchStub, hash: '#general' });
-  t.after(close);
-  await tick();
-  await timers.flush(1000);
-  assert.equal(doc.getElementById('zim-wiki_en').classList.contains('flash'), false);
 });

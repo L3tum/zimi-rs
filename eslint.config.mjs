@@ -1,7 +1,8 @@
 // Flat config (eslint v9). Scope:
 //   1. The embedded web UI: web/common.js plus the per-page scripts
-//      (web/index.js, web/search.js, web/settings.js). These are classic
-//      browser scripts (no import/export) → sourceType: 'script'.
+//      (web/index.js, web/search.js, web/settings.js, web/catalog.js).
+//      These are classic browser scripts (no import/export) →
+//      sourceType: 'script'.
 //   2. The web-UI test suite: tests/web/**/*.mjs. These are ESM + node:test
 //      modules → sourceType: 'module' with the node globals.
 //   3. The CSS check script: web/check-css.mjs — a node CLI (ESM) that
@@ -25,6 +26,10 @@ const commonJsGlobals = {
   snippetHtml: 'readonly',
   toast: 'readonly',
   zimControls: 'readonly',
+  deriveCategory: 'readonly',
+  deriveLanguage: 'readonly',
+  effectiveCategory: 'readonly',
+  stubTitle: 'readonly',
   CATEGORY_SAVE_DEBOUNCE_MS: 'readonly',
   SAVED_MARKER_FADE_MS: 'readonly',
 };
@@ -41,7 +46,7 @@ export default [
     },
   },
   {
-    files: ['web/index.js', 'web/search.js', 'web/settings.js'],
+    files: ['web/index.js', 'web/search.js', 'web/settings.js', 'web/catalog.js'],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: 'script',

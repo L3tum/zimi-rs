@@ -100,7 +100,7 @@ pub fn raw_content_security_headers(content_type: &str) -> Vec<(header::HeaderNa
 const ASSET_STAMP: &str = concat!("?v=", env!("CARGO_PKG_VERSION"));
 
 /// Rewrite the known embedded asset URLs in a page to carry [`ASSET_STAMP`]
-/// (see cache-busting above). The four `src="…"` script references and the
+/// (see cache-busting above). The five `src="…"` script references and the
 /// shared stylesheet's `href="/style.css"` are touched; everything else passes
 /// through untouched. The raw `web/*.html` files stay unstamped — the stamping
 /// happens only at serve time.
@@ -111,7 +111,13 @@ const ASSET_STAMP: &str = concat!("?v=", env!("CARGO_PKG_VERSION"));
 /// force-initialized at serve startup by [`prime_stamped_pages`]; this
 /// rewrite runs exactly once per page for the life of the process.
 fn stamp_assets(page: &str) -> String {
-    const ASSETS: [&str; 4] = ["/common.js", "/index.js", "/search.js", "/settings.js"];
+    const ASSETS: [&str; 5] = [
+        "/common.js",
+        "/index.js",
+        "/search.js",
+        "/settings.js",
+        "/catalog.js",
+    ];
     let mut out = page.to_string();
     let mut stamped = 0usize;
     for asset in ASSETS {
@@ -149,6 +155,7 @@ fn stamp_assets(page: &str) -> String {
 const INDEX_PAGE: &str = include_str!("../../../web/index.html");
 const SEARCH_PAGE: &str = include_str!("../../../web/search.html");
 const SETTINGS_PAGE: &str = include_str!("../../../web/settings.html");
+const CATALOG_PAGE: &str = include_str!("../../../web/catalog.html");
 
 /// Stamped body of the index page (see [`prime_stamped_pages`]).
 static INDEX_STAMPED: std::sync::LazyLock<String> =
@@ -162,7 +169,11 @@ static SEARCH_STAMPED: std::sync::LazyLock<String> =
 static SETTINGS_STAMPED: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| stamp_assets(SETTINGS_PAGE));
 
-/// Force-initialize the three stamped-page statics above (each a
+/// Stamped body of the catalog page (see [`prime_stamped_pages`]).
+static CATALOG_STAMPED: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| stamp_assets(CATALOG_PAGE));
+
+/// Force-initialize the four stamped-page statics above (each a
 /// [`std::sync::LazyLock`] over [`stamp_assets`]). Called once at router
 /// build (serve startup) so a malformed asset page trips the `stamp_assets`
 /// assert AT BOOT (fail-fast, loud) instead of panicking in the LazyLock
@@ -171,7 +182,12 @@ static SETTINGS_STAMPED: std::sync::LazyLock<String> =
 /// later request to that page fail too. Idempotent: LazyLock's
 /// `get_or_init` is safe to call repeatedly.
 pub(crate) fn prime_stamped_pages() {
-    let _ = (&*INDEX_STAMPED, &*SEARCH_STAMPED, &*SETTINGS_STAMPED);
+    let _ = (
+        &*INDEX_STAMPED,
+        &*SEARCH_STAMPED,
+        &*SETTINGS_STAMPED,
+        &*CATALOG_STAMPED,
+    );
 }
 
 /// Build a `text/html` response for an embedded page carrying the SEC L3
@@ -239,6 +255,14 @@ pub async fn web_settings() -> Response {
     web_html_response(&SETTINGS_STAMPED)
 }
 
+/// Serve the embedded web UI catalog page (`web/catalog.html`).
+///
+/// Body: the module-level `CATALOG_STAMPED` static (see
+/// `prime_stamped_pages` for the boot-time initialization rationale).
+pub async fn web_catalog() -> Response {
+    web_html_response(&CATALOG_STAMPED)
+}
+
 /// Serve the embedded shared UI stylesheet (`web/style.css`). Mirrors the
 /// embedded JS files: SEC L3 security headers + immutable caching (the
 /// `?v=` stamp applied by `stamp_assets` to each page's `<link>` busts
@@ -287,6 +311,14 @@ pub async fn web_settings_js() -> Response {
     )
 }
 
+/// Serve the embedded web UI catalog script (`web/catalog.js`).
+pub async fn web_catalog_js() -> Response {
+    web_asset_response(
+        "application/javascript",
+        include_str!("../../../web/catalog.js"),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -304,11 +336,18 @@ mod tests {
             (include_str!("../../../web/index.html"), 3), // style.css, common.js, index.js
             (include_str!("../../../web/search.html"), 3), // style.css, common.js, search.js
             (include_str!("../../../web/settings.html"), 3), // style.css, common.js, settings.js
+            (include_str!("../../../web/catalog.html"), 3), // style.css, common.js, catalog.js
         ];
         for (page, expected_refs) in cases {
             let stamped = stamp_assets(page);
             // No plain (unstamped) reference may survive stamping.
-            for asset in ["/common.js", "/index.js", "/search.js", "/settings.js"] {
+            for asset in [
+                "/common.js",
+                "/index.js",
+                "/search.js",
+                "/settings.js",
+                "/catalog.js",
+            ] {
                 assert!(
                     !stamped.contains(&format!("src=\"{asset}\"")),
                     "page still contains unstamped reference {asset:?}"
@@ -395,6 +434,7 @@ mod tests {
             web_index_js().await,
             web_search_js().await,
             web_settings_js().await,
+            web_catalog_js().await,
         ] {
             assert_web_security_headers(&resp);
         }
@@ -482,6 +522,7 @@ mod tests {
             (include_str!("../../../web/index.html"), "/index.js"),
             (include_str!("../../../web/search.html"), "/search.js"),
             (include_str!("../../../web/settings.html"), "/settings.js"),
+            (include_str!("../../../web/catalog.html"), "/catalog.js"),
         ];
         for (page, page_js) in pages {
             assert!(
@@ -527,6 +568,7 @@ mod tests {
             (web_index().await, "/index.js"),
             (web_search().await, "/search.js"),
             (web_settings().await, "/settings.js"),
+            (web_catalog().await, "/catalog.js"),
         ] {
             let (_, body) = resp.into_parts();
             let bytes = http_body_util::BodyExt::collect(body)
@@ -619,6 +661,7 @@ mod tests {
             (include_str!("../../../web/index.html"), "index.html"),
             (include_str!("../../../web/search.html"), "search.html"),
             (include_str!("../../../web/settings.html"), "settings.html"),
+            (include_str!("../../../web/catalog.html"), "catalog.html"),
         ] {
             assert!(
                 root_block(page).is_none(),

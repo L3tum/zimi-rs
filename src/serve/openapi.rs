@@ -74,6 +74,7 @@ impl utoipa::Modify for AddSecuritySchemes {
         crate::serve::handlers::list_downloads,
         crate::serve::handlers::add_download,
         crate::serve::handlers::cancel_download,
+        crate::serve::handlers::catalog_list,
         crate::serve::handlers::list_collections,
         crate::serve::handlers::create_collection,
         crate::serve::handlers::update_collection,
@@ -110,6 +111,8 @@ impl utoipa::Modify for AddSecuritySchemes {
         crate::serve::handlers::Download,
         crate::serve::handlers::ListDownloadsResponse,
         crate::serve::handlers::DownloadQueuedResponse,
+        crate::serve::handlers::CatalogResponse,
+        crate::serve::handlers::CatalogEntryResponse,
         crate::serve::handlers::SettingsUpdateResponse,
         crate::serve::handlers::PutZimSettingsResponse,
         crate::serve::handlers::OkResponse,
@@ -153,10 +156,12 @@ mod tests {
     #[test]
     fn openapi_paths_match_route_table() {
         // Two-sided pinning, side 1 (ARCH-4): the utoipa `paths(...)` macro
-        // (22 handler refs collapsing to 17 unique path keys) must stay in
-        // sync with the axum route table in `serve::build_router`. The 5
-        // routes intentionally absent from `paths(...)` are the 4 web-UI
-        // pages + `/openapi.json` itself.
+        // (24 handler refs collapsing to 18 unique path keys) must stay in
+        // sync with the axum route table in `serve::build_router`. The
+        // routes intentionally absent from `paths(...)` are the web-UI
+        // pages (/, /search.html, /settings.html, /catalog.html), the
+        // static-asset routes (/style.css + the page scripts), and
+        // `/openapi.json` itself.
         use std::collections::BTreeSet;
         let doc = ApiDoc::openapi();
         let actual: BTreeSet<String> = doc.paths.paths.keys().cloned().collect();
@@ -178,6 +183,7 @@ mod tests {
             "/downloads/{id}",
             "/collections",
             "/collections/{id}",
+            "/catalog",
         ]
         .into_iter()
         .map(str::to_string)

@@ -18,7 +18,6 @@ use crate::error::{Error, Result, TorrentKind};
 use crate::netguard::{follow_pinned_get, PinnedResponse};
 use crate::settings::SettingsCache;
 use crate::torrent::client::{build_download_client, ClientProfile};
-use crate::zim::ZimManager;
 
 use super::strip_query_fragment;
 
@@ -375,6 +374,160 @@ pub async fn fetch_catalog(settings: &SettingsCache, url: &str) -> Result<Vec<Op
     Ok(parse_catalog(&String::from_utf8_lossy(&body)))
 }
 
+// ── Feed cache for `GET /catalog` (served by `serve::handlers::catalog`) ──
+
+/// How long a parsed feed is served from the in-process cache before it is
+/// refetched. One hour: feed entry lists change on the scale of days, so
+/// repeated page loads stay cheap while a meaningful catalog update is
+/// still noticed within a session.
+pub const CATALOG_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// One feed entry in its raw shape, before the local-library comparison
+/// (feed fields only — no server-local data).
+#[derive(Debug, Clone)]
+pub struct CachedCatalogEntry {
+    /// ZIM name derived from the download URL's filename stem
+    /// (`catalog_name_from_url`). Compared case-insensitively against the
+    /// local library names (feed stems are lowercase; on-disk names keep
+    /// their case).
+    pub name: String,
+    /// The feed's human-readable title, if present.
+    pub title: Option<String>,
+    /// RFC 3339 update timestamp from the feed, if present.
+    pub updated: Option<String>,
+    /// The acquisition (download) URL — the UI's button payload.
+    pub download_url: String,
+    /// The publisher-declared SHA-256 claim for the download (normalized;
+    /// `None` when the feed declares nothing). Carried so the shared cache
+    /// can also serve the poller's version-key update check (`find_updates`
+    /// consumes it via [`entries_to_feed`]) — the catalog endpoint's
+    /// response DTO does not expose it.
+    pub digest: Option<ZimDigest>,
+}
+
+/// In-process cache of the parsed OPDS feed, stored by
+/// [`FeedCache`] (owned by [`crate::AppState`], shared by the
+/// `serve::handlers::catalog` browser AND the poller's auto-update check).
+/// The feed URL is part of the key: the setting is re-read on every
+/// request, so a runtime change of `torrent.opds_url` invalidates the
+/// cache — serving feed A's entries under feed B's configuration would be
+/// plainly wrong. `fetched_at` is a [`chrono::DateTime<Utc>`] (chrono is a
+/// direct dependency) so the response's `fetched_at` field is formatted
+/// straight from it — no `Instant`-to-wall-clock conversion.
+#[derive(Debug, Clone)]
+pub struct CatalogCache {
+    /// The `torrent.opds_url` this cache was fetched from (the cache key).
+    pub url: String,
+    /// When this feed was fetched.
+    pub fetched_at: chrono::DateTime<chrono::Utc>,
+    /// The parsed feed entries (feed order).
+    pub entries: Vec<CachedCatalogEntry>,
+}
+
+/// In-process OPDS feed cache SHARED by both consumers of the configured
+/// feed (`torrent.opds_url`): the `GET /catalog` browser (serve layer) and
+/// the poller's auto-update check (`torrent::poller::opds_check`). One
+/// fetch serves both: before this, the poller fetched uncached on its own
+/// ~15-min cadence while the browser kept its own cache, so the same
+/// multi-MB feed could be fetched up to ~9×/hour when both were active
+/// (2026-11 review, Arch m1 / Perf m3).
+///
+/// The feed URL is part of the key ([`CatalogCache::url`] — see
+/// [`FeedCache::fresh`]): a runtime change of `torrent.opds_url`
+/// invalidates the view for BOTH consumers. When the browser populated
+/// the cache just before a poller check, the update check's worst-case
+/// feed staleness is the shared [`CATALOG_CACHE_TTL`] (one hour) instead
+/// of its own cadence — accepted for a feed that changes on the scale of
+/// days (documented trade-off, PLAN.md review decisions).
+#[derive(Debug, Default)]
+pub struct FeedCache(std::sync::Mutex<Option<CatalogCache>>);
+
+// LINT-3 (2026-09 sweep): intentional panic-on-poisoned-lock idiom —
+// grandfathered expect_used (two sites in this impl).
+#[allow(clippy::expect_used)]
+impl FeedCache {
+    /// An empty cache ("feed never fetched").
+    pub fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// The cached feed view when it was fetched from `url` AND is still
+    /// within [`CATALOG_CACHE_TTL`] — `None` when a fetch is required.
+    /// The single site for the staleness predicate (URL key + TTL):
+    /// [`crate::serve::handlers::catalog`] and the poller's `opds_check`
+    /// both route through here, so a regression in the predicate
+    /// (inverted comparison, wrong field) can't split the two consumers.
+    pub fn fresh(
+        &self,
+        url: &str,
+    ) -> Option<(Vec<CachedCatalogEntry>, chrono::DateTime<chrono::Utc>)> {
+        let cache = self.0.lock().expect("feed cache lock poisoned");
+        let c = cache.as_ref()?;
+        // A different feed is a miss by construction (the key IS the URL).
+        if c.url != url {
+            return None;
+        }
+        let age_secs = chrono::Utc::now()
+            .timestamp()
+            .saturating_sub(c.fetched_at.timestamp());
+        (age_secs < CATALOG_CACHE_TTL.as_secs() as i64).then(|| (c.entries.clone(), c.fetched_at))
+    }
+
+    /// Publish a freshly fetched feed view (replaces any previous one).
+    pub fn store(&self, url: &str, entries: Vec<CachedCatalogEntry>) {
+        *self.0.lock().expect("feed cache lock poisoned") = Some(CatalogCache {
+            url: url.into(),
+            fetched_at: chrono::Utc::now(),
+            entries,
+        });
+    }
+}
+
+/// Rebuild the [`OpdsEntry`] view the poller's update check
+/// (`find_updates`) needs from cached entries — the cache shape carries
+/// exactly what the check consumes (download URL → name, title,
+/// `updated`, the publisher digest claim), so one shared fetch serves
+/// both feed consumers.
+pub fn entries_to_feed(entries: &[CachedCatalogEntry]) -> Vec<OpdsEntry> {
+    entries
+        .iter()
+        .map(|e| OpdsEntry {
+            id: None,
+            title: e.title.clone(),
+            updated: e.updated.clone(),
+            links: vec![OpdsLink {
+                rel: Some("http://opds-spec.org/acquisition/open-access".into()),
+                href: Some(e.download_url.clone()),
+                media_type: Some("application/x-zim".into()),
+                hash: e.digest.as_ref().map(|d| d.value.clone()),
+                digest: None,
+            }],
+        })
+        .collect()
+}
+
+/// Reduce parsed feed entries to the raw shape the catalog endpoint
+/// serves. Entries without an acquisition link are skipped (nothing to
+/// download). The publisher digest claim is carried for the poller's
+/// version-key check (see [`CachedCatalogEntry::digest`]).
+pub fn cache_entries_from_feed(feed: &[OpdsEntry]) -> Vec<CachedCatalogEntry> {
+    feed.iter()
+        .filter_map(|e| {
+            let url = e.download_url()?;
+            // No `.zim` filename in the URL → no comparable ZIM name; skip
+            // the entry (nothing to mark downloaded/available by name).
+            let name = catalog_name_from_url(&url)?;
+            Some(CachedCatalogEntry {
+                name,
+                title: e.title.clone(),
+                updated: e.updated.clone(),
+                download_url: url.to_string(),
+                digest: e.download_digest(),
+            })
+        })
+        .collect()
+}
+
 /// Split a ZIM file name (without extension) into `(base, version)`, where
 /// the version is the trailing date segment Kiwix appends, e.g.
 /// `wikipedia_en_all_maxi_2024-06` → `("wikipedia_en_all_maxi", Some((2024, 6)))`.
@@ -559,23 +712,14 @@ pub fn catalog_name_from_url(url: &str) -> Option<String> {
 }
 
 /// Convenience: fetch the configured catalog and compare against `zims`.
-pub async fn check_updates(
-    settings: &SettingsCache,
-    opds_url: &str,
-    zims: &ZimManager,
-) -> Result<Vec<OpdsUpdate>> {
-    let entries = fetch_catalog(settings, opds_url).await?;
-    // Slim `(name, date)` projection — the update check needs no other field.
-    let local: Vec<(String, Option<String>)> = zims.list_name_dates();
-    Ok(find_updates(&entries, &local))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        b64_decode, base_and_version, catalog_name_from_url, check_opds_budget, find_updates,
-        parse_catalog, parse_link_digest, OpdsEntry, OpdsLink, ZimDigest, MAX_OPDS_BYTES,
+        b64_decode, base_and_version, cache_entries_from_feed, catalog_name_from_url,
+        check_opds_budget, entries_to_feed, find_updates, parse_catalog, parse_link_digest,
+        CachedCatalogEntry, CatalogCache, FeedCache, OpdsEntry, OpdsLink, ZimDigest,
+        CATALOG_CACHE_TTL, MAX_OPDS_BYTES,
     };
 
     const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -995,5 +1139,161 @@ mod tests {
         let names: Vec<&str> = updates.iter().map(|u| u.catalog_name.as_str()).collect();
         assert!(names.contains(&"wikipedia_en_all_2024-06"));
         assert!(names.contains(&"wikipedia_en_all_maxi_2024-06"));
+    }
+
+    // ── cache_entries_from_feed ───────────────────────────────────────────
+
+    #[test]
+    fn cache_entries_keeps_entries_with_acquisition_links() {
+        let feed = vec![OpdsEntry {
+            title: Some("Wikipedia EN".into()),
+            updated: Some("2024-06-01T00:00:00Z".into()),
+            id: Some("zim:wikipedia_en".into()),
+            links: vec![OpdsLink {
+                rel: Some("http://opds-spec.org/acquisition/open-access".into()),
+                href: Some("https://example.org/zim/wikipedia_en_all_maxi_2024-06.zim".into()),
+                media_type: Some("application/x-zim".into()),
+                hash: None,
+                digest: None,
+            }],
+        }];
+        let cached = cache_entries_from_feed(&feed);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].name, "wikipedia_en_all_maxi_2024-06");
+        assert_eq!(cached[0].title.as_deref(), Some("Wikipedia EN"));
+        assert_eq!(cached[0].updated.as_deref(), Some("2024-06-01T00:00:00Z"),);
+        assert_eq!(
+            cached[0].download_url,
+            "https://example.org/zim/wikipedia_en_all_maxi_2024-06.zim",
+        );
+    }
+
+    #[test]
+    fn cache_entries_skips_entries_without_links() {
+        let feed = vec![OpdsEntry {
+            title: Some("Broken entry".into()),
+            updated: None,
+            id: None,
+            links: vec![],
+        }];
+        assert!(cache_entries_from_feed(&feed).is_empty());
+    }
+
+    /// The cache shape carries the publisher digest claim: an entry parsed
+    /// from a feed that declares a `hash` attribute keeps it through the
+    /// reduction to `CachedCatalogEntry` (the poller's version-key check
+    /// depends on it via `entries_to_feed`).
+    #[test]
+    fn cache_entries_carry_the_publisher_digest_claim() {
+        let claim = "a".repeat(64);
+        let feed = vec![OpdsEntry {
+            id: None,
+            title: Some("Wikipedia EN".into()),
+            updated: None,
+            links: vec![OpdsLink {
+                rel: Some("http://opds-spec.org/acquisition/open-access".into()),
+                href: Some("https://x/wikipedia_en_all_maxi_2024-06.zim".to_string()),
+                media_type: Some("application/x-zim".into()),
+                hash: Some(claim.clone()),
+                digest: None,
+            }],
+        }];
+        let cached = cache_entries_from_feed(&feed);
+        assert_eq!(
+            cached[0].digest.as_ref().map(|d| d.value.as_str()),
+            Some(claim.as_str()),
+            "the normalized claim survives the reduction"
+        );
+    }
+
+    /// Round-trip: `entries_to_feed` reconstructs an `OpdsEntry` view whose
+    /// download URL, digest claim, title, and `updated` match the cached
+    /// entry — i.e. the poller's update check can run on a cache-hit feed.
+    #[test]
+    fn entries_to_feed_round_trips_url_title_updated_and_digest() {
+        let digest = ZimDigest::parse(Some(&"b".repeat(64)), None).unwrap();
+        let cached = vec![CachedCatalogEntry {
+            name: "wikipedia_en_all_maxi_2024-06".into(),
+            title: Some("Wikipedia EN".into()),
+            updated: Some("2024-07-02T10:00:00Z".into()),
+            download_url: "https://x/wikipedia_en_all_maxi_2024-06.zim".into(),
+            digest: Some(digest.clone()),
+        }];
+        let feed = entries_to_feed(&cached);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(
+            feed[0].download_url().as_deref(),
+            Some("https://x/wikipedia_en_all_maxi_2024-06.zim"),
+        );
+        assert_eq!(
+            feed[0].download_digest().as_ref(),
+            Some(&digest),
+            "the digest claim survives the reconstruction"
+        );
+        assert_eq!(feed[0].updated.as_deref(), Some("2024-07-02T10:00:00Z"));
+        assert_eq!(feed[0].title.as_deref(), Some("Wikipedia EN"));
+    }
+
+    /// The shared-cache contract the two consumers rely on: empty cache is
+    /// a miss; a just-stored view is fresh FOR ITS URL only (a URL change
+    /// is a miss by construction); a view older than `CATALOG_CACHE_TTL`
+    /// is a miss (the single staleness predicate site).
+    #[test]
+    fn feed_cache_url_key_and_ttl_govern_hits() {
+        let cache = FeedCache::new();
+        let entries = vec![CachedCatalogEntry {
+            name: "wikipedia_en_all_maxi_2024-06".into(),
+            title: None,
+            updated: None,
+            download_url: "https://x/wikipedia_en_all_maxi_2024-06.zim".into(),
+            digest: None,
+        }];
+        assert!(
+            cache.fresh("http://a.example/opds").is_none(),
+            "empty cache"
+        );
+        cache.store("http://a.example/opds", entries.clone());
+        assert!(
+            cache.fresh("http://a.example/opds").is_some(),
+            "just-stored view is fresh"
+        );
+        assert!(
+            cache.fresh("http://b.example/opds").is_none(),
+            "a different feed URL is a miss by construction"
+        );
+        // Age the stored view past the TTL (test-only direct access to the
+        // private Mutex — same-module test).
+        *cache.0.lock().unwrap() = Some(CatalogCache {
+            url: "http://a.example/opds".into(),
+            fetched_at: chrono::Utc::now()
+                - chrono::Duration::seconds(CATALOG_CACHE_TTL.as_secs() as i64 + 1),
+            entries,
+        });
+        assert!(
+            cache.fresh("http://a.example/opds").is_none(),
+            "a view older than the TTL is a miss"
+        );
+    }
+
+    /// End-to-end over the cached shape (the poller's cache-hit path):
+    /// `find_updates` on a cache-reconstructed feed detects the newer
+    /// catalog version for a local ZIM.
+    #[test]
+    fn find_updates_runs_on_cache_reconstructed_feed() {
+        let cached = vec![CachedCatalogEntry {
+            name: "wikipedia_en_all_maxi_2024-06".into(),
+            title: Some("Wikipedia EN".into()),
+            updated: None,
+            download_url: "https://x/wikipedia_en_all_maxi_2024-06.zim".into(),
+            digest: None,
+        }];
+        let feed = entries_to_feed(&cached);
+        let local = vec![("wikipedia_en_all_maxi_2023-05".to_string(), None)];
+        let updates = find_updates(&feed, &local);
+        assert_eq!(updates.len(), 1, "the newer catalog version is an update");
+        assert_eq!(
+            updates[0].download_url,
+            "https://x/wikipedia_en_all_maxi_2024-06.zim"
+        );
     }
 }

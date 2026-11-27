@@ -307,6 +307,11 @@ pub fn state_from_parts(
         // serve-only, long-lived concern — the DB-gated tests in `db::notify`
         // exercise it directly via `spawn_listener_as`).
         notify: None,
+        // Fresh (empty) shared OPDS feed cache: tests that exercise
+        // `GET /catalog` (or the poller's `opds_check`) start with
+        // "feed never fetched" unless a test seeds it via
+        // `state.feed_cache.store(url, entries)`.
+        feed_cache: std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
     }
 }
 

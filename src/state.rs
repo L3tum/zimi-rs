@@ -5,10 +5,11 @@
 //! uses only 1–3 of the fields.
 //!
 //! Regrouping the fields into sub-states (e.g. `core` / `downloads` /
-//! `settings`) was evaluated and rejected: the fields belong to 8
+//! `settings`) was evaluated and rejected: the fields belong to 9
 //! distinct top-level modules (`db` ×4, `settings`, `zim`, `search`,
-//! `torrent`, `health` ×2, `access` ×2, plus the two `embed` build-state
-//! fields `build_probe` / `index_building`) and every handler group would
+//! `torrent`, `health` ×2, `access` ×2, `serve::handlers::catalog` ×1 —
+//! the OPDS feed cache — plus the two `embed` build-state fields
+//! `build_probe` / `index_building`) and every handler group would
 //! still span more than one sub-state, so sub-states would add indirection
 //! without narrowing any handler's surface. Per-handler extractor narrowing is
 //! deferred for the same reason: each handler reads only 1–3 fields, so
@@ -95,6 +96,19 @@ pub struct AppState {
     /// database is reachable at startup (single-instance CLI paths) without
     /// changing the struct shape.
     pub notify: Option<db::notify::NotifyListener>,
+    /// Parsed OPDS (Kiwix) catalog feed cache, SHARED by both consumers
+    /// of the configured feed: the `GET /catalog` browser
+    /// (`serve::handlers::catalog`) and the poller's auto-update check
+    /// (`torrent::poller::opds_check`) — one fetch serves both (2026-11
+    /// review, Arch m1 / Perf m3). `None` until the first configured
+    /// fetch succeeds; then `Some` with the feed URL (the cache key — a
+    /// runtime change of `torrent.opds_url` is a miss for BOTH consumers)
+    /// and fetch time against which the shared
+    /// `CATALOG_CACHE_TTL` staleness check runs (single predicate site:
+    /// `FeedCache::fresh`). Only the feed is cached — the per-entry
+    /// `downloaded` flag is recomputed against the live local library on
+    /// every catalog request.
+    pub feed_cache: std::sync::Arc<crate::torrent::opds::FeedCache>,
 }
 
 impl AppState {

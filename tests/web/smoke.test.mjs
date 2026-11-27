@@ -198,17 +198,16 @@ const SETTINGS = {
   },
 };
 
-function settingsFetch({ settings = SETTINGS, zims = [] } = {}) {
+function settingsFetch({ settings = SETTINGS } = {}) {
   return (url) => {
     if (url === '/settings') return res(settings);
-    if (url === '/list') return res({ zims });
     throw new Error('unexpected fetch: ' + url);
   };
 }
 
-test('settings: page scripts boot, render sections + inputs + per-ZIM rows', async (t) => {
+test('settings: page scripts boot, render sections + inputs', async (t) => {
   const booted = bootPage('settings.html', {
-    fetchHandler: settingsFetch({ zims: [zim()] }),
+    fetchHandler: settingsFetch(),
   });
   t.after(() => booted.window.close());
   assert.equal(booted.errors.length, 0, booted.errors.map((e) => e.message).join('; '));
@@ -229,8 +228,4 @@ test('settings: page scripts boot, render sections + inputs + per-ZIM rows', asy
   assert.ok(pw, 'password input rendered');
   assert.equal(pw.disabled, true, 'locked secret is disabled');
   assert.equal(pw.value, '', 'locked secret value not echoed into the DOM');
-
-  // The per-ZIM rows section rendered from /list.
-  assert.equal(booted.doc.getElementById('zimRows').querySelectorAll('.zim-row').length, 1);
-  assert.ok(booted.doc.getElementById('zimRows').textContent.includes('Wikipedia (EN)'));
 });

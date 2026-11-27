@@ -1,0 +1,402 @@
+// Real-DOM tests for the catalog page (web/catalog.html + web/catalog.js).
+//
+// Boots the actual page via bootPage() (tests/web/jsdom.mjs) so the real
+// HTML wiring (filter selects, rows tbody, more-button) is what runs —
+// the same gap the smoke tests close for the other pages — plus targeted
+// behavior tests for the render/filter/queue logic, modeled on
+// tests/web/index.test.mjs.
+//
+// Data shape (GET /catalog, src/serve/handlers/catalog.rs):
+//   { configured, fetched_at, count,
+//     entries: [{ name, title, updated, download_url, downloaded }] }
+//
+// Run: node --test tests/web/catalog.test.mjs   (or: make web-test)
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { bootPage, tick } from './jsdom.mjs';
+
+// A catalog entry (CatalogEntryResponse shape).
+const entry = (over = {}) => ({
+  name: 'wikipedia_en_all_maxi_2024-06',
+  title: 'Wikipedia (en) — Maximum',
+  updated: '2024-07-01T00:00:00Z',
+  download_url: 'https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2024-06.zim',
+  downloaded: false,
+  ...over,
+});
+
+const ENTRIES = [
+  entry(), // available
+  entry({
+    name: 'ted2024_multimaxi_2024-04',
+    title: 'TED Talks (multimaxi)',
+    download_url: 'https://download.kiwix.org/zim/ted/ted2024_multimaxi_2024-04.zim',
+    downloaded: true,
+  }),
+];
+
+// Default fetch: loud failure if a test forgets to stub a route.
+function catalogFetch({ entries = ENTRIES, downloads = [] } = {}) {
+  const calls = [];
+  const handler = (url, opts) => {
+    calls.push({ url, opts });
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          configured: true, fetched_at: '2026-01-01T00:00:00Z',
+          count: entries.length, entries,
+        }),
+      });
+    }
+    if (url === '/downloads') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({ downloads }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  return { handler, calls };
+}
+
+const rowsOf = (doc) => doc.getElementById('rows').querySelectorAll('tr');
+const rowTitles = (doc) =>
+  [...rowsOf(doc)].map((r) => r.querySelector('.t-title').textContent);
+
+test('catalog: unconfigured state shows the not-configured panel, no table', async (t) => {
+  const handler = (url) => {
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({ configured: false, fetched_at: null, count: 0, entries: [] }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  assert.equal(booted.errors.length, 0, booted.errors.map((e) => e.message).join('; '));
+  assert.equal(booted.doc.getElementById('notConfigured').hidden, false, 'panel visible');
+  assert.equal(booted.doc.getElementById('catTable').hidden, true, 'table hidden');
+  assert.equal(booted.doc.getElementById('filtersBar').hidden, true, 'filter row hidden');
+});
+
+test('catalog: downloaded entry shows the badge and no Download button', async (t) => {
+  const { handler } = catalogFetch();
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  assert.equal(booted.errors.length, 0, booted.errors.map((e) => e.message).join('; '));
+  const rows = rowsOf(booted.doc);
+  assert.equal(rows.length, 2);
+  // Row 2 (ted2024… downloaded:true).
+  const html = rows[1].innerHTML;
+  assert.ok(html.includes('badge-downloaded'), 'downloaded badge rendered');
+  assert.ok(html.includes('Downloaded'));
+  assert.equal(rows[1].querySelector('.dl-btn'), null, 'no Download button when downloaded');
+});
+
+test('catalog: available entry shows a Download button carrying its URL', async (t) => {
+  const { handler } = catalogFetch();
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const btn = rowsOf(booted.doc)[0].querySelector('.dl-btn');
+  assert.ok(btn, 'Download button rendered');
+  assert.equal(btn.dataset.url, ENTRIES[0].download_url, 'data-url carries the acquisition URL');
+});
+
+test('catalog: queued download (GET /downloads) flips the entry to Queued…', async (t) => {
+  const { handler } = catalogFetch({
+    downloads: [{ id: 1, url: ENTRIES[0].download_url, status: 'downloading' }],
+  });
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const row = rowsOf(booted.doc)[0];
+  assert.ok(row.innerHTML.includes('badge-queued'), 'queued badge rendered');
+  const btn = row.querySelector('.dl-btn');
+  assert.equal(btn.disabled, true, 'queued button disabled');
+  assert.equal(btn.textContent.trim(), 'Queued…');
+});
+
+test('catalog: text filter matches title or name (debounced ~150 ms)', async (t) => {
+  const { handler } = catalogFetch();
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const q = booted.doc.getElementById('q');
+  // The text filter render is debounced (~150 ms, web/catalog.js), so each
+  // keystroke assertion waits out the debounce window first.
+  q.value = 'wikipedia';
+  q.dispatchEvent(new booted.window.Event('input'));
+  await tick(180);
+  assert.deepEqual(rowTitles(booted.doc), ['Wikipedia (en) — Maximum']);
+  q.value = 'ted2024_multimaxi'; // matches the raw name, not the title
+  q.dispatchEvent(new booted.window.Event('input'));
+  await tick(180);
+  assert.deepEqual(rowTitles(booted.doc), ['TED Talks (multimaxi)']);
+  q.value = 'zzz';
+  q.dispatchEvent(new booted.window.Event('input'));
+  await tick(180);
+  assert.equal(rowsOf(booted.doc).length, 0);
+  assert.equal(booted.doc.getElementById('emptyBox').hidden, false, 'no-match message shown');
+});
+
+test('catalog: category + language selects filter by the name-derived values', async (t) => {
+  const { handler } = catalogFetch();
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const doc = booted.doc;
+  // Selects populated from the data: Wikipedia/Ted2024 categories, 'en' language.
+  assert.deepEqual(
+    [...doc.getElementById('catFilter').children].map((o) => o.value),
+    ['', 'Ted2024', 'Wikipedia'],
+  );
+  assert.deepEqual(
+    [...doc.getElementById('langFilter').children].map((o) => o.value),
+    ['', 'en'],
+    "ted2024_multimaxi… has no language segment → only 'en' offered",
+  );
+  doc.getElementById('catFilter').value = 'Wikipedia';
+  doc.getElementById('catFilter').dispatchEvent(new booted.window.Event('change'));
+  assert.deepEqual(rowTitles(doc), ['Wikipedia (en) — Maximum']);
+  doc.getElementById('langFilter').value = 'en';
+  doc.getElementById('langFilter').dispatchEvent(new booted.window.Event('change'));
+  assert.equal(rowsOf(doc).length, 1, 'language filter keeps the Wikipedia row');
+});
+
+test('catalog: availability filter shows only downloaded / only not-downloaded', async (t) => {
+  const { handler } = catalogFetch();
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const doc = booted.doc;
+  const avail = doc.getElementById('availFilter');
+  avail.value = 'yes';
+  avail.dispatchEvent(new booted.window.Event('change'));
+  assert.deepEqual(rowTitles(doc), ['TED Talks (multimaxi)'], 'only the downloaded entry');
+  avail.value = 'not';
+  avail.dispatchEvent(new booted.window.Event('change'));
+  assert.deepEqual(rowTitles(doc), ['Wikipedia (en) — Maximum'], 'only the available entry');
+});
+
+test('catalog: chunked rendering — 100 of 150 rows, "Show 50 more" extends', async (t) => {
+  const many = Array.from({ length: 150 }, (_, i) => entry({
+    name: `wikipedia_en_vol${i}_2024-01`,
+    title: `Volume ${i}`,
+    download_url: `https://download.kiwix.org/zim/wikipedia/vol${i}.zim`,
+  }));
+  const { handler } = catalogFetch({ entries: many });
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const doc = booted.doc;
+  assert.equal(rowsOf(doc).length, 100, 'first chunk of 100 rendered');
+  const moreBtn = doc.getElementById('moreBtn');
+  assert.equal(doc.getElementById('moreWrap').hidden, false, 'more button visible');
+  assert.equal(moreBtn.textContent, 'Show 50 more');
+  moreBtn.dispatchEvent(new booted.window.Event('click'));
+  assert.equal(rowsOf(doc).length, 150, 'extended to all matching rows');
+  assert.equal(doc.getElementById('moreWrap').hidden, true, 'more button gone');
+  assert.equal(doc.getElementById('count').textContent, '150 of 150 entries');
+});
+
+test('catalog: Download click POSTs /downloads {url} and re-renders Queued…', async (t) => {
+  const calls = [];
+  const dlList = []; // mirrors the server: a POSTed download appears in GETs
+  const handler = (url, opts) => {
+    calls.push({ url, opts });
+    if (url === '/downloads') {
+      if (opts && opts.method === 'POST') {
+        const body = JSON.parse(opts.body);
+        dlList.push({ id: 1, url: body.url, status: 'queued' });
+        return Promise.resolve({ status: 200, ok: true, json: async () => ({}) });
+      }
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({ downloads: dlList }),
+      });
+    }
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          configured: true, fetched_at: '2026-01-01T00:00:00Z',
+          count: ENTRIES.length, entries: ENTRIES,
+        }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const btn = rowsOf(booted.doc)[0].querySelector('.dl-btn');
+  btn.dispatchEvent(new booted.window.MouseEvent('click', { bubbles: true }));
+  await tick();
+  const post = calls.find((c) => c.opts && c.opts.method === 'POST');
+  assert.ok(post, 'POST issued');
+  assert.equal(post.url, '/downloads');
+  assert.deepEqual(JSON.parse(post.opts.body), { url: ENTRIES[0].download_url });
+  // The re-poll after the POST sees the queued download → Queued… state.
+  const row = rowsOf(booted.doc)[0];
+  assert.ok(row.innerHTML.includes('badge-queued'), 'entry now Queued…');
+  assert.equal(row.querySelector('.dl-btn').disabled, true);
+  assert.equal(
+    booted.doc.getElementById('toast').textContent, 'Download queued',
+  );
+});
+
+test('catalog: footer line carries the entry count and feed fetch timestamp', async (t) => {
+  const { handler } = catalogFetch();
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const footer = booted.doc.getElementById('catFooter');
+  assert.equal(footer.hidden, false);
+  assert.ok(footer.textContent.includes('2 entries'), 'entry count in the footer');
+  assert.ok(
+    footer.textContent.includes('fetched 2026-01-01T00:00:00Z'), 'fetch time in the footer',
+  );
+});
+
+test('catalog: GET /catalog failure shows a status bar error, not the table', async (t) => {
+  const handler = (url) => {
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 500, ok: false,
+        json: async () => ({ error: 'internal server error' }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  assert.equal(booted.errors.length, 0, booted.errors.map((e) => e.message).join('; '));
+  assert.equal(
+    booted.doc.getElementById('statusBar').textContent,
+    'Could not load catalog: internal server error',
+  );
+  assert.equal(booted.doc.getElementById('catTable').hidden, true, 'table stays hidden');
+  assert.equal(
+    booted.doc.getElementById('notConfigured').hidden, true,
+    'a failure is not the unconfigured state',
+  );
+});
+
+test('catalog: configured but empty feed hides the table without a no-match message', async (t) => {
+  const handler = (url) => {
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          configured: true, fetched_at: '2026-01-01T00:00:00Z',
+          count: 0, entries: [],
+        }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  assert.equal(booted.doc.getElementById('catTable').hidden, true, 'empty feed → no table');
+  assert.equal(
+    booted.doc.getElementById('emptyBox').hidden, true,
+    'an empty feed is not a filter no-match — no misleading message',
+  );
+});
+
+test('catalog: POST /downloads failure → error toast + Download button restored', async (t) => {
+  const handler = (url, opts) => {
+    if (url === '/downloads') {
+      if (opts && opts.method === 'POST') {
+        return Promise.resolve({
+          status: 400, ok: false,
+          json: async () => ({ error: 'invalid URL' }),
+        });
+      }
+      return Promise.resolve({ status: 200, ok: true, json: async () => ({ downloads: [] }) });
+    }
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          configured: true, fetched_at: '2026-01-01T00:00:00Z',
+          count: ENTRIES.length, entries: ENTRIES,
+        }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const btn = rowsOf(booted.doc)[0].querySelector('.dl-btn');
+  btn.dispatchEvent(new booted.window.MouseEvent('click', { bubbles: true }));
+  await tick();
+  assert.equal(
+    booted.doc.getElementById('toast').textContent,
+    'Download failed: invalid URL',
+  );
+  assert.ok(
+    booted.doc.getElementById('toast').className.includes('err'),
+    'error toast styling',
+  );
+  const restored = rowsOf(booted.doc)[0].querySelector('.dl-btn');
+  assert.ok(restored, 'Download button restored after the failed POST');
+  assert.equal(restored.disabled, false, 'button re-enabled');
+  assert.equal(restored.textContent.trim(), 'Download');
+});
+
+test('catalog: queue draining re-derives downloaded flags from GET /list', async (t) => {
+  // Feed says nothing is downloaded; one entry starts queued. When the
+  // queue drains and the local library now holds that ZIM (GET /list),
+  // its row must flip to Downloaded.
+  const wikiUrl = ENTRIES[0].download_url;
+  let dlQueue = [{ id: 1, url: wikiUrl, status: 'downloading' }];
+  let zimsLocal = [];
+  const handler = (url, opts) => {
+    if (url === '/downloads') {
+      if (opts && opts.method === 'POST') {
+        return Promise.resolve({ status: 200, ok: true, json: async () => ({}) });
+      }
+      return Promise.resolve({ status: 200, ok: true, json: async () => ({ downloads: dlQueue }) });
+    }
+    if (url === '/list') {
+      return Promise.resolve({ status: 200, ok: true, json: async () => ({ zims: zimsLocal }) });
+    }
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          configured: true, fetched_at: '2026-01-01T00:00:00Z',
+          count: ENTRIES.length, entries: ENTRIES,
+        }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  assert.ok(rowsOf(booted.doc)[0].innerHTML.includes('badge-queued'), 'starts Queued…');
+  // The download completes: it leaves the active queue and lands in the
+  // local library.
+  dlQueue = [];
+  zimsLocal = [{ name: 'wikipedia_en_all_maxi_2024-06' }];
+  await booted.window.pollDownloads();
+  await tick(); // refreshDownloadedFlags() is fire-and-forget inside pollDownloads
+  const rowHtml = rowsOf(booted.doc)[0].innerHTML;
+  assert.ok(rowHtml.includes('badge-downloaded'), 'row flipped to Downloaded after drain');
+  assert.equal(
+    rowsOf(booted.doc)[0].querySelector('.dl-btn'), null,
+    'no Download button once downloaded',
+  );
+});

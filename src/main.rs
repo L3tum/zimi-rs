@@ -250,6 +250,7 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
             state.db_bg.clone(),
             state.settings.clone(),
             state.zims.clone(),
+            state.feed_cache.clone(),
             state.torrent.clone(),
             config.torrent_url.clone(),
             config.torrent_user.clone(),

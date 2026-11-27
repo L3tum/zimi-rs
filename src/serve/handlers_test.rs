@@ -322,6 +322,214 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    /// `GET /catalog` with `torrent.opds_url` explicitly cleared returns
+    /// 200 with `configured: false` — the UI's not-configured state, not
+    /// an error. Note the *default* settings ship the Kiwix URL pre-filled
+    /// (the feature is on by default), so "unconfigured" needs an explicit
+    /// empty value: a plain `test_state()` would attempt a real network
+    /// fetch of the default catalog.
+    #[tokio::test]
+    async fn catalog_unconfigured_returns_configured_false() {
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!(""),
+        );
+        let app = build_router(crate::testing::test_state_with_settings(values));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["configured"], false, "no opds_url configured");
+        assert_eq!(v["count"], 0);
+        assert!(v["entries"].as_array().unwrap().is_empty());
+        assert!(v["fetched_at"].is_null());
+    }
+
+    /// A `torrent.opds_url` the SSRF guard rejects returns 400 with a
+    /// GENERIC client message — the blocked host (security-sensitive
+    /// topology) goes to the log, never the response (SEC-L2-style).
+    #[tokio::test]
+    async fn catalog_ssrf_blocked_url_returns_400_generic_message() {
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!("http://169.254.169.254/latest/meta-data/opds"),
+        );
+        let app = build_router(crate::testing::test_state_with_settings(values));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(
+            v["error"], "catalog URL rejected by the SSRF guard",
+            "generic message, no host detail"
+        );
+        assert!(
+            !v["error"].as_str().unwrap().contains("169.254"),
+            "the blocked host must not leak to the client"
+        );
+    }
+
+    /// A fresh cache entry for the configured URL is served WITHOUT any
+    /// network fetch: the URL points at a host that can never resolve
+    /// (`.invalid` is reserved), so a cache MISS would fail with 500 —
+    /// 200 proves the hit path short-circuits the fetch.
+    #[tokio::test]
+    async fn catalog_cache_hit_serves_without_fetching() {
+        const URL: &str = "http://nonexistent.invalid/opds";
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!(URL),
+        );
+        let state = crate::testing::test_state_with_settings(values);
+        state.feed_cache.store(
+            URL,
+            vec![crate::torrent::opds::CachedCatalogEntry {
+                name: "wikipedia_en_all_maxi_2024-06".into(),
+                title: Some("Wikipedia EN".into()),
+                updated: None,
+                download_url:
+                    "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2024-06.zim"
+                        .into(),
+                digest: None,
+            }],
+        );
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "cache hit must not attempt a network fetch"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["configured"], true);
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["entries"][0]["name"], "wikipedia_en_all_maxi_2024-06");
+        assert!(
+            v["fetched_at"].is_string(),
+            "fetched_at rendered from the cache entry"
+        );
+    }
+
+    /// Browser-cache directive: both the configured (cache-hit) and the
+    /// unconfigured response carry `Cache-Control: max-age=60` — the UI
+    /// may hold the response for up to a minute (the feed is server-side
+    /// at most an hour stale; queue state refreshes via `/downloads`).
+    #[tokio::test]
+    async fn catalog_responses_carry_the_browser_cache_directive() {
+        // Unconfigured: `configured: false` response also carries the
+        // directive.
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!(""),
+        );
+        let app = build_router(crate::testing::test_state_with_settings(values));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=60"),
+            "browser-cache directive on the unconfigured response"
+        );
+
+        // Configured (cache hit on an unresolvable URL — a miss would
+        // fail with 500): the directive rides the feed response too.
+        const URL: &str = "http://nonexistent.invalid/opds";
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!(URL),
+        );
+        let state = crate::testing::test_state_with_settings(values);
+        state.feed_cache.store(URL, vec![]);
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "cache hit, no fetch");
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=60"),
+            "browser-cache directive on the feed response"
+        );
+    }
+
+    /// The URL is part of the cache key: a runtime change of
+    /// `torrent.opds_url` is a cache MISS. The cached feed A URL does not
+    /// answer requests for feed B — the (unresolvable) feed B fetch fails
+    /// with 500 instead of serving feed A's stale entries.
+    #[tokio::test]
+    async fn catalog_url_change_is_a_cache_miss() {
+        const URL_A: &str = "http://nonexistent.invalid/opds";
+        const URL_B: &str = "http://nonexistent.invalid/other-feed";
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!(URL_B), // settings now point at feed B…
+        );
+        let state = crate::testing::test_state_with_settings(values);
+        // …but the cache still holds feed A's entries.
+        state.feed_cache.store(URL_A, vec![]);
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "URL mismatch → miss → fetch attempt (fails on the unresolvable host)"
+        );
+    }
+
     // ── Downloads ────────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1147,6 +1355,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_catalog_returns_200_html() {
+        let app = build_router(test_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/catalog.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        let text = body_text(resp).await;
+        assert!(
+            text.contains("Catalog — zimservice"),
+            "catalog page title missing: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "<script src=\"/catalog.js?v={}\">",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "catalog page must load catalog.js with its version stamp"
+        );
+    }
+
+    #[tokio::test]
     async fn web_common_js_returns_200_js() {
         let app = build_router(test_state());
         let resp = app
@@ -1554,7 +1796,7 @@ mod tests {
         // `/w/{…}`, `/random`, `/settings/zim/{name}`) are excluded — they 404
         // via the empty `ZimManager`/handler logic before any DB round-trip.
         let app = build_router(test_state());
-        let routes: [(axum::http::Method, &str); 14] = [
+        let routes: [(axum::http::Method, &str); 15] = [
             (axum::http::Method::GET, "/health"),
             (axum::http::Method::GET, "/list"),
             (axum::http::Method::GET, "/search"),
@@ -1569,6 +1811,13 @@ mod tests {
             (axum::http::Method::GET, "/openapi.json"),
             (axum::http::Method::GET, "/collections"),
             (axum::http::Method::PUT, "/collections/1"),
+            // Note: `GET /catalog` is deliberately absent from this dead-
+            // pool table — the default settings ship the Kiwix catalog URL,
+            // so hitting the route with `test_state()` would attempt a real
+            // network fetch. Route reachability is pinned by
+            // `catalog_unconfigured_returns_configured_false` (unconfigured
+            // state → 200 without any network I/O).
+            (axum::http::Method::GET, "/catalog.html"),
         ];
         for (method, path) in routes {
             let resp = app

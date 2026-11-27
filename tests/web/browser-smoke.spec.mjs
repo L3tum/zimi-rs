@@ -67,3 +67,33 @@ test('search: submits a query in a real browser and renders the result state', a
 
   expect(errors, `uncaught page errors: ${errors.join('; ')}`).toEqual([]);
 });
+
+// ── catalog page ────────────────────────────────────────────────────────────
+
+test('catalog: page loads in a real browser without page errors', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+
+  // The catalog page boots against whatever `torrent.opds_url` the instance
+  // has configured — on the CI instance that is the default Kiwix feed, so
+  // the first load performs a real upstream fetch (seconds). We therefore
+  // assert the network-agnostic parts only: the page chrome exists in the
+  // DOM and load()'s boot path (fetch or its error branch) completes
+  // without an uncaught page error. Row-level rendering is covered by the
+  // network-free jsdom suite (tests/web/catalog.test.mjs).
+  await page.goto('/catalog.html', { waitUntil: 'networkidle', timeout: 120_000 });
+
+  // Static page chrome (present in the DOM regardless of fetch outcome).
+  await expect(page.locator('nav a[href="/catalog.html"]'))
+    .toHaveCount(1, 'nav Catalog link');
+  await expect(page.locator('nav a[href="/catalog.html"]')).toHaveClass(/active/);
+  await expect(page.locator('#count')).toHaveCount(1);
+  await expect(page.locator('#catFooter')).toHaveCount(1);
+  await expect(page.locator('#q')).toHaveCount(1);
+  // The category/language selects are populated from the feed data (no
+  // static options), so assert the elements exist, not their contents.
+  await expect(page.locator('#catFilter')).toHaveCount(1);
+  await expect(page.locator('#langFilter')).toHaveCount(1);
+
+  expect(errors, `uncaught page errors: ${errors.join('; ')}`).toEqual([]);
+});

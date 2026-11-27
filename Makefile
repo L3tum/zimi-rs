@@ -248,13 +248,13 @@ web-check:
 	    echo "web-check: node not found (strict mode)" >&2; exit 1; \
 	  fi; echo "web-check: node not found — skipping web syntax checks"; exit 0; \
 	else \
-	  node --check web/common.js web/index.js web/search.js web/settings.js && \
+	  node --check web/common.js web/index.js web/search.js web/settings.js web/catalog.js && \
 	  { if ! node -e "require('css-tree')" >/dev/null 2>&1; then \
 	    if [ "$${ZIMSERVICE_WEB_CHECK_STRICT:-0}" = "1" ]; then \
 	      echo "web-check: css-tree not installed (run: npm install; strict mode)" >&2; exit 1; \
 	    fi; echo "web-check: css-tree not installed (run: npm install) — skipping CSS check"; exit 0; \
 	  fi; } && \
-	  node web/check-css.mjs web/style.css web/index.html web/search.html web/settings.html; \
+	  node web/check-css.mjs web/style.css web/index.html web/search.html web/settings.html web/catalog.html; \
 	fi
 
 # Behavioral unit tests for the web UI helpers + page scripts (node --test).
@@ -292,24 +292,24 @@ web-test:
 	fi
 
 # Real lint (eslint) of the embedded web UI: web/common.js + the per-page
-# scripts (web/index.js, web/search.js, web/settings.js), plus the web-UI test
-# suite (tests/web/*.mjs). Requires `npm install` first (populates
+# scripts (web/index.js, web/search.js, web/settings.js, web/catalog.js),
+# plus the web-UI test suite (tests/web/*.mjs). Requires `npm install` first (populates
 # node_modules). Skips with a warning when eslint isn't installed; strict
 # mode (CI) fails instead.
 web-lint:
 	$(call WEB_WRAP,web-lint,yes,JS lint,\
-	./node_modules/.bin/eslint web/common.js web/index.js web/search.js web/settings.js \
+	./node_modules/.bin/eslint web/common.js web/index.js web/search.js web/settings.js web/catalog.js \
 	  web/check-css.mjs tests/web/*.mjs)
 
 # eslint --fix for the embedded web UI (the JS half of `make fmt`): auto-fixes
-# fixable rules in web/common.js and the per-page scripts — all real files,
-# so fixes are written back. Same prerequisites/policy as web-lint: needs
+# fixable rules in web/common.js and the per-page scripts (index/search/
+# settings/catalog) — all real files, so fixes are written back. Same prerequisites/policy as web-lint: needs
 # node + `npm install` (node_modules); skips with a warning when eslint
 # isn't installed. Set ZIMSERVICE_WEB_CHECK_STRICT=1 to fail without
 # node/eslint.
 web-fmt:
 	$(call WEB_WRAP,web-fmt,yes,JS auto-fix,\
-	./node_modules/.bin/eslint --fix web/common.js web/index.js web/search.js web/settings.js \
+	./node_modules/.bin/eslint --fix web/common.js web/index.js web/search.js web/settings.js web/catalog.js \
 	  web/check-css.mjs)
 
 # Full pre-merge check suite: type-check, format check, lint, rustdoc gate,

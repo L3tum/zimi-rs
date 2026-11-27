@@ -9,7 +9,7 @@ Cross-ZIM search and serve platform written in Rust.
 - **Q-ID linking** — Wikidata cross-language article resolution
 - **qBittorrent integration** — Download ZIMs via torrent with hardlink-based file sharing
 - **MCP server** — AI agent integration via Model Context Protocol (stdio)
-- **Web UI** — Library view, search page, settings management
+- **Web UI** — Library view (category + text filters), catalog browser, search page, settings management
 - **OpenAI-compatible embeddings** — Semantic search via any /v1/embeddings endpoint
 
 ## Quick Start
@@ -85,6 +85,7 @@ idempotent and advisory-locked), so a fresh database migrates on the first
 | `/random?zim=...` | GET | Random article |
 | `/settings` | GET/PUT | Settings CRUD |
 | `/settings/zim/{name}` | GET/PUT | Per-ZIM settings |
+| `/catalog` | GET | OPDS catalog entries (`torrent.opds_url` feed; per-entry downloaded flag from the local library, feed TTL-cached in-process) |
 | `/downloads` | GET/POST | Download management |
 | `/downloads/{id}` | DELETE | Cancel a download |
 | `/collections` | GET/POST | List / create ZIM collections |
@@ -143,9 +144,18 @@ driver accepts before use, and TLS is applied per `sslmode` (`require` /
 
 | Route | Description |
 |-------|-------------|
-| `/` | Library view (installed ZIMs) |
+| `/` | Library view (installed ZIMs; filter row: text / category / language / index status) |
 | `/search.html` | Search UI |
+| `/catalog.html` | Catalog browser — the OPDS feed from `torrent.opds_url` as compact rows, each marked Downloaded / Available (from the local library) with a one-click Download button (`POST /downloads`); chunked rendering ("show more") for large feeds |
 | `/settings.html` | Settings management UI |
+
+The Library cards show a `display_title` (metadata title once indexed, a
+prettified filename before) over the raw ZIM name, with a category badge
+auto-derived from the ZIM name (first `_`-segment; the optional per-ZIM
+`category` field overrides it as a manual label). Per-ZIM settings live on the
+Library cards themselves — the Settings page has no Per-ZIM section. The
+Catalog page needs `torrent.opds_url` set (Settings → Torrents); without it the
+page shows a not-configured panel instead of entries.
 
 ### CORS
 
@@ -228,6 +238,30 @@ still requires the admin password (see MCP server authentication).
 **`GET /downloads`** redacts credentials from torrent URLs, but `file_path` reveals
 server-local paths (where downloaded files land) — expected for the operator-facing
 file-status UI, relevant if the API is exposed beyond the operator.
+
+**`GET /catalog`** is a deliberate exception to that redaction (accepted
+trade-off, 2026-11 review): feed entries expose the acquisition
+`download_url` to unauthenticated readers. The catalog page exists to hand
+those URLs to users — redacting them for unauthenticated callers would be a
+dead feature in open mode (the default deployment, where the auth extractor
+is always false by design). The exception is safe under the threat model
+because open mode binds loopback only (enforced at startup) and open reads
+on a non-loopback bind are an explicit operator choice whose trust boundary
+is the listener's network position. The feed URL itself
+(`torrent.opds_url`) is a topology setting — `[redacted]` for
+unauthenticated `GET /settings` callers — and queued downloads still pass
+the SSRF validation in `POST /downloads`.
+
+**`GET /catalog` intentionally does NOT redact `download_url`** (accepted
+trade-off, 2026-11 review): the catalog page exists to hand users their ZIM
+acquisition URLs, and in open mode — the default deployment — the auth
+extractor is always unauthenticated by design, so redacting there would be
+a dead feature. The feed URL itself (`torrent.opds_url`) stays redacted
+from unauthenticated `GET /settings`, and every queued download still
+passes the SSRF validation in `POST /downloads`. The exposure is therefore
+config-conditional: an operator who points `torrent.opds_url` at a
+private-mirror feed while running open reads beyond the LAN exposes that
+feed's entry URLs to network peers (see Threat model).
 
 ### At-rest encryption (SECURITY_KEY)
 
@@ -478,8 +512,8 @@ served article must not run same-origin JavaScript (it could read the admin
 token from `sessionStorage` and call the settings API); inline styles and
 data-URI images keep rendering.
 
-The embedded Web UI pages (`/`, `/search.html`, `/settings.html` + their
-`web/*.js` scripts) set their own baseline: `Content-Security-Policy`
+The embedded Web UI pages (`/`, `/search.html`, `/catalog.html`,
+`/settings.html` + their `web/*.js` scripts) set their own baseline: `Content-Security-Policy`
 (`default-src 'self'; script-src 'self'; img-src 'self' data:` — all scripts
 are external embedded files, no inline `<script>` blocks, so no
 `'unsafe-inline'` or `sha256-` hashes are needed; `img-src data:` admits the

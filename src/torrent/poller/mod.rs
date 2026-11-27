@@ -111,6 +111,11 @@ pub struct DownloadPoller {
     pub(crate) db_bg: Pool,
     pub(crate) settings: SettingsCache,
     pub(crate) zims: Arc<ZimManager>,
+    /// Shared OPDS feed cache (2026-11 review, Arch m1 / Perf m3): the
+    /// `GET /catalog` browser and this poller's auto-update check consume
+    /// the SAME feed — `opds_check` reuses a fresh cached view instead of
+    /// fetching its own copy (and publishes one when it fetches).
+    pub(crate) feed_cache: std::sync::Arc<crate::torrent::opds::FeedCache>,
     /// Runtime qBittorrent client cache (ARCH M3) — rebuilds when the
     /// effective `torrent.url` changes.
     torrent: QbitClientCache,
@@ -148,13 +153,14 @@ pub struct DownloadPoller {
 impl DownloadPoller {
     /// Create a new poller wired to the given DB pools (foreground +
     /// background — see the `db_bg` field), settings, and ZIM manager.
-    // one parameter per externally-wired poller field (db/db_bg/settings/zims/qb×4)
+    // one parameter per externally-wired poller field (db/db_bg/settings/zims/feed_cache/qb×4)
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Pool,
         db_bg: Pool,
         settings: SettingsCache,
         zims: Arc<ZimManager>,
+        feed_cache: std::sync::Arc<crate::torrent::opds::FeedCache>,
         torrent: QbitClientCache,
         torrent_url_override: Option<String>,
         torrent_username: String,
@@ -182,6 +188,7 @@ impl DownloadPoller {
             db_bg,
             settings,
             zims,
+            feed_cache,
             torrent,
             torrent_url_override,
             torrent_username,

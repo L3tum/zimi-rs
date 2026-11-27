@@ -15,9 +15,13 @@ h1 { font-size: 24px; margin-bottom: 8px; }
 h2 { font-size: 18px; margin: 28px 0 12px; }
 .zim-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; }
 .zim-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
-.zim-card h3 { font-size: 16px; margin-bottom: 8px; color: var(--accent); }
+.zim-card-top { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.zim-title { font-size: 16px; margin-bottom: 2px; color: var(--accent); }
+.zim-filename { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
+.zim-badges { display: flex; flex-wrap: wrap; gap: 4px; }
 .zim-card .meta { font-size: 13px; color: var(--muted); line-height: 1.7; }
 .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; background: #21262d; border: 1px solid var(--border); color: var(--muted); }
+.badge-cat { background: #1a2a3a; color: var(--accent); }
 .badge-green { color: var(--green); }
 .badge-warn { background: #3d2e00; color: var(--yellow); }
 .status { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; }
@@ -31,6 +35,10 @@ h2 { font-size: 18px; margin: 28px 0 12px; }
 .zim-settings input[type=text] { flex: 1; min-width: 0; padding: 4px 8px; border-radius: 4px; border: 1px solid var(--border); background: #0d1117; color: var(--fg); font-size: 12px; }
 .zim-settings input[type=text]:focus { outline: none; border-color: var(--accent); }
 .zim-settings .cat-saved { color: var(--green); font-size: 11px; opacity: 0; transition: opacity .3s; }
+.filter-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 0 0 16px; }
+.filter-bar input[type=text] { padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: #0d1117; color: var(--fg); font-size: 13px; width: 260px; }
+.filter-bar input[type=text]:focus { outline: none; border-color: var(--accent); }
+.filter-bar select { padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--card); color: var(--fg); font-size: 13px; }
 .btn { display: inline-block; padding: 6px 14px; border-radius: 6px; font-size: 13px; cursor: pointer; border: 1px solid var(--border); background: var(--card); color: var(--fg); text-decoration: none; }
 .btn:hover { border-color: var(--accent); }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
@@ -71,11 +79,18 @@ h2 { font-size: 18px; margin: 28px 0 12px; }
   <span class="brand">zimservice</span>
   <a href="/" class="active">Library</a>
   <a href="/search.html">Search</a>
+  <a href="/catalog.html">Catalog</a>
   <a href="/settings.html">Settings</a>
 </nav>
 <div class="container">
   <h1>Library</h1>
   <div class="status-bar" id="statusBar">Loading…</div>
+  <div class="filter-bar" id="filterBar" hidden>
+    <input type="text" id="zimFilterText" aria-label="Filter ZIMs" placeholder="Filter by title, name, description, category…" autocomplete="off">
+    <select id="zimFilterCategory" aria-label="Filter by category"></select>
+    <select id="zimFilterLanguage" aria-label="Filter by language"></select>
+    <select id="zimFilterStatus" aria-label="Filter by index status"></select>
+  </div>
   <div class="zim-grid" id="zims"></div>
 
   <h2>Downloads</h2>

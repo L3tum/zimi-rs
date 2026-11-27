@@ -1,8 +1,11 @@
-//! HTTP route handlers: ZIMs, search, content, settings, and downloads.
+//! HTTP route handlers: ZIMs, search, content, settings, downloads,
+//! and the OPDS catalog browser.
 //!
 //! Thin axum handlers over `AppState`; each submodule carries its own
 //! `#[utoipa::path]` OpenAPI docs, re-exported here so `serve::openapi`
 //! resolves `crate::serve::handlers::*` paths.
+/// Catalog browser handler: `GET /catalog` (OPDS feed with downloaded marking).
+pub mod catalog;
 /// Content handlers: article reading, RAG chunks, and raw content.
 pub mod content;
 /// Download-queue handlers: list, enqueue (SSRF guard, URL dedup), and cancel.
@@ -17,6 +20,7 @@ pub mod web;
 /// ZIM service handlers: the /health probe and the /list ZIM listing.
 pub mod zims;
 
+pub use catalog::*;
 pub use content::*;
 pub use downloads::*;
 pub use search::*;

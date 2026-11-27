@@ -426,3 +426,41 @@ test('snippetHtml: special chars outside tags are escaped', (t) => {
   t.after(close);
   assert.equal(w.snippetHtml('5 < 6 & 7 > 6 <b>hi</b>'), '5 &lt; 6 &amp; 7 &gt; 6 <mark>hi</mark>');
 });
+
+// ── deriveCategory / deriveLanguage / stubTitle (catalog + library name
+//    parsing — the heuristics behind the catalog page's category/language
+//    filters and the library page's stub titles) ─────────────────────────
+
+test('deriveCategory: first _-segment title-cased; empty input → ""', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(w.deriveCategory('wikipedia_en_all_maxi_2024-06'), 'Wikipedia');
+  assert.equal(w.deriveCategory('ted2024_multimaxi_2024-04'), 'Ted2024');
+  assert.equal(w.deriveCategory('TED2024_multimaxi_2024-04'), 'TED2024');
+  assert.equal(w.deriveCategory(''), '', 'empty string yields no category');
+  assert.equal(w.deriveCategory(null), '', 'null yields no category');
+});
+
+test('deriveLanguage: only genuine language tags in the second segment', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(w.deriveLanguage('wikipedia_en_all_maxi_2024-06'), 'en');
+  assert.equal(w.deriveLanguage('wikipedia_en-us_all_maxi_2024-06'), 'en-us');
+  assert.equal(
+    w.deriveLanguage('ted2024_multimaxi_2024-04'), '',
+    '"multimaxi" is not a language tag',
+  );
+  assert.equal(w.deriveLanguage('wikipedia_2024_all'), '', 'numeric segment rejected');
+  assert.equal(w.deriveLanguage('wikipedia'), '', 'no second segment');
+});
+
+test('stubTitle: title-cases the head, parenthesizes the rest, drops trailing dates', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(w.stubTitle('wikipedia_en_all_maxi_2024-06'), 'Wikipedia (en, all, maxi)');
+  assert.equal(w.stubTitle('wikipedia_en_all_maxi'), 'Wikipedia (en, all, maxi)');
+  assert.equal(w.stubTitle('wikipedia_en_all_maxi_2024'), 'Wikipedia (en, all, maxi)');
+  assert.equal(w.stubTitle('wikipedia_en_all_maxi_202406'), 'Wikipedia (en, all, maxi)');
+  assert.equal(w.stubTitle('wikipedia'), 'Wikipedia');
+  assert.equal(w.stubTitle(''), '', 'empty input stays empty');
+});

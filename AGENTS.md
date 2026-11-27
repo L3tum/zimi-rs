@@ -79,6 +79,48 @@ against a remote dev DB. The two other `start_paused` tests in the crate
 (`search/mod.rs`) are pure timeout-mechanism tests with no spawned task and no
 real DB, so they are unaffected.
 
+## Flake note: `auto_embed_loop_re_evaluates_enabled_setting` has no structural race
+
+**Symptom.** The test failed once against the remote dev DB under suite load
+(2026-11); it passes 3/3 in isolation and the change under test touched
+nothing in `src/embed/`.
+
+**Investigation conclusion (2026-11 deferred work).** There is no structural
+race to fix:
+- `embedding_enabled()` is an in-memory typed read. The loop's
+  `SettingsCache` (built by `loop_settings` via `new_with_map`) is flipped
+  synchronously by the test's own awaited `settings.update()`; parallel
+  tests' writes to the shared dev DB's `settings` table never reach this
+  process's in-memory cache (no reload-from-DB path, no invalidation
+  listener in test state).
+- The claim SQL (`CLAIM_EMBED_BATCH_SQL`) is keyed to the test's own
+  freshly-inserted `zims` row id, so other tests' articles are unreachable.
+- The test already runs on a real clock with a parameterized 50 ms tick
+  (the `start_paused` workaround above), so no paused-clock interaction.
+
+The residual failure class is pure load-induced budget exhaustion: the
+real-clock `wait_until` budget is 60 s by default, and a saturated box
+(parallel DB jobs + cold compiles, or a remote DB under suite load) can
+consume it while the loop merely waits on slow round trips.
+
+**Mitigations already in place.** CI sets
+`ZIMSERVICE_LOOP_TEST_BUDGET_SECS: "300"` on all three DB-backed jobs
+(`.github/workflows/ci.yml`); `wait_until`'s timeout panic now carries
+`timeout_diag` (loop panicked vs. budget exhausted vs. exited normally), so
+any future timeout self-reports its cause. For local strict runs against a
+remote dev DB, set the same env var (`ZIMSERVICE_LOOP_TEST_BUDGET_SECS=300`)
+before `cargo test`.
+
+**How to recognize it.** A red gate whose panic text ends in
+"(loop task still running — budget exhausted under load)" is this class;
+a rerun clears it. A panic text ending in "(loop task PANICKED: ...)" is a
+real defect — chase it.
+
+**Do NOT** change production loop semantics or the test's assertion
+structure to fix this class: the 2026-11 review verified the race-free paths
+above, and further test-only hardening would paper over a failure mode that
+does not exist in the code.
+
 ## Running the DB-gated tests
 
 Most DB tests skip silently unless a database is reachable and required:

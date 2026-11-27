@@ -21,6 +21,57 @@ const ZIM_CARD_CONTROLS = {
 };
 let zimsData = [];
 
+// ── Library filter row (client-side over the last /list payload) ───────────
+const filterText = document.getElementById('zimFilterText');
+const filterCategory = document.getElementById('zimFilterCategory');
+const filterLanguage = document.getElementById('zimFilterLanguage');
+const filterStatus = document.getElementById('zimFilterStatus');
+
+// (Re)populate the filter selects from the current library data, keeping a
+// selection if it still exists.
+function populateFilters() {
+  const cats = [...new Set(zimsData.map(effectiveCategory).filter(Boolean))].sort();
+  const langs = [...new Set(zimsData.map(z => z.language || '').filter(Boolean))].sort();
+  const statuses = [...new Set(zimsData.map(z => z.index_status || '').filter(Boolean))].sort();
+  const fill = (sel, values) => {
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">All</option>' +
+      values.map(v => `<option value="${esc(v)}"${cur === v ? ' selected' : ''}>${esc(v)}</option>`)
+        .join('');
+  };
+  fill(filterCategory, cats);
+  fill(filterLanguage, langs);
+  fill(filterStatus, statuses);
+}
+
+// The ZIM card title: the metadata display_title once it differs from the
+// pre-index stub (raw name with underscores replaced by spaces), else the
+// prettified stub title.
+function cardTitle(z) {
+  const stub = (z.name || '').replace(/_/g, ' ');
+  return z.display_title && z.display_title !== stub ? z.display_title : stubTitle(z.name);
+}
+
+// ZIMs passing the current filter row (text over title/name/description/
+// category + category + language + index-status selects).
+function visibleZims() {
+  const q = (filterText.value || '').trim().toLowerCase();
+  const cat = filterCategory.value;
+  const lang = filterLanguage.value;
+  const status = filterStatus.value;
+  return zimsData.filter(z => {
+    if (cat && effectiveCategory(z) !== cat) return false;
+    if (lang && (z.language || '') !== lang) return false;
+    if (status && z.index_status !== status) return false;
+    if (q) {
+      const hay = [z.name, cardTitle(z), z.description || '', effectiveCategory(z)]
+        .join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
 async function loadLibrary() {
   const bar = document.getElementById('statusBar');
   try {
@@ -36,6 +87,8 @@ async function loadLibrary() {
       `<span><span class="dot ${health.qbit_connected ? 'ok' : 'bad'}"></span>qBittorrent ` +
       `${health.qbit_connected ? 'connected' : 'not configured'}</span>` +
       `<a class="btn btn-sm" href="/openapi.json">API</a>`;
+    populateFilters();
+    document.getElementById('filterBar').hidden = !zimsData.length;
     renderZims();
   } catch (e) {
     bar.innerHTML =
@@ -45,20 +98,23 @@ async function loadLibrary() {
 
 function renderZims() {
   const grid = document.getElementById('zims');
+  const zims = visibleZims();
   if (!zimsData.length) {
     grid.innerHTML =
       '<div class="empty">No ZIM files found. Add one via Downloads below, or place a '
       + '.zim file in the configured ZIM directory.</div>';
     return;
   }
-  grid.innerHTML = zimsData.map(z => {
+  if (!zims.length) {
+    grid.innerHTML = '<div class="empty">No ZIMs match the filter above.</div>';
+    return;
+  }
+  grid.innerHTML = zims.map(z => {
     const pct = Math.min(MAX_PERCENT, Math.round((z.index_progress || 0) * 100));
     const bar = (z.index_status === 'indexing' || z.index_status === 'pending')
       ? `<div class="prog"><div style="width:${pct}%"></div></div>` : '';
-    const metaBadges =
-      `<span class="badge">${esc(z.language)}</span>`
-      + ` ${z.category ? `<span class="badge">${esc(z.category)}</span>` : ''}`
-      + ` ${z.date ? `<span class="badge">${esc(z.date)}</span>` : ''}`;
+    const cat = effectiveCategory(z);
+    const catBadge = cat ? `<span class="badge badge-cat">${esc(cat)}</span>` : '';
     // Content-integrity record (SEC): short observed SHA-256 (full hash in
     // the tooltip), a "publisher verified" badge when the source declared a
     // claim and it matched, and a drift warning when the same identity
@@ -85,10 +141,19 @@ function renderZims() {
       : '';
     return `
     <div class="zim-card">
-      <h3>${esc(z.display_title)}</h3>
+      <div class="zim-card-top">
+        <div class="zim-title-block">
+          <h3 class="zim-title">${esc(cardTitle(z))}</h3>
+          <div class="zim-filename" title="${esc(z.name)}">${esc(z.name)}</div>
+        </div>
+        <div class="zim-badges">
+          ${catBadge}
+          <span class="badge">${esc(z.language)}</span>
+          ${z.date ? `<span class="badge">${esc(z.date)}</span>` : ''}
+          ${integrityBadges}
+        </div>
+      </div>
       <div class="meta">
-        <div>${metaBadges}</div>
-        <div>${integrityBadges}</div>
         <div>${fmtNum(z.entry_count)} entries · ${fmtBytes(z.file_size)}</div>
         <div>${fmtNum(z.indexed_entries)} indexed · ${pct}%</div>
         ${bar}
@@ -102,11 +167,16 @@ function renderZims() {
       </div>
       <div class="zim-actions">
         <a class="btn" href="/search.html?q=&zim=${encodeURIComponent(z.name)}">Search</a>
-        <a class="btn" href="/settings.html#zim-${encodeURIComponent(z.name)}">Settings</a>
       </div>
     </div>`;
   }).join('');
 }
+
+// ── Filter row events ─────────────────────────────────────────────────────
+filterText.addEventListener('input', renderZims);
+filterCategory.addEventListener('change', renderZims);
+filterLanguage.addEventListener('change', renderZims);
+filterStatus.addEventListener('change', renderZims);
 
 // Per-ZIM settings (immediate save)
 document.getElementById('zims').addEventListener('change', async (e) => {

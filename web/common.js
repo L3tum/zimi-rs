@@ -1,5 +1,7 @@
 /* exported apiFetch, apiJson, esc, fmtBytes, fmtEta, fmtNum,
-   snippetHtml, toast, zimControls, CATEGORY_SAVE_DEBOUNCE_MS,
+   snippetHtml, toast, zimControls, deriveCategory, deriveLanguage,
+   effectiveCategory, stubTitle,
+   CATEGORY_SAVE_DEBOUNCE_MS,
    SAVED_MARKER_FADE_MS */
 'use strict';
 
@@ -9,10 +11,10 @@ const TOAST_AUTO_DISMISS_MS = 3000;
 // Base unit for human-readable byte formatting (1 KB = 1024 B, and so on).
 const BYTES_PER_UNIT = 1024;
 // Debounce before an auto-saved category is PUT to the server (ms).
-// Shared by the library page and the settings page.
+// Used by the library page's per-card category input.
 const CATEGORY_SAVE_DEBOUNCE_MS = 800;
 // How long the "saved ✓" marker stays visible before fading (ms).
-// Shared by the library page and the settings page.
+// Used by the library page's per-card category input.
 const SAVED_MARKER_FADE_MS = 1200;
 
 // ── HTML escape ──────────────────────────────────────────────────────────
@@ -128,11 +130,47 @@ function snippetHtml(raw) {
   return out;
 }
 
+// ── Category / language derivation from the ZIM name ────────────────────
+// Categories are auto-derived from the ZIM name: the first `_`-segment,
+// first letter upper-cased (`wikipedia_en_all_maxi_2024-06` → "Wikipedia").
+// The user-set free-text `category` field remains an optional manual
+// override (see effectiveCategory).
+function deriveCategory(name) {
+  const first = String(name || '').split('_')[0] || '';
+  return first ? first.charAt(0).toUpperCase() + first.slice(1) : '';
+}
+
+// Language code from the name: the second `_`-segment when it looks like a
+// language tag (`wikipedia_en_all…` → "en"); '' otherwise.
+function deriveLanguage(name) {
+  const seg = String(name || '').split('_')[1] || '';
+  return /^[a-z]{2,3}(-[a-z]{2,4})*$/.test(seg) ? seg : '';
+}
+
+// Effective category shown for a ZIM: the user-set `category` if non-empty,
+// else the name-derived one.
+function effectiveCategory(z) {
+  return (z.category && String(z.category).trim()) || deriveCategory(z.name) || '';
+}
+
+// Prettified stub title for a not-yet-indexed ZIM (whose display_title is
+// the raw name with underscores replaced by spaces): first `_`-segment
+// title-cased + the remaining segments in parens, trailing date segment
+// dropped. `wikipedia_en_all_maxi_2024-06` → "Wikipedia (en, all, maxi)".
+function stubTitle(name) {
+  const segs = String(name || '').split('_').filter(Boolean);
+  if (!segs.length) return String(name || '');
+  if (segs.length > 1 && /^(\d{4}(-\d{2}){0,2}|\d{6})$/.test(segs[segs.length - 1]))
+    segs.pop(); // trailing date segment (2024 / 2024-06 / 2024-06-01 / 202406)
+  const head = segs[0].charAt(0).toUpperCase() + segs[0].slice(1);
+  const rest = segs.slice(1).join(', ');
+  return rest ? `${head} (${rest})` : head;
+}
+
 // ── Per-ZIM controls (embed toggle + category input + saved marker) ─────
-// Shared by the library page (zim-card) and the settings page (zim-row),
-// which render the same controls with page-local classes and data-* attribute
-// names (data-embed vs data-zembed, …). The per-page parts are passed in via
-// `p`: { toggleTitle, embedAttr, catAttr, msgClass, msgAttr, msgText, labelHtml }
+// Rendered on the library page's ZIM cards (web/index.js). The per-page parts
+// are passed in via `p`: { toggleTitle, embedAttr, catAttr, msgClass, msgAttr,
+// msgText, labelHtml }.
 function zimControls(z, p) {
   return `
       <label class="toggle" title="${p.toggleTitle}">

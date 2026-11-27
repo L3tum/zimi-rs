@@ -42,14 +42,6 @@ h1 { font-size: 22px; margin-bottom: 6px; }
 .save-btn:disabled { opacity: .5; cursor: not-allowed; }
 .msg { font-size: 13px; white-space: pre-line; max-width: 600px; }
 .msg.success { color: var(--green); } .msg.error { color: var(--red); }
-/* Per-ZIM */
-.zim-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid #21262d; font-size: 13px; }
-.zim-row:last-child { border-bottom: none; }
-.zim-row .zname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.zim-row input[type=text] { width: 180px; padding: 5px 8px; border-radius: 4px; border: 1px solid var(--border); background: #0d1117; color: var(--fg); font-size: 12px; }
-.zim-row input:focus { outline: none; border-color: var(--accent); }
-.zim-row .zmsg { font-size: 11px; color: var(--green); opacity: 0; transition: opacity .3s; }
-.zim-row.flash { background: rgba(88,166,255,.07); border-radius: 6px; }
 </style>
 </head>
 <body>
@@ -57,17 +49,13 @@ h1 { font-size: 22px; margin-bottom: 6px; }
   <span class="brand">zimservice</span>
   <a href="/">Library</a>
   <a href="/search.html">Search</a>
+  <a href="/catalog.html">Catalog</a>
   <a href="/settings.html" class="active">Settings</a>
 </nav>
 <div class="container">
   <h1>Settings</h1>
-  <div class="sub">Changes apply immediately (runtime). 🔒 fields are fixed by environment (set the env var and restart zimservice).</div>
+  <div class="sub">Changes apply immediately (runtime). 🔒 fields are fixed by environment (set the env var and restart zimservice). Per-ZIM settings (embedding, category) live on the <a href="/">Library</a> cards.</div>
   <div id="sections"><div class="sub">Loading…</div></div>
-
-  <div class="section">
-    <h2>Per-ZIM</h2>
-    <div id="zimRows"><div class="sub">Loading…</div></div>
-  </div>
 
   <div class="save-bar">
     <button class="save-btn" id="save" disabled>Save</button>

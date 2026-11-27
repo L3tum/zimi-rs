@@ -498,6 +498,11 @@ pub async fn build_state(
             at_unix: 0,
         })),
         notify,
+        // Shared feed cache: `None` = "feed never fetched" — the first
+        // configured `GET /catalog` request OR poller `opds_check` pays
+        // the fetch; afterwards both consumers reuse it within the TTL
+        // (2026-11 review: the poller no longer fetches its own copy).
+        feed_cache: Arc::new(crate::torrent::opds::FeedCache::new()),
     })
 }
 

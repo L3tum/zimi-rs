@@ -541,6 +541,14 @@ pub static SETTING_DEFS: std::sync::LazyLock<[SettingDef; 43]> = std::sync::Lazy
             int_range: None,
             policy: SettingPolicy {
                 security_sensitive: true,
+                // S6: an operator-configurable URL that may point at a
+                // private LAN mirror (hostname = topology) — redacted from
+                // unauthenticated `GET /settings` callers, like
+                // `torrent.url`. (The feed's *contents* — the acquisition
+                // URLs themselves — are intentionally NOT redacted from
+                // unauthenticated `GET /catalog`; see that handler's
+                // module docs.)
+                topology: true,
                 // `validate_download_url` gates the catalog on
                 // `downloads.allow_private_networks`.
                 url: Some(UrlPolicy {
