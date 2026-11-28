@@ -527,13 +527,44 @@ const HOLDER_START_TOLERANCE_SECS: u64 = 5;
 /// Without this check such a restart refuses startup forever: the process
 /// "holding" the lock is the starting instance itself.
 ///
+/// **Edge cases where the steal is the wrong direction (2026-11 review —
+/// documented, no code change):**
+///
+/// (a) The branch is conservative-refusal in the normal single-deployment
+/// case — it fires only when the evidence proves the lock stale, so the
+/// steal is the self-heal. With two instances sharing one `zim_dir` — the
+/// deployment the README explicitly warns against ("at most one `serve`
+/// per `zim_dir") — it flips to an aggressive steal: fresh container PID
+/// namespaces commonly reuse small PIDs, so the process at the recorded
+/// PID in the starting instance's own fresh namespace is often its own
+/// just-started zimservice process (started after the file by
+/// construction), and the warned-against setup turns a stale-lockfile
+/// refusal into a lockfile race — the starting instance removes the other
+/// instance's live lock file and both run on the same `zim_dir`.
+///
+/// (b) An NTP step-back larger than the 5 s tolerance between the holder's
+/// start and its lock-file write makes a genuine holder look like it
+/// started after its own lock file: the branch fires for the holder's own
+/// file, so a second instance self-steals it and starts alongside the
+/// genuine holder. The saturating arithmetic in the function body makes
+/// this non-panicking, not non-inverting — the inversion still happens.
+///
 /// Returns `None` (→ keep the historical refuse behavior) when either time
 /// cannot be established: non-Linux (no /proc), unreadable /proc entries,
 /// or a legacy one-line lock file without a creation timestamp.
 fn holder_started_after_lock_file(pid: u32, created_ts: Option<u64>) -> Option<String> {
     let created_ts = created_ts?;
     let start_unix = process_start_unix_time(pid)?;
-    (start_unix > created_ts + HOLDER_START_TOLERANCE_SECS).then(|| {
+    // The gap is saturated (total-order-safe): an NTP step-back between
+    // the holder's start and the lock-file write can make `created_ts`
+    // read later than the holder's reconstructed start time — a genuine
+    // holder looking like it "started after its own lock file" — and a
+    // corrupt timestamp can be arbitrarily large. Saturating the gap to
+    // zero classifies either case as holder-started-first → conservative
+    // refusal (the safe direction) where a plain subtraction would
+    // underflow in debug.
+    let age = start_unix.saturating_sub(created_ts);
+    (age > HOLDER_START_TOLERANCE_SECS).then(|| {
         format!(
             "recorded PID {pid} is alive (and named zimservice) but started \
              at unix {start_unix} — after this lock file was created (unix \

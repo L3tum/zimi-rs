@@ -9,16 +9,6 @@ const DOWNLOAD_POLL_INTERVAL_MS = 3000;
 const LIBRARY_REFRESH_INTERVAL_MS = 15000;
 
 // ── Library ─────────────────────────────────────────────────────────────
-// Per-page parts of the shared zimControls() markup (see web/common.js).
-const ZIM_CARD_CONTROLS = {
-  toggleTitle: 'Enable semantic (embedding) search for this ZIM',
-  embedAttr: 'embed',
-  labelHtml: '<span title="Embedding">embed</span>',
-  catAttr: 'cat',
-  msgClass: 'cat-saved',
-  msgAttr: 'catmsg',
-  msgText: '✓',
-};
 let zimsData = [];
 
 // ── Library filter row (client-side over the last /list payload) ───────────
@@ -33,15 +23,9 @@ function populateFilters() {
   const cats = [...new Set(zimsData.map(effectiveCategory).filter(Boolean))].sort();
   const langs = [...new Set(zimsData.map(z => z.language || '').filter(Boolean))].sort();
   const statuses = [...new Set(zimsData.map(z => z.index_status || '').filter(Boolean))].sort();
-  const fill = (sel, values) => {
-    const cur = sel.value;
-    sel.innerHTML = '<option value="">All</option>' +
-      values.map(v => `<option value="${esc(v)}"${cur === v ? ' selected' : ''}>${esc(v)}</option>`)
-        .join('');
-  };
-  fill(filterCategory, cats);
-  fill(filterLanguage, langs);
-  fill(filterStatus, statuses);
+  fillSelect(filterCategory, cats);
+  fillSelect(filterLanguage, langs);
+  fillSelect(filterStatus, statuses);
 }
 
 // The ZIM card title: the metadata display_title once it differs from the
@@ -163,7 +147,7 @@ function renderZims() {
         </div>
       </div>
       <div class="zim-settings">
-        ${zimControls(z, ZIM_CARD_CONTROLS)}
+        ${zimControls(z)}
       </div>
       <div class="zim-actions">
         <a class="btn" href="/search.html?q=&zim=${encodeURIComponent(z.name)}">Search</a>
@@ -173,7 +157,15 @@ function renderZims() {
 }
 
 // ── Filter row events ─────────────────────────────────────────────────────
-filterText.addEventListener('input', renderZims);
+// Text filter: ~150 ms debounce (same pattern as the catalog page's `q`
+// filter) — rapid typing coalesces into one render instead of re-rendering
+// the card grid on every keystroke (select filters stay immediate: their
+// `change` event fires on commit, not per keystroke).
+let textDebounce = null;
+filterText.addEventListener('input', () => {
+  clearTimeout(textDebounce);
+  textDebounce = setTimeout(renderZims, 150);
+});
 filterCategory.addEventListener('change', renderZims);
 filterLanguage.addEventListener('change', renderZims);
 filterStatus.addEventListener('change', renderZims);

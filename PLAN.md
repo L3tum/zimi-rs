@@ -37,7 +37,7 @@ operator via interactive questions.
   "available but not downloaded" list anywhere in the UI.
 - The OPDS plumbing already exists in `src/torrent/opds.rs`:
   - `pub async fn fetch_catalog(settings, opds_url)` — SSRF-validated
-    (`validate_download_url`), manual per-hop redirect pinning, 25 MiB byte
+    (`validate_download_url`), manual per-hop redirect pinning, 10 MiB byte
     budget, 30 s timeout.
   - `pub fn catalog_name_from_url(url)` — filename stem without `.zim`.
   - `pub fn parse_catalog(bytes)` → `Vec<OpdsEntry>` (`id`, `title`,
@@ -157,12 +157,19 @@ operator via interactive questions.
     5. Response in feed order (Kiwix feed is title-sorted already).
   - Pure helper `map_entries(feed_entries, local_names) -> Vec<…>` for
     unit tests.
-- **Feed cache**: `AppState.catalog_cache:
-  Arc<Mutex<Option<CatalogCache>>>`, `CatalogCache { fetched_at: Instant,
-  entries: Vec<(name, title, updated, download_url)> }`,
-  `CATALOG_CACHE_TTL = 1h`. Only the *feed* is cached; the `downloaded`
-  comparison is always fresh. Documented on the field (state.rs header note:
-  field count/module list comment updated accordingly).
+- **Feed cache**: `AppState.feed_cache: Arc<FeedCache>` — `FeedCache`
+  is the domain-layer type `torrent::opds::FeedCache` (internally a
+  `std::sync::Mutex<Option<CatalogCache>>`), consulted directly by BOTH
+  consumers — `serve::handlers::catalog` (the `GET /catalog` browser)
+  and `torrent::poller::opds` (the auto-update check); one fetch serves
+  page + poller (R5: no handler-layer caching type).
+  `CatalogCache { fetched_at: chrono::DateTime<Utc>,
+  entries: Vec<CachedCatalogEntry> }`, where
+  `CachedCatalogEntry { name, title, updated: Option<String>,
+  download_url, digest }`; `CATALOG_CACHE_TTL = 1h`. Only the *feed* is
+  cached; the `downloaded` comparison is always fresh. Documented on the
+  field (state.rs header note: field count/module list comment updated
+  accordingly).
 - Routing: `.route("/catalog", axum::routing::get(handlers::catalog_list))`
   in `src/serve/mod.rs`; module + re-export in `src/serve/handlers/mod.rs`.
 - OpenAPI: register `catalog_list` path + both schemas in

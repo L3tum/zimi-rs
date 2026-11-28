@@ -125,23 +125,27 @@ test('catalog: queued download (GET /downloads) flips the entry to Queued…', a
 
 test('catalog: text filter matches title or name (debounced ~150 ms)', async (t) => {
   const { handler } = catalogFetch();
-  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  // Fake timers (bootPage timers: true): the page's ~150 ms debounce
+  // setTimeout is captured by the harness instead of scheduled on the
+  // real clock, so the test fires it deterministically with
+  // timers.flush(150) — no real-time wait, no load-induced flake on CI.
+  const booted = bootPage('catalog.html', { fetchHandler: handler, timers: true });
   t.after(() => booted.window.close());
   await tick();
   const q = booted.doc.getElementById('q');
-  // The text filter render is debounced (~150 ms, web/catalog.js), so each
-  // keystroke assertion waits out the debounce window first.
+  // The text filter render is debounced (~150 ms, web/catalog.js): fire
+  // the captured debounce timer before each keystroke assertion.
   q.value = 'wikipedia';
   q.dispatchEvent(new booted.window.Event('input'));
-  await tick(180);
+  await booted.timers.flush(150);
   assert.deepEqual(rowTitles(booted.doc), ['Wikipedia (en) — Maximum']);
   q.value = 'ted2024_multimaxi'; // matches the raw name, not the title
   q.dispatchEvent(new booted.window.Event('input'));
-  await tick(180);
+  await booted.timers.flush(150);
   assert.deepEqual(rowTitles(booted.doc), ['TED Talks (multimaxi)']);
   q.value = 'zzz';
   q.dispatchEvent(new booted.window.Event('input'));
-  await tick(180);
+  await booted.timers.flush(150);
   assert.equal(rowsOf(booted.doc).length, 0);
   assert.equal(booted.doc.getElementById('emptyBox').hidden, false, 'no-match message shown');
 });
@@ -399,4 +403,153 @@ test('catalog: queue draining re-derives downloaded flags from GET /list', async
     rowsOf(booted.doc)[0].querySelector('.dl-btn'), null,
     'no Download button once downloaded',
   );
+});
+
+// ── Open-mode queue-state correlation (SEC-L1 redacts row urls) ──────────
+// In open mode (no password set) GET /downloads redacts every row's
+// url/name/error to the literal "[redacted]" sentinel, but id + status
+// are never redacted — so rows THIS page enqueued are tracked by the id
+// POST /downloads returns (web/catalog.js selfRows).
+
+test('catalog: open mode — redacted row keeps our queued entry Queued… via id', async (t) => {
+  // The entry this page POSTs must stay "Queued…" while its row (id 7)
+  // is queued. Before the id-correlation fix, the sentinel row reverted
+  // the optimistic badge on the same-tick poll (activeUrls would hold
+  // the literal "[redacted]", never matching the entry's download_url).
+  // Fresh local entries: the shared ENTRIES const is mutated by the
+  // queue-draining test (refreshDownloadedFlags writes e.downloaded),
+  // so reusing ENTRIES would leak `downloaded: true` into this test.
+  const entries = [entry()];
+  const handler = (url, opts) => {
+    if (url === '/downloads') {
+      if (opts && opts.method === 'POST') {
+        return Promise.resolve({
+          status: 200, ok: true, json: async () => ({ id: 7, status: 'queued' }),
+        });
+      }
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          downloads: [{ id: 7, name: '[redacted]', url: '[redacted]', status: 'queued' }],
+        }),
+      });
+    }
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          configured: true, fetched_at: '2026-01-01T00:00:00Z',
+          count: entries.length, entries,
+        }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  assert.ok(
+    !rowsOf(booted.doc)[0].innerHTML.includes('badge-queued'),
+    'pre-existing redacted row does not claim our entry before we POST',
+  );
+  const btn = rowsOf(booted.doc)[0].querySelector('.dl-btn');
+  btn.dispatchEvent(new booted.window.MouseEvent('click', { bubbles: true }));
+  await tick(); // POST settles + the click handler's pollDownloads() runs
+  const row = rowsOf(booted.doc)[0];
+  assert.ok(row.innerHTML.includes('badge-queued'),
+    'id-correlated row keeps the Queued… badge (no sentinel revert)');
+  assert.equal(row.querySelector('.dl-btn').disabled, true);
+});
+
+test('catalog: open mode — redacted queued rows never claim an entry', async (t) => {
+  // No POST is performed: a redacted row's url is the sentinel, not a
+  // URL, so it can never match an entry's download_url → no "Queued…".
+  // Fresh local entries (the shared ENTRIES const is mutated by the
+  // queue-draining test — see the first open-mode test's note).
+  const entries = [entry()];
+  const handler = (url) => {
+    if (url === '/downloads') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          downloads: [
+            { id: 3, name: '[redacted]', url: '[redacted]', status: 'queued' },
+            { id: 4, name: '[redacted]', url: '[redacted]', status: 'downloading' },
+          ],
+        }),
+      });
+    }
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          configured: true, fetched_at: '2026-01-01T00:00:00Z',
+          count: entries.length, entries,
+        }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  for (const row of rowsOf(booted.doc)) {
+    assert.ok(!row.innerHTML.includes('badge-queued'),
+      'no entry claimed by a sentinel row');
+  }
+  assert.ok(rowsOf(booted.doc)[0].innerHTML.includes('badge-available'),
+    'our entry stays Available');
+});
+
+test('catalog: open mode — our row reaching a terminal status drops out', async (t) => {
+  // After enrolling selfRows via POST (fixture returns id 7), row 7
+  // completes → it leaves the active set, selfRows drops it, and the
+  // entry flips back to Available (instead of waiting for the whole
+  // queue to drain).
+  // Fresh local entries (the shared ENTRIES const is mutated by the
+  // queue-draining test — see the first open-mode test's note).
+  const entries = [entry()];
+  let dlRows = [{ id: 7, name: '[redacted]', url: '[redacted]', status: 'queued' }];
+  const handler = (url, opts) => {
+    if (url === '/downloads') {
+      if (opts && opts.method === 'POST') {
+        return Promise.resolve({
+          status: 200, ok: true, json: async () => ({ id: 7, status: 'queued' }),
+        });
+      }
+      return Promise.resolve({
+        status: 200, ok: true, json: async () => ({ downloads: dlRows }),
+      });
+    }
+    if (url === '/list') {
+      return Promise.resolve({
+        status: 200, ok: true, json: async () => ({ zims: [] }),
+      });
+    }
+    if (url === '/catalog') {
+      return Promise.resolve({
+        status: 200, ok: true,
+        json: async () => ({
+          configured: true, fetched_at: '2026-01-01T00:00:00Z',
+          count: entries.length, entries,
+        }),
+      });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const btn = rowsOf(booted.doc)[0].querySelector('.dl-btn');
+  btn.dispatchEvent(new booted.window.MouseEvent('click', { bubbles: true }));
+  await tick();
+  assert.ok(rowsOf(booted.doc)[0].innerHTML.includes('badge-queued'),
+    'Queued… while our row is queued');
+  // Row 7 completes: terminal status → out of the active set.
+  dlRows = [{ id: 7, name: '[redacted]', url: '[redacted]', status: 'complete' }];
+  await booted.window.pollDownloads();
+  await tick(); // refreshDownloadedFlags() is fire-and-forget inside pollDownloads
+  const rowHtml = rowsOf(booted.doc)[0].innerHTML;
+  assert.ok(!rowHtml.includes('badge-queued'), 'terminal row drops out of the active set');
+  assert.ok(rowHtml.includes('badge-available'), 'entry back to Available');
 });

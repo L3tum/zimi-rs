@@ -226,6 +226,96 @@ mod tests {
         );
     }
 
+    /// T1 (2026-11 review): the warm-cache branch of `opds_check` — when
+    /// the shared feed cache (`torrent::opds::FeedCache`, the same `Arc`
+    /// the `GET /catalog` handler publishes into) already holds a fresh
+    /// view for the configured URL, the check reuses the cached entries
+    /// and performs **NO** HTTP request; only a cold cache reaches
+    /// `fetch_catalog`. This branch was untested until T1.
+    ///
+    /// Regression proof for "warm ⇒ no fetch": the configured URL is a
+    /// PUBLIC IP literal (`http://93.184.216.34/opds` — example.com's
+    /// address). It passes `validate_download_url`'s SSRF gate WITHOUT any
+    /// DNS lookup (IP-literal hosts are range-checked directly by
+    /// `assert_host_not_blocked`) and is not loopback — so any HTTP this
+    /// test could trigger would be a *real* GET at that public host on
+    /// port 80. That path is not an OPDS feed (`GET http://example.com/opds`
+    /// returns HTTP 404, verified from this host's network, 2026-11), and
+    /// `fetch_catalog`'s non-2xx guard turns a non-2xx response into an
+    /// `Error::Http` (→ 502 "upstream request failed"); on networks where
+    /// the raw IP literal is unreachable at all, the reqwest connection
+    /// failure surfaces the same way via `Error::Http`. Either failure
+    /// mode makes `opds_check()` return `Err(...)` — so `Ok(())` below is
+    /// achievable ONLY through the cache-hit branch. If a future change
+    /// made the warm path refetch (or bypassed the cache), this test
+    /// would fail (or at least perform real network I/O on every run) —
+    /// which is why there is deliberately NO contrasting cold-cache test
+    /// against this URL.
+    ///
+    /// Empty `ZimManager` tempdir → no local ZIMs → `find_updates`
+    /// produces nothing → `queue_opds_updates` early-returns Ok without
+    /// touching the DB, so the test runs DB-less (`dead_pool`).
+    #[tokio::test]
+    async fn opds_check_warm_feed_cache_skips_fetch() {
+        const URL: &str = "http://93.184.216.34/opds";
+        let pool = crate::testing::dead_pool();
+        let mut map = crate::settings::default_settings();
+        // Pass every early-return gate in `opds_check` (master switch,
+        // auto-update opt-in, non-empty URL) so the check REACHES the
+        // shared feed cache. `downloads.allow_private_networks` stays at
+        // its seed default `false`.
+        map.insert(
+            crate::settings::KEY_TORRENT_ENABLED.into(),
+            serde_json::json!(true),
+        );
+        map.insert(KEY_TORRENT_AUTO_UPDATE.into(), serde_json::json!(true));
+        map.insert(KEY_TORRENT_OPDS_URL.into(), serde_json::json!(URL));
+        let settings = crate::settings::SettingsCache::new_with_map(
+            pool.clone(),
+            map,
+            std::collections::HashMap::new(),
+        );
+
+        // Warm the shared cache the way a just-served `GET /catalog` (or a
+        // prior poller cycle) would: production shares ONE
+        // `Arc<FeedCache>` between the catalog handler and the poller
+        // (`AppState.feed_cache`, wired in `main.rs`).
+        let feed_cache = std::sync::Arc::new(crate::torrent::opds::FeedCache::new());
+        feed_cache.store(
+            URL,
+            vec![crate::torrent::opds::CachedCatalogEntry {
+                name: "wikipedia_en_all_maxi_2024-06".into(),
+                title: Some("Wikipedia EN".into()),
+                updated: Some("2024-07-02T10:00:00Z".into()),
+                download_url:
+                    "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2024-06.zim"
+                        .into(),
+                digest: None,
+            }],
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let zims = crate::zim::ZimManager::new(tmp.path().to_path_buf(), pool.clone());
+        let poller = DownloadPoller::new(
+            pool.clone(),
+            pool,
+            settings,
+            zims,
+            feed_cache,
+            crate::torrent::QbitClientCache::new(),
+            None,
+            String::new(),
+            String::new(),
+        );
+
+        // `Ok(())` is only reachable via the cache-hit branch (see the
+        // regression proof above) — no HTTP, no DB.
+        poller
+            .opds_check()
+            .await
+            .expect("warm feed cache must serve the check without any HTTP");
+    }
+
     /// TEST-5 (CI-DB): B10 guard — an update whose URL already has a queued
     /// row is skipped; a new URL is inserted as `queued`.
     #[tokio::test]

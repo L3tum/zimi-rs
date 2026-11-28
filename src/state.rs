@@ -5,13 +5,14 @@
 //! uses only 1–3 of the fields.
 //!
 //! Regrouping the fields into sub-states (e.g. `core` / `downloads` /
-//! `settings`) was evaluated and rejected: the fields belong to 9
+//! `settings`) was evaluated and rejected: the fields belong to 8
 //! distinct top-level modules (`db` ×4, `settings`, `zim`, `search`,
-//! `torrent`, `health` ×2, `access` ×2, `serve::handlers::catalog` ×1 —
-//! the OPDS feed cache — plus the two `embed` build-state fields
-//! `build_probe` / `index_building`) and every handler group would
-//! still span more than one sub-state, so sub-states would add indirection
-//! without narrowing any handler's surface. Per-handler extractor narrowing is
+//! `torrent` ×2 — the qBittorrent client cache + the OPDS feed cache
+//! (`torrent::opds::FeedCache`, domain-layer per R5), `health` ×2,
+//! `access` ×2, and the three `embed` build-state fields
+//! `build_probe` / `index_building` / `vector_index_snapshot`) and every
+//! handler group would still span more than one sub-state, so sub-states
+//! would add indirection without narrowing any handler's surface. Per-handler extractor narrowing is
 //! deferred for the same reason: each handler reads only 1–3 fields, so
 //! extractors would duplicate the struct's doc comments rather than remove
 //! coupling. Re-evaluate the same question whenever a field is added to or

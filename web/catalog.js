@@ -25,6 +25,7 @@ const DL_POLL_INTERVAL_MS = 5000;
 let entries = [];
 let fetchedAt = '';        // feed fetch timestamp (server, RFC3339)
 let activeUrls = new Set(); // URLs with a queued/downloading download
+let selfRows = new Map(); // url -> download-row id (rows this page enqueued)
 let shown = 0;             // rows rendered so far (chunk cursor)
 let dlPoll = null;
 
@@ -84,8 +85,7 @@ function visible() {
   const lang = langEl.value;
   const avail = availEl.value;
   return entries.filter((e) => {
-    if (q && !(e.title.toLowerCase().includes(q)
-      || e.name.toLowerCase().includes(q))) return false;
+    if (q && !(e._titleL.includes(q) || e._nameL.includes(q))) return false;
     if (cat && e._cat !== cat) return false;
     if (lang && e._lang !== lang) return false;
     if (avail === 'yes' && !e.downloaded) return false;
@@ -94,14 +94,18 @@ function visible() {
   });
 }
 
-// Precompute the derived category/language once per feed load (2026-11
-// deferred work, Perf m2): without this the filter's keystroke path would
-// re-run `deriveCategory`/`deriveLanguage` (string split + regex) per
-// entry per keystroke — ~15k small allocations for a 5k-entry feed.
+// Precompute the derived category/language and the lowercased
+// title/name once per feed load (2026-11 deferred work, Perf m2):
+// without this the filter's keystroke path would re-run
+// `deriveCategory`/`deriveLanguage` (string split + regex) and the
+// `toLowerCase()` calls per entry per keystroke — ~15k small
+// allocations for a 5k-entry feed.
 function precompute() {
   for (const e of entries) {
     e._cat = deriveCategory(e.name);
     e._lang = deriveLanguage(e.name);
+    e._titleL = (e.title || '').toLowerCase();
+    e._nameL = (e.name || '').toLowerCase();
   }
 }
 
@@ -110,14 +114,8 @@ function precompute() {
 function populateFilters() {
   const cats = [...new Set(entries.map(e => e._cat).filter(Boolean))].sort();
   const langs = [...new Set(entries.map(e => e._lang).filter(Boolean))].sort();
-  const fill = (sel, values) => {
-    const cur = sel.value;
-    sel.innerHTML = '<option value="">All</option>' +
-      values.map(v => `<option value="${esc(v)}"${cur === v ? ' selected' : ''}>${esc(v)}</option>`)
-        .join('');
-  };
-  fill(catEl, cats);
-  fill(langEl, langs);
+  fillSelect(catEl, cats);
+  fillSelect(langEl, langs);
 }
 
 function render() {
@@ -177,10 +175,11 @@ async function load() {
 // ── Queued-state tracking (GET /downloads polling, index.js pattern) ─────
 
 // Re-derive the `downloaded` flags from the local library (GET /list)
-// after the download queue drains: the server-side flags were computed
-// when the feed was last fetched, so a ZIM that finished downloading
-// mid-session must flip to "Downloaded" without waiting for the next
-// feed refresh (the feed cache can be up to an hour old).
+// after the download queue drains: the server recomputes the flags
+// against the live local library on every GET /catalog, so a ZIM that
+// finished downloading mid-session flips to "Downloaded" immediately —
+// without re-fetching /catalog (whose browser response may be cached
+// up to 60 s by Cache-Control: max-age=60).
 async function refreshDownloadedFlags() {
   let data;
   try {
@@ -196,14 +195,39 @@ async function pollDownloads() {
   try {
     data = await apiJson('/downloads');
   } catch { return; }
+  const rows = data.downloads || [];
   const next = new Set(
-    (data.downloads || [])
-      .filter(d => d.status === 'queued' || d.status === 'downloading')
+    rows
+      // Skip rows whose url is the open-mode redaction sentinel — it is
+      // not a URL, so it can never match an entry's download_url.
+      .filter(d => d.url !== '[redacted]'
+        && (d.status === 'queued' || d.status === 'downloading'))
       .map(d => d.url),
   );
+  // WHY id-based correlation: in open mode every row's url is the
+  // "[redacted]" sentinel (SEC-L1), so URL-based correlation is
+  // impossible — but row id + status are never redacted, so rows this
+  // page created (POST /downloads -> {id}) are tracked by id. Rows from
+  // other sessions can't be correlated in open mode (documented
+  // limitation: they simply show as Available).
+  for (const [url, id] of selfRows) {
+    const row = rows.find(r => r.id === id);
+    if (row && (row.status === 'queued' || row.status === 'downloading'))
+      next.add(url); // this page's row is still active
+    else
+      selfRows.delete(url); // aged out of the queue window or terminal
+  }
   const wasActive = activeUrls.size > 0;
+  // Skip the full-table re-render when the active-URL set is unchanged
+  // (size + membership): the table shows per-row state only, so an
+  // unchanged queue would be a zero-visible-change swap. The drain
+  // transition still renders here, and refreshDownloadedFlags() renders
+  // again itself when the flags flip.
+  let changed = next.size !== activeUrls.size;
+  if (!changed)
+    for (const u of next) if (!activeUrls.has(u)) { changed = true; break; }
   activeUrls = next;
-  render();
+  if (changed) render();
   if (next.size && !dlPoll)
     dlPoll = setInterval(pollDownloads, DL_POLL_INTERVAL_MS);
   if (!next.size && dlPoll) { clearInterval(dlPoll); dlPoll = null; }
@@ -221,10 +245,11 @@ rowsEl.addEventListener('click', async (e) => {
   btn.disabled = true;
   btn.textContent = 'Queueing…';
   try {
-    await apiJson('/downloads', {
+    const created = await apiJson('/downloads', {
       method: 'POST',
       body: JSON.stringify({ url }),
     });
+    if (typeof created?.id === 'number') selfRows.set(url, created.id);
     activeUrls.add(url); // optimistic until the next poll confirms
     toast('Download queued');
     render();

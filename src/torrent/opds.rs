@@ -359,6 +359,16 @@ pub async fn fetch_catalog(settings: &SettingsCache, url: &str) -> Result<Vec<Op
         &|c, u| c.get(u).header("Accept", "application/atom+xml"),
     )
     .await?;
+    // Non-2xx = an error, not a fresh empty feed (the repo-standard guard
+    // idiom, same as the embed client and the qBittorrent auth path):
+    // without it, a failure response whose body is not valid OPDS XML (an
+    // HTML error page, an empty body, ...) would be parsed as a feed with
+    // 0 entries and then cached by the caller — `GET /catalog` stores
+    // whatever `fetch_catalog` returns — as a *fresh* empty feed for up
+    // to an hour (`CATALOG_CACHE_TTL`), masking the upstream failure. A
+    // non-2xx status is instead an `Error::Http`, which maps to a 502
+    // "upstream request failed" (`status_and_message` in `error.rs`).
+    let response = response.error_for_status().map_err(Error::Http)?;
     // Size budget (L1): a `Content-Length` over the cap is rejected BEFORE
     // reading (the common case — the catalog server sends it); the post-
     // read check covers chunked / lying bodies (mirrors the embed client's

@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn openapi_paths_match_route_table() {
         // Two-sided pinning, side 1 (ARCH-4): the utoipa `paths(...)` macro
-        // (24 handler refs collapsing to 18 unique path keys) must stay in
+        // (23 handler refs collapsing to 18 unique path keys) must stay in
         // sync with the axum route table in `serve::build_router`. The
         // routes intentionally absent from `paths(...)` are the web-UI
         // pages (/, /search.html, /settings.html, /catalog.html), the

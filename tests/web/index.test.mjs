@@ -282,13 +282,19 @@ test('renderZims: status filter hides ZIMs with other index statuses', async (t)
 
 test('renderZims: text filter matches title, name, description, category', async (t) => {
   const { fetchStub } = routingFetch(libraryRoutes());
-  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  const { window, doc, timers, close } = loadIndex({ fetch: fetchStub });
   t.after(close);
   await window.loadLibrary();
   const input = doc.getElementById('zimFilterText');
   const filter = async (q) => {
     input.value = q;
     input.dispatchEvent(new window.Event('input'));
+    // The render is debounced ~150 ms (web/index.js). This page boots with
+    // the harness's controllable timers (loadIndex → timers: true), so the
+    // debounce setTimeout is captured, not scheduled on the real clock:
+    // wait the window out by flushing captured timers (≤200 ms) instead
+    // of a real-time sleep, which would never fire the captured timer.
+    await timers.flush(200);
     return doc.getElementById('zims').innerHTML;
   };
   assert.ok(await filter('wiki en'), 'matches display_title');

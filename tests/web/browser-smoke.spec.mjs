@@ -74,16 +74,20 @@ test('catalog: page loads in a real browser without page errors', async ({ page 
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
 
-  // The catalog page boots against whatever `torrent.opds_url` the instance
-  // has configured — on the CI instance that is the default Kiwix feed, so
-  // the first load performs a real upstream fetch (seconds). We therefore
-  // assert the network-agnostic parts only: the page chrome exists in the
-  // DOM and load()'s boot path (fetch or its error branch) completes
-  // without an uncaught page error. Row-level rendering is covered by the
-  // network-free jsdom suite (tests/web/catalog.test.mjs).
-  await page.goto('/catalog.html', { waitUntil: 'networkidle', timeout: 120_000 });
+  // In CI the web-browser-smoke job empties `torrent.opds_url` right
+  // before booting the server (.github/workflows/ci.yml), so GET
+  // /catalog returns `configured: false` and the page renders its
+  // not-configured state — #notConfigured is shown, no upstream OPDS
+  // fetch is performed at all, and the load is deterministic. We assert
+  // that panel plus the page chrome; row-level rendering of a
+  // configured feed is covered by the network-free jsdom suite
+  // (tests/web/catalog.test.mjs).
+  await page.goto('/catalog.html');
 
-  // Static page chrome (present in the DOM regardless of fetch outcome).
+  // Deterministic not-configured state (CI empties the feed URL).
+  await expect(page.locator('#notConfigured')).toBeVisible();
+
+  // Static page chrome (present in the DOM regardless of feed state).
   await expect(page.locator('nav a[href="/catalog.html"]'))
     .toHaveCount(1, 'nav Catalog link');
   await expect(page.locator('nav a[href="/catalog.html"]')).toHaveClass(/active/);

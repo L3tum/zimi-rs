@@ -240,28 +240,30 @@ server-local paths (where downloaded files land) — expected for the operator-f
 file-status UI, relevant if the API is exposed beyond the operator.
 
 **`GET /catalog`** is a deliberate exception to that redaction (accepted
-trade-off, 2026-11 review): feed entries expose the acquisition
-`download_url` to unauthenticated readers. The catalog page exists to hand
-those URLs to users — redacting them for unauthenticated callers would be a
-dead feature in open mode (the default deployment, where the auth extractor
-is always false by design). The exception is safe under the threat model
-because open mode binds loopback only (enforced at startup) and open reads
-on a non-loopback bind are an explicit operator choice whose trust boundary
-is the listener's network position. The feed URL itself
-(`torrent.opds_url`) is a topology setting — `[redacted]` for
-unauthenticated `GET /settings` callers — and queued downloads still pass
-the SSRF validation in `POST /downloads`.
-
-**`GET /catalog` intentionally does NOT redact `download_url`** (accepted
-trade-off, 2026-11 review): the catalog page exists to hand users their ZIM
-acquisition URLs, and in open mode — the default deployment — the auth
-extractor is always unauthenticated by design, so redacting there would be
-a dead feature. The feed URL itself (`torrent.opds_url`) stays redacted
-from unauthenticated `GET /settings`, and every queued download still
-passes the SSRF validation in `POST /downloads`. The exposure is therefore
+trade-off, 2026-11 review): it intentionally does NOT redact feed
+entries' acquisition `download_url` for unauthenticated callers. The
+catalog page exists to hand users their acquisition URLs, and in open
+mode (the default deployment) the auth extractor is always false by
+design, so redacting there would be a dead feature; acquisition URLs are
+feed content, not operator topology. The configured feed URL itself
+(`torrent.opds_url`) is a topology setting and stays S6-redacted from
+unauthenticated `GET /settings`, and every queued download still passes
+the SSRF validation in `POST /downloads` — to put feed contents behind
+the auth gate instead, set `access.require_auth_for_reads` (password
+mode). The exception is safe under the threat model because open mode
+binds loopback only (enforced at startup) and open reads on a
+non-loopback bind are an explicit operator choice whose trust boundary
+is the listener's network position; the exposure is therefore
 config-conditional: an operator who points `torrent.opds_url` at a
 private-mirror feed while running open reads beyond the LAN exposes that
 feed's entry URLs to network peers (see Threat model).
+
+In open (passwordless) mode `GET /downloads` redacts each queue row's
+URL (SEC-L1), so the catalog page can only correlate queue state for
+downloads it enqueued itself (tracked by the download-row id its
+`POST /downloads` returns — row ids are never redacted); pre-existing
+queue rows from other sessions display as "Available" until the queue
+drains.
 
 ### At-rest encryption (SECURITY_KEY)
 

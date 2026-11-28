@@ -20,6 +20,7 @@ const commonJsGlobals = {
   apiFetch: 'readonly',
   apiJson: 'readonly',
   esc: 'readonly',
+  fillSelect: 'readonly',
   fmtBytes: 'readonly',
   fmtEta: 'readonly',
   fmtNum: 'readonly',

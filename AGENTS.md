@@ -121,6 +121,39 @@ structure to fix this class: the 2026-11 review verified the race-free paths
 above, and further test-only hardening would paper over a failure mode that
 does not exist in the code.
 
+## Flake note: `cmd_serve`'s SIGTERM branch has no wiring test
+
+`cmd_serve`'s graceful-shutdown `tokio::select!` (src/main.rs) includes
+`_ = terminated() => {}` — the branch that makes `docker stop` /
+`kill -TERM` run the graceful-shutdown path and release
+`.zimservice.lock` cleanly (guard drop unlinks it). The only coverage is
+the unit test `terminated_resolves_on_sigterm` (src/main.rs), which
+proves the signal future resolves on SIGTERM but **not** that the
+`select!` actually contains the branch — a refactor that dropped it would
+keep every test green while `docker stop` regresses to default-kill
+(stale lockfile left behind; the next start either refuses with the
+"another instance holds the lock" message or self-heals via the
+stale-lock logic). A wiring test would require spawning the real binary
+against a real database (DB-gated, binary-build-dependent), which is why
+this stays untested.
+
+**Failure signature if it regresses.** `docker stop` / SIGTERM leaves
+`.zimservice.lock` behind and the next start's startup logs show the lock
+contention.
+
+**Timing margin in the unit test itself.** `terminated_resolves_on_sigterm`
+sleeps 200 ms after spawning its waiter task, betting the spawned task has
+registered the PROCESS-WIDE SIGTERM handler before the test sends SIGTERM
+to itself (handler registration is synchronous inside
+`tokio::signal::unix::signal`, which the spawned task calls first — but
+only once the runtime schedules it). On a heavily loaded CI runner the
+signal can land before registration → the Rust default action terminates
+the whole test binary → `cargo test` aborts mid-suite with no
+test-failure line (the suite output just ends). That is the failure
+signature of this margin, not of the production code. Note also that
+installing the handler is global to the test process for its whole
+lifetime.
+
 ## Running the DB-gated tests
 
 Most DB tests skip silently unless a database is reachable and required:

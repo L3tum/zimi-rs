@@ -1,4 +1,4 @@
-/* exported apiFetch, apiJson, esc, fmtBytes, fmtEta, fmtNum,
+/* exported apiFetch, apiJson, esc, fillSelect, fmtBytes, fmtEta, fmtNum,
    snippetHtml, toast, zimControls, deriveCategory, deriveLanguage,
    effectiveCategory, stubTitle,
    CATEGORY_SAVE_DEBOUNCE_MS,
@@ -89,6 +89,18 @@ function toast(msg, ok = true) {
   _toastTimer = setTimeout(() => t.className = 'toast', TOAST_AUTO_DISMISS_MS);
 }
 
+// ── Filter-select population (catalog + library pages) ─────────────────
+// Replace a <select>'s options with an "All" option (value "") followed
+// by one option per value (in the given order), preserving the select's
+// current value if it is still offered. Shared by the catalog page's
+// category/language row and the library page's filter row.
+function fillSelect(sel, values) {
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">All</option>' +
+    values.map(v => `<option value="${esc(v)}"${cur === v ? ' selected' : ''}>${esc(v)}</option>`)
+      .join('');
+}
+
 // ── JSON fetch helper ────────────────────────────────────────────────────
 // Wraps apiFetch + r.json() + error extraction. Use in place of the repeated
 //   const r = await apiFetch(url, opts);
@@ -168,19 +180,19 @@ function stubTitle(name) {
 }
 
 // ── Per-ZIM controls (embed toggle + category input + saved marker) ─────
-// Rendered on the library page's ZIM cards (web/index.js). The per-page parts
-// are passed in via `p`: { toggleTitle, embedAttr, catAttr, msgClass, msgAttr,
-// msgText, labelHtml }.
-function zimControls(z, p) {
+// Rendered on the library page's ZIM cards (web/index.js) — the helper's
+// only consumer (the settings page's per-ZIM rows were removed in the
+// OPDS commit), so the formerly page-passed labels/ids are constants here.
+function zimControls(z) {
   return `
-      <label class="toggle" title="${p.toggleTitle}">
+      <label class="toggle" title="Enable semantic (embedding) search for this ZIM">
         <input type="checkbox"
-          data-${p.embedAttr}="${esc(z.name)}" ${z.embed_enabled ? 'checked' : ''}>
+          data-embed="${esc(z.name)}" ${z.embed_enabled ? 'checked' : ''}>
         <span class="slider"></span>
       </label>
-      ${p.labelHtml || ''}
+      <span title="Embedding">embed</span>
       <input type="text"
-        data-${p.catAttr}="${esc(z.name)}" value="${esc(z.category || '')}"
+        data-cat="${esc(z.name)}" value="${esc(z.category || '')}"
         placeholder="category (default)">
-      <span class="${p.msgClass}" data-${p.msgAttr}="${esc(z.name)}">${p.msgText}</span>`;
+      <span class="cat-saved" data-catmsg="${esc(z.name)}">✓</span>`;
 }

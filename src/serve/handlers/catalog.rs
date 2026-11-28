@@ -71,7 +71,6 @@ use crate::torrent::opds::{self, CachedCatalogEntry};
 /// One row of the `GET /catalog` response — a feed entry annotated with
 /// its local-library state.
 #[derive(Debug, serde::Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
 pub struct CatalogEntryResponse {
     /// The ZIM name derived from the download URL's filename stem (e.g.
     /// `wikipedia_en_all_maxi_2024-06`).
@@ -91,7 +90,6 @@ pub struct CatalogEntryResponse {
 /// The `GET /catalog` response: the configured feed annotated against the
 /// local library.
 #[derive(Debug, serde::Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
 pub struct CatalogResponse {
     /// `false` when `torrent.opds_url` is unset — the UI renders its
     /// not-configured state from this (200, not an error).
@@ -101,8 +99,6 @@ pub struct CatalogResponse {
     pub fetched_at: Option<String>,
     /// The feed entries (feed order), annotated.
     pub entries: Vec<CatalogEntryResponse>,
-    /// `entries.len()` — a convenience for clients.
-    pub count: usize,
 }
 
 /// Map feed entries to the response DTOs, computing the `downloaded`
@@ -139,10 +135,12 @@ fn map_entries(
         (status = 200, description = "Catalog entries (Cache-Control: max-age=60)", body = CatalogResponse),
         (status = 400, description = "Catalog URL rejected by the SSRF guard \
         (detail logged, not returned)", body = ErrorResponse),
-        (status = 502, description = "Upstream feed rejected the request \
-        (detail redacted — SEC-L2)", body = ErrorResponse),
-        (status = 500, description = "Feed fetch failed (DNS / connect / size budget; \
-        detail redacted)", body = ErrorResponse)
+        (status = 500, description = "Feed fetch failed (DNS resolution; \
+        detail redacted)", body = ErrorResponse),
+        (status = 502, description = "Feed fetch failed, or the upstream feed \
+        returned a non-2xx status (connect/TLS/timeout, upstream error \
+        status, or response over the 10 MiB byte budget; detail redacted \
+        — SEC-L2)", body = ErrorResponse)
     )
 )]
 pub async fn catalog_list(
@@ -169,7 +167,6 @@ pub async fn catalog_list(
                 configured: false,
                 fetched_at: None,
                 entries: vec![],
-                count: 0,
             }),
         ));
     }
@@ -211,7 +208,6 @@ pub async fn catalog_list(
         .map(|n| n.to_lowercase())
         .collect();
     let mapped = map_entries(&entries, &local);
-    let count = mapped.len();
 
     Ok((
         headers,
@@ -219,7 +215,6 @@ pub async fn catalog_list(
             configured: true,
             fetched_at: Some(fetched_at),
             entries: mapped,
-            count,
         }),
     ))
 }

@@ -100,8 +100,9 @@ pub struct UrlPolicy {
     /// integration pins private networks OFF at runtime (the embed client)
     /// — write time must agree, so `None` validates with the flag off.
     pub private_network_flag: Option<&'static str>,
-    /// Loopback addresses are admitted (local Ollama / qBittorrent / OPDS
-    /// catalogs on 127.0.0.1).
+    /// Loopback addresses are admitted (local Ollama / qBittorrent on
+    /// 127.0.0.1). The OPDS catalog fetch paths never admit loopback, so
+    /// `torrent.opds_url` sets this to `false`.
     pub allow_loopback: bool,
 }
 
@@ -550,10 +551,18 @@ pub static SETTING_DEFS: std::sync::LazyLock<[SettingDef; 43]> = std::sync::Lazy
                 // module docs.)
                 topology: true,
                 // `validate_download_url` gates the catalog on
-                // `downloads.allow_private_networks`.
+                // `downloads.allow_private_networks`. `allow_loopback`
+                // stays `false` to match the fetch-time validation: BOTH
+                // catalog fetch paths (`GET /catalog` and
+                // `DownloadPoller::opds_check`) route through
+                // `netguard::validate_download_url`, which hard-codes
+                // loopback OFF — write-time acceptance would persist a
+                // value no fetch path can ever use (a permanently broken
+                // `http://127.0.0.1:8080/opds`). Loopback OPDS servers
+                // are not a supported target.
                 url: Some(UrlPolicy {
                     private_network_flag: Some(KEY_DOWNLOADS_ALLOW_PRIVATE_NETWORKS),
-                    allow_loopback: true,
+                    allow_loopback: false,
                 }),
                 ..Default::default()
             },

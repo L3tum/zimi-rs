@@ -188,11 +188,16 @@ jobs:
           # fetch of the default Kiwix feed (opds.kiwix.com) inside the
           # job — nondeterministic and slow. With an empty
           # torrent.opds_url the page deterministically shows its
-          # "not configured" state. The defaults were seeded into the
-          # settings table by the list/index commands above, so this
-          # UPDATE always hits exactly one row.
+          # "not configured" state. The value is the JSON empty string:
+          # settings.value is JSONB NOT NULL, and the SQL literal ''
+          # (the empty string) is NOT valid JSON — Postgres rejects it
+          # ("invalid input syntax for type json"), which would kill
+          # this step under set -e before Playwright ever runs. The
+          # defaults were seeded into the settings table by the
+          # list/index commands above, so this UPDATE always hits
+          # exactly one row.
           psql "postgres://zimservice:zimservice@postgres:5432/zimservice" \
-            -c "UPDATE settings SET value = '' WHERE key = 'torrent.opds_url'"
+            -c "UPDATE settings SET value = '\"\"' WHERE key = 'torrent.opds_url'"
 
           ZIM_DIR="$FIXTURE_DIR" \
           DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \

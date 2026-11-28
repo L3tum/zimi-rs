@@ -348,7 +348,6 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
         assert_eq!(v["configured"], false, "no opds_url configured");
-        assert_eq!(v["count"], 0);
         assert!(v["entries"].as_array().unwrap().is_empty());
         assert!(v["fetched_at"].is_null());
     }
@@ -427,7 +426,6 @@ mod tests {
         );
         let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
         assert_eq!(v["configured"], true);
-        assert_eq!(v["count"], 1);
         assert_eq!(v["entries"][0]["name"], "wikipedia_en_all_maxi_2024-06");
         assert!(
             v["fetched_at"].is_string(),

@@ -80,7 +80,13 @@ export function res(body, { ok = true, status = 200 } = {}) {
  * @param {string} [opts.url]  window.location URL (default:
  *        http://localhost/<page>; append ?query to exercise the search
  *        page's URL-param boot path).
- * @returns {{ dom, window, doc, files: string[], errors: object[] }}
+ * @param {boolean} [opts.timers]  install makeTimers() controllable
+ *        timers on the window (the page's setTimeout/setInterval are
+ *        captured, not scheduled on the real clock); the returned
+ *        `timers` object then drives them (`await timers.flush(ms)`),
+ *        which keeps debounce tests timing-independent (same mechanism
+ *        as bootScripts' `timers` option).
+ * @returns {{ dom, window, doc, files: string[], errors: object[], timers: object|null }}
  *
  * `errors` collects any uncaught exceptions thrown by a page script. Callers
  * MUST `window.close()` when done (e.g. in a test's `t.after`) — an open
@@ -207,7 +213,7 @@ function bootRaw(full, { fetchHandler, promptHandler, fakeTimers, clock, beforeP
   return { dom, window: dom.window, doc: dom.window.document, errors };
 }
 
-export function bootPage(page, { fetchHandler, url } = {}) {
+export function bootPage(page, { fetchHandler, url, timers = false } = {}) {
   const raw = readFileSync(join(webDir, page), 'utf8');
   const files = scriptSrcs(raw).map((s) => s.split('/').pop());
 
@@ -218,6 +224,10 @@ export function bootPage(page, { fetchHandler, url } = {}) {
     return `<script>${body}</script>`;
   });
 
-  const { dom, window: w, doc, errors } = bootRaw(html, { fetchHandler, url });
-  return { dom, window: w, doc, files, errors };
+  // Controllable timers (see makeTimers()): capture the page's
+  // setTimeout/setInterval so the test fires them deterministically
+  // instead of waiting on the real clock.
+  const fakeTimers = timers ? makeTimers() : null;
+  const { dom, window: w, doc, errors } = bootRaw(html, { fetchHandler, url, fakeTimers });
+  return { dom, window: w, doc, files, errors, timers: fakeTimers };
 }
