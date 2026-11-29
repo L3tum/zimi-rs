@@ -88,32 +88,16 @@ fn clamp_weight(v: Option<f64>, dflt: f64) -> f64 {
     }
 }
 
-/// Read a single key from a snapshot's map, deserialising into `T`.
-/// Returns `None` when the key is absent or its value is mistyped.
-///
-/// This is the generic (slow) path: `from_value` takes the `Value` by
-/// value, so each call clones it. The per-search snapshot keys use the
-/// zero-clone [`FastRead`] variants instead (PERF F2); this stays the
-/// reference semantics the fast path falls back to.
-fn read<T: serde::de::DeserializeOwned>(
-    cache: &HashMap<String, serde_json::Value>,
-    key: &str,
-) -> Option<T> {
-    cache
-        .get(key)
-        .and_then(|v| serde_json::from_value::<T>(v.clone()).ok())
-}
-
 /// Zero-clone read of a cached `Value` for the snapshot fast path (PERF
 /// F2): `Self` is materialised from the borrowed `Value` without cloning
-/// it (the old generic [`read`] cloned one `Value` per key per call — the
-/// search snapshot takes one per search, per key).
+/// it (the old generic `read` cloned one `Value` per key per call — the
+/// search snapshot took one per search, per key).
 ///
 /// Only implemented for the snapshot's primitive/string key types; for
 /// those, `from_cached` is exactly as strict as
 /// `serde_json::from_value::<T>` (same `Some`/`None` outcome, equal value
-/// when `Some`), so [`read_fast`]'s fallback to [`read`] is defensive and
-/// never changes the result.
+/// when `Some`) — the fast path *is* the decoder; there is no serde_json
+/// fallback.
 trait FastRead: serde::de::DeserializeOwned {
     /// Materialise `Self` from a borrowed cached `Value` (no clone).
     fn from_cached(v: &serde_json::Value) -> Option<Self>;
@@ -156,15 +140,12 @@ impl FastRead for String {
     }
 }
 
-/// Zero-clone counterpart of [`read`] (PERF F2): the primitive fast path
-/// first, falling back to the generic [`read`] (the fallback is defensive —
-/// see [`FastRead`] — and never changes the result). Same semantics: `None`
-/// when the key is absent or mistyped.
+/// Zero-clone read of a single cached key (PERF F2): materialises `T` from
+/// the borrowed cached `Value` via [`FastRead::from_cached`] — no clone,
+/// no serde round-trip. Same semantics: `None` when the key is absent or
+/// mistyped.
 fn read_fast<T: FastRead>(cache: &HashMap<String, serde_json::Value>, key: &str) -> Option<T> {
-    match cache.get(key) {
-        Some(v) => T::from_cached(v).or_else(|| read::<T>(cache, key)),
-        None => None,
-    }
+    cache.get(key).and_then(T::from_cached)
 }
 
 /// The `SETTING_DEFS`-declared default for a key, deserialised into `T`.
@@ -176,9 +157,9 @@ fn seed_default<T: serde::de::DeserializeOwned>(key: &str) -> T {
 }
 
 /// Zero-clone successor of the old generic `read_or_seed` (PERF F2): same
-/// seed/default behaviour (the same `seed_default` fallback, the same read
-/// semantics via [`read_fast`]'s defensive fallback to [`read`]), the
-/// cached-value path is just clone-free. Used by the per-search / per-tick
+/// seed/default behaviour — the same `seed_default` fallback; the fast
+/// path never allocates on a hit, and on a fast-miss (key absent or
+/// mistyped) the seed is returned. Used by the per-search / per-tick
 /// snapshots for every key whose type implements [`FastRead`].
 fn read_fast_or_seed<T: FastRead>(cache: &HashMap<String, serde_json::Value>, key: &str) -> T {
     read_fast::<T>(cache, key).unwrap_or_else(|| seed_default::<T>(key))
@@ -252,9 +233,10 @@ impl SettingsCache {
             .read()
             .expect("settings cache lock poisoned");
         // WP5.2: single-source every fallback from the SETTING_DEFS-driven
-        // `default_value` (via `read`/`read_or_seed`) — `SETTING_DEFS` is the
-        // one source of truth for defaults, so a missing/mistyped key falls
-        // back to the declared default. The `expect` last-resort is
+        // `default_value` (via `read_fast`/`read_fast_or_seed`) —
+        // `SETTING_DEFS` is the one source of truth for defaults, so a
+        // missing/mistyped key falls back to the declared default. The
+        // `expect` last-resort is
         // unreachable while a test pins every key's seed
         // (`default_settings_seeds_all_typed_accessor_keys`).
         let threshold = read_fast_or_seed::<f64>(&cache, KEY_SEARCH_TRGM_THRESHOLD);

@@ -688,13 +688,24 @@ mod tests {
             terminated().await;
             flag.store(true, Ordering::SeqCst);
         });
-        // Handler registration happens synchronously inside
-        // `tokio::signal::unix::signal` (before `recv()`), so the spawned
-        // task installs it within moments; give it a beat, then send
-        // SIGTERM to this process. With the handler installed the test
-        // process *survives* the signal (without the fix this test would
-        // die with the default action).
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Registration barrier (no scheduling margin): the FIRST
+        // registration for a signal kind installs the OS-level handler
+        // *synchronously* inside `tokio::signal::unix::signal()` — tokio's
+        // `signal_enable()` runs `siginfo.init.get_or_init(||
+        // signal_hook_registry::register(...))` before the receiver is
+        // handed out, and that `register` performs `libc::sigaction` in
+        // the calling thread (tokio-1.53.1 `src/signal/unix.rs`;
+        // signal-hook-registry `Slot::new`). This line runs in the test
+        // task itself — synchronously, before the `libc::kill` below — so
+        // once it returns, a SIGTERM to this process can never take the
+        // default action, regardless of runner scheduling (the old
+        // 200 ms sleep bet the spawned task had been scheduled and
+        // registered first; under runner saturation the signal could
+        // land first and kill the whole test binary). The barrier
+        // receiver also receives the signal event (tokio delivers to
+        // every receiver of a kind) — harmless for this test.
+        let _barrier = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("register SIGTERM handler (barrier)");
         let rc = unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
         assert_eq!(rc, 0, "sending SIGTERM to ourselves must succeed");
         tokio::time::timeout(std::time::Duration::from_secs(5), waiter)

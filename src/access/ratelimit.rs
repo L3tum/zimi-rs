@@ -178,11 +178,12 @@ fn scaled_limits(rps: u64, burst: u64) -> (u64, u64) {
     (capacity, refill_per_sec)
 }
 
-/// Handle that rebuilds the underlying [`RateLimiter`] when the rate-limit
-/// settings change at runtime (same live-reload pattern as the embedding
-/// client). Checking costs one settings-cache read and a mutex lock per
-/// request; the limiter itself is only rebuilt on setting changes.
-/// `(rps, burst)` settings fingerprint paired with the limiter built for it.
+/// The fingerprint cached against the current settings: the settings
+/// generation at (re)build time plus the `(rps, burst)` limits the paired
+/// [`RateLimiter`] was built for. `limiter()` compares it against the
+/// current settings — same fingerprint ⟺ the cached limiter is still
+/// current ⟺ no rebuild needed.
+///
 /// Struct (not the old nested `(u64, (u64, u64), Arc<…>)` tuple — the 2026-09
 /// review flagged the nested tuple): the settings generation at (re)build
 /// time, the limits it was built for, and the limiter itself.
@@ -221,10 +222,11 @@ impl RateLimiterHandle {
     /// existing two-read + compare/`resized()` path, recording the new
     /// generation. A gen bump that leaves the limits unchanged keeps the bucket
     /// and just refreshes the recorded generation.
-    /// Acquire the current limiter. The `std::sync::Mutex` is held for < 1 µs
-    /// (fast path: generation compare + Arc clone; slow path: two `get_typed`
-    /// reads, no awaits) and is not a contention point at the project's QPS.
-    /// Replacing with `ArcSwap`/CAS would not be measurable at this scale.
+    ///
+    /// The `std::sync::Mutex` is held for < 1 µs (fast path: generation
+    /// compare + Arc clone; slow path: two `get_typed` reads, no awaits) and
+    /// is not a contention point at the project's QPS. Replacing with
+    /// `ArcSwap`/CAS would not be measurable at this scale.
     // LINT-3 (2026-09 sweep): intentional panic-on-poisoned-lock idiom — grandfathered expect_used.
     #[allow(clippy::expect_used)]
     pub fn limiter(&self, settings: &crate::settings::SettingsCache) -> Arc<RateLimiter> {

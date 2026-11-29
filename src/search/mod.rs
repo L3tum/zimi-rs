@@ -68,6 +68,20 @@ pub(crate) const SUGGEST_DEFAULT_LIMIT: usize = 10;
 /// `suggest` max limit (see [`SUGGEST_DEFAULT_LIMIT`]).
 pub(crate) const SUGGEST_MAX_LIMIT: usize = 20;
 
+/// Query-length cap shared by BOTH presentation front ends (2026-12 review,
+/// High #2): the HTTP `GET /search` handler (`serve::handlers::search`'s
+/// `resolve_query`) and the MCP `search` / `suggest` / `deep_search` tools
+/// (`mcp::req_query_str`) all enforce this one constant, so the two surfaces
+/// cannot drift. The MCP schema advertises the cap on `search.query` and the
+/// pure-data contract test (`mcp_tool_schema_matches_http_handler_constants`
+/// in `src/mcp/mod.rs`) pins the advertised value against this constant.
+///
+/// Bounds the LIKE/trgm/FTS work a single request can trigger (a 10 MB `q`
+/// would build a huge pattern and run a full-scan trgm similarity pass);
+/// 500 is far beyond any real query, and the HTTP layer's 10 MB body limit
+/// stays as a backstop for other parameters.
+pub(crate) const MAX_QUERY_CHARS: usize = 500;
+
 const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Pool connections the arm gate keeps **outside** the search fan-out
@@ -145,9 +159,20 @@ fn merge_suggest(
 pub struct SearchEngine {
     /// Foreground read pool: the arms, `suggest()`, the `ensure_trgm` slow
     /// path, and the vector ANN seek all check out from here.
-    /// `startup::build_state` wires it to the read replica when
-    /// `DATABASE_URL_READ` is set, else to the primary pool (PERF-10:
-    /// search must not contend with background work on the shared pool).
+    ///
+    /// **Startup contract (2026-12 review, Arch F2):** this pool is resolved
+    /// EXACTLY ONCE at construction — `startup::build_state` wires it to the
+    /// read replica when `DATABASE_URL_READ` is set, else to the primary pool
+    /// (PERF-10: search must not contend with background work on the shared
+    /// pool). `DATABASE_URL_READ` is startup-only env config, so the one-shot
+    /// resolution is safe today. It is deliberately distinct from the
+    /// per-request resolution `AppState::db_read_or_primary` uses everywhere
+    /// else (which re-reads the replica choice on every call).
+    ///
+    /// Revisit trigger: if the replica DSN ever becomes runtime-changeable
+    /// (e.g. a settings-table key), switch this field to per-request
+    /// resolution via `AppState::db_read_or_primary`.
+    ///
     /// Test helpers pass a live or dead test pool directly.
     pool: Pool,
     settings: SettingsCache,

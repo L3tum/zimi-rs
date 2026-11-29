@@ -207,11 +207,16 @@ pub async fn auth_middleware(
             return Ok(next.run(request).await);
         }
         AuthOutcome::ReadOnly => {
-            // A valid read-only credential is not an auth failure for
-            // lockout accounting, whatever the scope decision below is.
-            if let Some(ip) = &ip {
-                state.auth_lockout.record_success(ip);
-            }
+            // Lockout accounting is deliberately untouched here —
+            // (2026-12 review, High #3: the old code called
+            // `record_success(ip)` here, resetting the IP's entry). A
+            // valid RO credential never increments the IP's failure
+            // counter (a valid credential is not an auth failure), and
+            // it must not call `record_success` either: that would reset
+            // the accumulated admin-failure history from the same IP,
+            // letting an attacker holding only the RO token reset the
+            // lockout from the attacking IP and extend the brute-force
+            // window indefinitely.
             // Transparent upgrade (mirrors the Full arm above): a legacy
             // plaintext read-only token that just verified is re-stored as a
             // salted hash; the cache update is what stops the re-verify

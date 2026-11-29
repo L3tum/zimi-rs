@@ -8,12 +8,6 @@ use crate::search::{SearchParams, SearchResult};
 use crate::serve::openapi::ErrorResponse;
 use crate::AppState;
 
-/// Max characters for the `q` query parameter. Bounds the LIKE/trgm/FTS work a
-/// single request can trigger (a 10 MB `q` would build a huge pattern and run
-/// a full-scan trgm similarity pass). 500 is far beyond any real query; the
-/// 10 MB body limit stays as a backstop for other parameters.
-const MAX_QUERY_CHARS: usize = 500;
-
 /// Once-per-process rate limit for the deprecated-`query`-parameter warning:
 /// the first request using the old `query` alias logs a `warn!`, every
 /// subsequent one a `debug!` — one warn per process is enough for the
@@ -34,8 +28,9 @@ fn log_deprecated_query_param() {
 /// both `search` and `suggest`: warn (once per process, see
 /// `log_deprecated_query_param`) when the deprecated `query` alias is used,
 /// 400 when neither parameter is present, and enforce the length cap (see
-/// `MAX_QUERY_CHARS`) before any DB work. The blank-query short-circuit
-/// stays in each handler — the two response DTOs differ.
+/// the shared `search::MAX_QUERY_CHARS` constant) before any DB work. The
+/// blank-query short-circuit stays in each handler — the two response DTOs
+/// differ.
 fn resolve_query(q: Option<String>, query: Option<String>) -> Result<String, crate::error::Error> {
     if q.is_none() && query.is_some() {
         log_deprecated_query_param();
@@ -44,10 +39,12 @@ fn resolve_query(q: Option<String>, query: Option<String>) -> Result<String, cra
         crate::error::Error::InvalidInput("query parameter 'q' is required".into())
     })?;
 
-    // Cap the query length (see MAX_QUERY_CHARS) before any DB work.
-    if query.chars().count() > MAX_QUERY_CHARS {
+    // Cap the query length (shared `search::MAX_QUERY_CHARS` constant —
+    // the MCP front end enforces the same cap via `mcp::req_query_str`).
+    if query.chars().count() > crate::search::MAX_QUERY_CHARS {
         return Err(crate::error::Error::InvalidInput(format!(
-            "query parameter 'q' exceeds {MAX_QUERY_CHARS} characters"
+            "query parameter 'q' exceeds {} characters",
+            crate::search::MAX_QUERY_CHARS
         )));
     }
     Ok(query)

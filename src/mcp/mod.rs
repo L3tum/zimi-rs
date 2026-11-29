@@ -303,7 +303,13 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search query" },
+                    "query": {
+                        "type": "string",
+                        "description": format!(
+                            "Search query (max {} chars)",
+                            crate::search::MAX_QUERY_CHARS
+                        )
+                    },
                     "zim": { "type": "string", "description": "Filter to specific ZIM" },
                     "language": { "type": "string", "description": "Filter by language" },
                     "mode": {
@@ -455,22 +461,16 @@ fn req_str(args: &Value, key: &str) -> Result<String, (i32, String)> {
         .ok_or((-32602, format!("missing required argument '{key}'")))
 }
 
-/// SEC-L5 parity: cap the query length on the MCP path to match the HTTP
-/// search/suggest endpoints (`MAX_QUERY_CHARS = 500` in `serve/handlers/search`).
-/// Without this, `tool_search`/`tool_suggest`/`tool_deep_search` accept an
-/// uncapped `query` that the HTTP API would reject — a DoS asymmetry between
-/// the two front-ends.
-const MCP_MAX_QUERY_CHARS: usize = 500;
-
-/// Extract a required, length-capped query argument (see
-/// [`MCP_MAX_QUERY_CHARS`]).
+/// Extract a required, length-capped query argument. The cap is the shared
+/// `search::MAX_QUERY_CHARS` constant — the same cap the HTTP search/suggest
+/// endpoints enforce (SEC-L5 parity: without it, the MCP tools would accept
+/// an uncapped `query` that the HTTP API rejects — a DoS asymmetry between
+/// the two front-ends).
 fn req_query_str(args: &Value) -> Result<String, (i32, String)> {
+    let max = crate::search::MAX_QUERY_CHARS;
     let q = req_str(args, "query")?;
-    if q.chars().count() > MCP_MAX_QUERY_CHARS {
-        return Err((
-            -32602,
-            format!("query exceeds {MCP_MAX_QUERY_CHARS} characters"),
-        ));
+    if q.chars().count() > max {
+        return Err((-32602, format!("query exceeds {max} characters")));
     }
     Ok(q)
 }
@@ -804,6 +804,24 @@ mod tests {
             mcp_search,
             format!("Max results (default {seed_default})"),
             "MCP search.limit drifted from the search.default_limit seed"
+        );
+
+        // search.query ↔ `search::MAX_QUERY_CHARS` (the shared cap the HTTP
+        // `GET /search` + `GET /suggest` handlers enforce via
+        // `serve::handlers::search::resolve_query` — this layer enforces the
+        // same constant in `req_query_str`, so the advertised cap can't
+        // drift from the enforced one).
+        let mcp_search_query = by_name["search"]["inputSchema"]["properties"]["query"]
+            ["description"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            mcp_search_query,
+            format!(
+                "Search query (max {} chars)",
+                crate::search::MAX_QUERY_CHARS
+            ),
+            "MCP search.query cap drifted from search::MAX_QUERY_CHARS"
         );
     }
 

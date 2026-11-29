@@ -12,7 +12,7 @@ const DL_POLL_INTERVAL_MS = 5000;
 // queue downloads for entries not yet in the local library.
 //
 // Data comes from GET /catalog (Rust side: src/serve/handlers/catalog.rs):
-//   { configured, fetched_at, count,
+//   { configured, fetched_at,
 //     entries: [{ name, title, updated, download_url, downloaded }] }
 //
 // The `downloaded` flag is computed server-side against the live local

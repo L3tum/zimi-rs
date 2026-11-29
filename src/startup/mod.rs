@@ -336,6 +336,14 @@ pub async fn build_state(
     // check out from the read replica when `DATABASE_URL_READ` is set, else
     // from the primary pool (PERF-10: foreground search must not contend
     // with background work on the shared pool).
+    //
+    // Startup contract (Arch F2, 2026-12 review): this one-shot resolution
+    // is documented on `SearchEngine.pool` — `DATABASE_URL_READ` is
+    // startup-only env config, so resolving the engine's pool once here
+    // instead of per-request via `AppState::db_read_or_primary` is safe;
+    // if the replica DSN ever becomes runtime-changeable (e.g. a
+    // settings-table key), switch to per-request resolution (see that
+    // field's doc for the revisit trigger).
     let degradation = crate::DegradationTracker::default();
     let search_pool = db_read.clone().unwrap_or_else(|| pool.clone());
     let search = SearchEngine::new(search_pool, settings.clone(), degradation.clone());

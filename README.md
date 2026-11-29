@@ -74,6 +74,7 @@ idempotent and advisory-locked), so a fresh database migrates on the first
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/health` | GET | Health check (returns `200` when the DB is reachable, `503` when the DB is down; the body always reports the real `db_connected`/`qbit_connected` probes) |
+| `/diagnostic` | GET | Operator diagnostics (admin token required): pool saturation + checkout waits, vector-index state, per-ZIM content integrity, settings type mismatches |
 | `/list` | GET | List ZIM archives |
 | `/search?q=...` | GET | Hybrid search (`total` is the returned page length, not a corpus-wide match count) |
 | `/suggest?q=...` | GET | Title autocomplete |

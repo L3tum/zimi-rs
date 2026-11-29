@@ -141,18 +141,22 @@ this stays untested.
 `.zimservice.lock` behind and the next start's startup logs show the lock
 contention.
 
-**Timing margin in the unit test itself.** `terminated_resolves_on_sigterm`
-sleeps 200 ms after spawning its waiter task, betting the spawned task has
-registered the PROCESS-WIDE SIGTERM handler before the test sends SIGTERM
-to itself (handler registration is synchronous inside
-`tokio::signal::unix::signal`, which the spawned task calls first — but
-only once the runtime schedules it). On a heavily loaded CI runner the
-signal can land before registration → the Rust default action terminates
-the whole test binary → `cargo test` aborts mid-suite with no
-test-failure line (the suite output just ends). That is the failure
-signature of this margin, not of the production code. Note also that
-installing the handler is global to the test process for its whole
-lifetime.
+**Registration barrier in the unit test (scheduling margin closed).**
+`terminated_resolves_on_sigterm` no longer sleeps 200 ms after spawning
+its waiter task, betting the spawned task registered the PROCESS-WIDE
+SIGTERM handler first. The test task now registers its own SIGTERM
+receiver synchronously (a `_barrier` binding kept alive to the end of the
+test) before sending the signal — the first registration installs the
+OS-level handler synchronously inside `tokio::signal::unix::signal` (via
+`signal_hook_registry::register` → `sigaction`), so by the time the
+`libc::kill` line runs there is no scheduling margin and a SIGTERM can
+never take the default action. The old mid-suite-abort failure class
+(signal landing before registration → Rust default action terminates the
+whole test binary → `cargo test` aborts mid-suite with no test-failure
+line, the suite output just ending) is closed. The barrier receiver also
+receives the signal event (tokio delivers to every receiver of a kind) —
+harmless in the test. Note also that installing the handler is global to
+the test process for its whole lifetime.
 
 ## Running the DB-gated tests
 

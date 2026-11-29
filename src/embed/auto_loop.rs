@@ -1202,4 +1202,242 @@ mod tests {
             .expect("restore index (cleanup)");
         }
     }
+
+    /// (4) IVFFlat build at a low threshold: at/above
+    /// `embedding.hnsw_threshold`, `maybe_build_vector_index` selects the
+    /// IVFFlat DDL (`USING ivfflat ... WITH (lists = N)`). That statement
+    /// was previously pinned only by SQL-text unit tests on
+    /// `index_build_sql` (src/embed/vector_index.rs), so a broken statement
+    /// (wrong operator class, invalid `lists` syntax, typo'd partial-index
+    /// `WHERE`) would pass every gate and fail only in production at the
+    /// ≥1M-row scale where IVFFlat is selected. The sibling
+    /// `auto_embed_loop_early_builds_index_at_10k` seeds exactly 10k
+    /// vectors (→ always the HNSW branch) and skips itself when the dev DB
+    /// already holds ≥ ~1M vectors — precisely the scale where IVFFlat
+    /// would be chosen. This test lowers `embedding.hnsw_threshold` (the
+    /// setting exists precisely so tests can force the IVFFlat branch
+    /// cheaply) and drives `maybe_build_vector_index` directly against
+    /// real Postgres — no loop task, no wiremock, no pipeline.
+    #[tokio::test]
+    async fn maybe_build_vector_index_builds_ivfflat_at_low_hnsw_threshold() {
+        let pool = match loop_pool_or_skip(
+            "maybe_build_vector_index_builds_ivfflat_at_low_hnsw_threshold",
+        )
+        .await
+        {
+            Some(p) => p,
+            None => return,
+        };
+        let _db_gate = crate::testing::DbExclusiveGuard::acquire();
+        crate::db::migrate::run_migrations(&pool)
+            .await
+            .expect("migrations");
+
+        // The IVFFlat build indexes the whole partial table — on a dev DB
+        // that already holds ≥ ~1M vectors this would index millions of
+        // rows, so bail out at that scale (same guard shape as the
+        // sibling's 10k test).
+        const SEED_COUNT: i64 = 2_000;
+        let preexisting: i64 = raw::fetch_scalar_optional(
+            &pool,
+            "SELECT count(*) FROM articles WHERE embedding IS NOT NULL",
+            |q| q,
+        )
+        .await
+        .expect("embedded count")
+        .expect("row present");
+        if preexisting + SEED_COUNT >= EMBED_DEFAULT_HNSW_THRESHOLD {
+            eprintln!(
+                "skipping: dev DB already holds {preexisting} vectors (an IVFFlat build at \
+                 this scale would be expensive)"
+            );
+            return;
+        }
+
+        let dim = embedding_column_dim(&pool).await;
+        // Start from `Absent`: `maybe_build_vector_index` no-ops when a
+        // valid index is already present, so drop any pre-existing index
+        // first (restored at the end, below).
+        let had_valid_index = index_valid(&pool).await.unwrap_or(false);
+        raw::execute(&pool, "DROP INDEX IF EXISTS idx_articles_embedding", |q| q)
+            .await
+            .expect("drop index (setup)");
+
+        // The ZIM row first (the seed below references it by name); this
+        // also seeds one unembedded article in the loop ZIM.
+        seed_zim_article(&pool, "A/ivfflat").await;
+
+        // Idempotent on re-run: the `lists` assertion below depends on a
+        // deterministic embedded-row count, so clear any leftover `EIVF/`
+        // rows from a previously interrupted run (the sibling's `E/` rows
+        // are never touched here).
+        raw::execute(
+            &pool,
+            "DELETE FROM articles WHERE path LIKE 'EIVF/%'",
+            |q| q,
+        )
+        .await
+        .expect("delete leftovers (idempotency)");
+
+        // SEED_COUNT already-embedded rows — the sibling test's
+        // generate_series + vec-CTE pattern, with a distinct path prefix.
+        raw::execute(
+            &pool,
+            "WITH vec AS (
+                 SELECT '[' || (SELECT string_agg('0.1', ',') FROM generate_series(1, $2)) || ']'
+                 AS v
+             )
+             INSERT INTO articles (zim_id, path, title, content_preview, snippet,
+                                   search_vector, embedding, embed_model)
+             SELECT (SELECT id FROM zims WHERE name = $1),
+                    'EIVF/' || g, 'IVF ' || g, 'preview', 'snip',
+                    to_tsvector('simple', 'ivfflat'), vec.v::vector, 'test-ivfflat'
+             FROM generate_series(1, $3) g, vec",
+            |q| q.bind(LOOP_ZIM).bind(dim as i32).bind(SEED_COUNT),
+        )
+        .await
+        .expect("seed 2k vectors");
+
+        // Dummy endpoint: the direct `maybe_build_vector_index` call below
+        // never makes an HTTP request, so the endpoint value is irrelevant.
+        let settings = loop_settings(&pool, "http://127.0.0.1:1", true).await;
+        // Force the IVFFlat branch cheaply (the production default is 1M
+        // rows): the authenticated `update` is the production write path
+        // (the same mechanism
+        // `auto_embed_loop_re_evaluates_enabled_setting` uses) — it
+        // persists into the shared dev DB's `settings` table and updates
+        // the in-memory cache that `maybe_build_vector_index` reads.
+        let mut updates = std::collections::HashMap::new();
+        updates.insert(
+            crate::settings::KEY_EMBEDDING_HNSW_THRESHOLD.into(),
+            serde_json::json!(100),
+        );
+        settings
+            .update(&updates, true)
+            .await
+            .expect("lower embedding.hnsw_threshold to 100");
+
+        // Drive the build directly — fresh backoff slot (never probed), no
+        // in-flight flag, fresh diagnostic snapshot.
+        let probe = std::sync::atomic::AtomicU64::new(0);
+        let in_flight = std::sync::atomic::AtomicBool::new(false);
+        let snapshot = std::sync::Mutex::new(crate::embed::VectorIndexSnapshot {
+            embedded_rows: 0,
+            index: crate::embed::VectorIndexState::Absent,
+            at_unix: 0,
+        });
+        let built = maybe_build_vector_index(
+            &pool,
+            &settings,
+            crate::embed::VECTOR_INDEX_MIN_ROWS,
+            &probe,
+            &in_flight,
+            &snapshot,
+        )
+        .await;
+        assert!(
+            built,
+            "maybe_build_vector_index must report a completed build"
+        );
+        // `CREATE INDEX CONCURRENTLY` can lag a beat behind `execute`
+        // returning Ok (the catalog flip is a separate step), so poll
+        // until the index is valid.
+        wait_until(
+            || async { index_valid(&pool).await },
+            "index to become valid",
+            None,
+        )
+        .await;
+
+        // The live definition must be the IVFFlat statement — not HNSW —
+        // with the exact `lists` arithmetic `index_build_sql` ran for the
+        // embedded-row count at build time.
+        let indexdef: String = raw::fetch_scalar_optional(
+            &pool,
+            "SELECT pg_get_indexdef(i.indexrelid)
+             FROM pg_index i
+             JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE i.indrelid = 'articles'::regclass
+               AND c.relname = 'idx_articles_embedding'",
+            |q| q,
+        )
+        .await
+        .expect("index definition query")
+        .expect("index row");
+        assert!(
+            indexdef.contains("USING ivfflat"),
+            "the live index must be IVFFlat at a low threshold: {indexdef}"
+        );
+        // `DbExclusiveGuard` holds the DB for this whole test, so nothing
+        // has written since the build: the re-read count is the one
+        // `index_build_sql` ran its `lists` arithmetic on.
+        let count: i64 = raw::fetch_scalar_optional(
+            &pool,
+            "SELECT count(*) FROM articles WHERE embedding IS NOT NULL",
+            |q| q,
+        )
+        .await
+        .expect("embedded count (post-build)")
+        .expect("row present");
+        let expected_lists = ((count as f64).sqrt() as i32).max(100);
+        // Parse N out of the live `WITH (lists='N')` clause — pgvector
+        // renders the IVFFlat parameter value as a quoted string (e.g.
+        // `WITH (lists='100')`) — rather than string-matching the expected
+        // value, so a wrong `lists` fails on value, not on text.
+        let lists_in_def: i64 = indexdef
+            .split("WITH (lists='")
+            .nth(1)
+            .expect("IVFFlat definition must carry a `WITH (lists='N')` clause")
+            .split('\'')
+            .next()
+            .expect("lists value")
+            .trim()
+            .parse()
+            .expect("lists value is an integer");
+        assert_eq!(
+            lists_in_def, expected_lists as i64,
+            "`lists` must be max(sqrt(count), 100) = {expected_lists} for {count} vectors: \
+             {indexdef}"
+        );
+
+        // Teardown (mirror the sibling's restore ordering).
+        // Restore the threshold the test lowered (the production write
+        // path, as the enabled-setting test restores `embedding.enabled`).
+        let mut updates = std::collections::HashMap::new();
+        updates.insert(
+            crate::settings::KEY_EMBEDDING_HNSW_THRESHOLD.into(),
+            serde_json::json!(EMBED_DEFAULT_HNSW_THRESHOLD),
+        );
+        settings
+            .update(&updates, true)
+            .await
+            .expect("restore embedding.hnsw_threshold default");
+        // Our seeded rows (`seed_zim_article`'s article is removed by
+        // `drop_loop_zim`'s cascade — `articles.zim_id` is `ON DELETE
+        // CASCADE` — but the explicit delete keeps this test self-contained
+        // if that ever changes).
+        raw::execute(
+            &pool,
+            "DELETE FROM articles WHERE path LIKE 'EIVF/%'",
+            |q| q,
+        )
+        .await
+        .expect("delete seeded vectors (cleanup)");
+        raw::execute(&pool, "DROP INDEX IF EXISTS idx_articles_embedding", |q| q)
+            .await
+            .expect("drop test index (cleanup)");
+        // Restore the pre-test index state when it was the migration's
+        // default (index present, HNSW-safe scale) and we removed it.
+        if had_valid_index && preexisting < 1_000_000 {
+            raw::execute(
+                &pool,
+                "CREATE INDEX IF NOT EXISTS idx_articles_embedding ON articles
+                 USING hnsw (embedding vector_cosine_ops) WHERE embedding IS NOT NULL",
+                |q| q,
+            )
+            .await
+            .expect("restore index (cleanup)");
+        }
+        drop_loop_zim(&pool).await;
+    }
 }

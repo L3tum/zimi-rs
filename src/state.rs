@@ -12,8 +12,9 @@
 //! `access` ×2, and the three `embed` build-state fields
 //! `build_probe` / `index_building` / `vector_index_snapshot`) and every
 //! handler group would still span more than one sub-state, so sub-states
-//! would add indirection without narrowing any handler's surface. Per-handler extractor narrowing is
-//! deferred for the same reason: each handler reads only 1–3 fields, so
+//! would add indirection without narrowing any handler's surface.
+//! Per-handler extractor narrowing is deferred for the same reason: each
+//! handler reads only 1–3 fields, so
 //! extractors would duplicate the struct's doc comments rather than remove
 //! coupling. Re-evaluate the same question whenever a field is added to or
 //! removed from `AppState` (update the field/module counts stated above);
