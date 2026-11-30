@@ -1,6 +1,8 @@
 # Rust
 target/
 *.rs.bk
+# stray redirected build-output artifact at repo root
+rust_out
 
 # ZIM files (large, not in git) — except the small committed test
 # fixture that unit tests, integration tests and the benches open by path.

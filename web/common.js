@@ -2,6 +2,7 @@
    snippetHtml, toast, zimControls, deriveCategory, deriveLanguage,
    effectiveCategory, stubTitle,
    CATEGORY_SAVE_DEBOUNCE_MS,
+   TEXT_FILTER_DEBOUNCE_MS,
    SAVED_MARKER_FADE_MS */
 'use strict';
 
@@ -13,6 +14,9 @@ const BYTES_PER_UNIT = 1024;
 // Debounce before an auto-saved category is PUT to the server (ms).
 // Used by the library page's per-card category input.
 const CATEGORY_SAVE_DEBOUNCE_MS = 800;
+// Debounce before a text filter re-renders its page (ms). Used by the
+// library page's ZIM text filter and the catalog page's `q` filter.
+const TEXT_FILTER_DEBOUNCE_MS = 150;
 // How long the "saved ✓" marker stays visible before fading (ms).
 // Used by the library page's per-card category input.
 const SAVED_MARKER_FADE_MS = 1200;

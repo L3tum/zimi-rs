@@ -273,7 +273,7 @@ let qDebounce = null;
 qEl.addEventListener('input', () => {
   shown = CATALOG_PAGE_SIZE;
   clearTimeout(qDebounce);
-  qDebounce = setTimeout(render, 150);
+  qDebounce = setTimeout(render, TEXT_FILTER_DEBOUNCE_MS);
 });
 catEl.addEventListener('change', () => { shown = CATALOG_PAGE_SIZE; render(); });
 langEl.addEventListener('change', () => { shown = CATALOG_PAGE_SIZE; render(); });

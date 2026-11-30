@@ -164,7 +164,7 @@ function renderZims() {
 let textDebounce = null;
 filterText.addEventListener('input', () => {
   clearTimeout(textDebounce);
-  textDebounce = setTimeout(renderZims, 150);
+  textDebounce = setTimeout(renderZims, TEXT_FILTER_DEBOUNCE_MS);
 });
 filterCategory.addEventListener('change', renderZims);
 filterLanguage.addEventListener('change', renderZims);

@@ -16,7 +16,7 @@ use crate::settings::{
 };
 
 /// Configuration for the embedding client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EmbedConfig {
     /// Base URL of the OpenAI-compatible `/v1/embeddings` endpoint.
     pub endpoint: String,
@@ -32,6 +32,26 @@ pub struct EmbedConfig {
     pub max_concurrency: usize,
     /// Per-request HTTP timeout, in seconds.
     pub timeout_secs: u64,
+}
+
+/// Manual `Debug` (SEC-L1+L2): the derived impl would let any `{:?}` or
+/// `tracing::debug!(?config)` print the embedding API key — `api_key`
+/// renders as `"***"` when non-empty instead. An empty `api_key` is a
+/// legitimate state (the client only sends Bearer auth when non-empty,
+/// see `embed_chunk`) and renders as the empty string (nothing to
+/// leak); every other field renders as-is. `Clone` stays derived.
+impl std::fmt::Debug for EmbedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbedConfig")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "***" })
+            .field("model", &self.model)
+            .field("dimension", &self.dimension)
+            .field("batch_size", &self.batch_size)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
 }
 
 impl EmbedConfig {
@@ -409,6 +429,39 @@ mod tests {
         assert_eq!(cfg.batch_size, 32);
         assert_eq!(cfg.max_concurrency, 8);
         assert_eq!(cfg.timeout_secs, 120);
+    }
+
+    #[test]
+    fn embed_config_debug_masks_api_key() {
+        // SEC-L1+L2: `{:?}` must never print the key material.
+        let cfg = EmbedConfig {
+            endpoint: "http://x".into(),
+            api_key: "sk-test-secret-123".into(),
+            model: EMBED_DEFAULT_MODEL.into(),
+            dimension: 2,
+            batch_size: 1,
+            max_concurrency: 1,
+            timeout_secs: 5,
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(
+            rendered.contains("***"),
+            "non-empty api_key must render as ***: {rendered}"
+        );
+        assert!(
+            !rendered.contains("sk-test-secret-123"),
+            "the key must not appear in Debug output: {rendered}"
+        );
+    }
+
+    #[test]
+    fn embed_config_debug_empty_api_key_renders_empty_string() {
+        // An empty key is a legitimate state (no Bearer auth sent):
+        // it renders as `""`, not `***`.
+        let cfg = budget_config("http://localhost:11434");
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains(r#"api_key: """#));
+        assert!(!rendered.contains("***"));
     }
 
     // ── check_embed_indices ─────────────────────────────────────────────────

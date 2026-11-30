@@ -626,7 +626,14 @@ async fn tool_get_chunks(state: &AppState, args: &Value) -> Result<Value, (i32, 
         Ok(t) => t,
         Err(e) => return Ok(tool_error(e.to_string())),
     };
-    let chunks = crate::content::chunk_text(&text, size, overlap);
+    // Front-end parity with the HTTP /chunks handler: pure-CPU chunking off the async worker.
+    let chunks =
+        match tokio::task::spawn_blocking(move || crate::content::chunk_text(&text, size, overlap))
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => return Ok(tool_error(format!("chunk task: {e}"))),
+        };
     Ok(tool_result(&json!({
         "zim": zim,
         "path": path,

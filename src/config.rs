@@ -85,15 +85,28 @@ pub struct Config {
 
 /// Manual `Debug` (SEC-L3): the derived impl would let any `{:?}` or
 /// `tracing::debug!(?config)` print the key material — `security_key`,
-/// `torrent_pass`, `mcp_auth_password` render as `"***"`/`None` instead.
-/// Empty `torrent_pass` renders as the empty string (nothing to leak);
-/// every other field renders as-is. `Clone` stays derived.
+/// `torrent_pass`, `mcp_auth_password` render as `"***"`/`None`, and
+/// `database_url` / `read_database_url` render as `"***"`/`None` too —
+/// the Postgres DSNs embed their credentials
+/// (`postgres://user:password@host/db`). An empty `torrent_pass` or
+/// `database_url` renders as the empty string (nothing to leak); every
+/// other field renders as-is. `Clone` stays derived.
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("zim_dir", &self.zim_dir)
-            .field("database_url", &self.database_url)
-            .field("read_database_url", &self.read_database_url)
+            .field(
+                "database_url",
+                &if self.database_url.is_empty() {
+                    ""
+                } else {
+                    "***"
+                },
+            )
+            .field(
+                "read_database_url",
+                &self.read_database_url.as_ref().map(|_| "***"),
+            )
             .field("db_pool_size", &self.db_pool_size)
             .field("host", &self.host)
             .field("port", &self.port)
@@ -475,6 +488,54 @@ mod tests {
             c3.security_key.is_none(),
             "set-but-empty SECURITY_KEY must stay None"
         );
+    }
+
+    #[test]
+    fn debug_output_masks_secrets_and_dsns() {
+        // SEC-L3: `{:?}` must never print key material — the three
+        // secrets and both Postgres DSNs (which embed user:password@).
+        let mut c = Config::default();
+        c.apply_env(&env_from(&[
+            ("DATABASE_URL", "postgres://user:password@host/db"),
+            ("DATABASE_URL_READ", "postgres://replica:secret@replica/db"),
+            ("QBITTORRENT_PASS", "qb-password"),
+            ("MCP_AUTH_PASSWORD", "mcp-password"),
+            ("SECURITY_KEY", "0123456789abcdef0123456789abcdef"),
+        ]))
+        .expect("apply_env should succeed");
+        let rendered = format!("{c:?}");
+        assert!(
+            rendered.contains("***"),
+            "secrets/DSNs must render as ***: {rendered}"
+        );
+        for secret in [
+            "user:password@",
+            "replica:secret@",
+            "qb-password",
+            "mcp-password",
+            "0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "secret material must not appear in Debug output: {secret} in {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_output_empty_and_none_secret_fields() {
+        // An empty `database_url` renders as `""` (nothing to leak);
+        // the `Option` secrets stay `None` in the output.
+        let c = Config {
+            database_url: String::new(),
+            ..Config::default()
+        };
+        let rendered = format!("{c:?}");
+        assert!(rendered.contains(r#"database_url: """#));
+        assert!(rendered.contains("read_database_url: None"));
+        assert!(rendered.contains(r#"torrent_pass: """#));
+        assert!(rendered.contains("mcp_auth_password: None"));
+        assert!(rendered.contains("security_key: None"));
     }
 
     #[test]

@@ -294,6 +294,19 @@ jobs:
   # failure there must not vacate DB-backed regression coverage.
   test:
     runs-on: ubuntu-latest
+    strategy:
+      # Tests M2 (2026-12 review): no job ever set the opt-out env vars, so
+      # the `v == "1"` arm of the live env readers (multi_instance_allowed /
+      # multi_db_allowed, src/process.rs) was unexercised on every gate. A
+      # leg with both opt-outs enabled closes it. The suite is built to
+      # tolerate the opt-out env: `smoke_mutating_guard_refusal` self-skips
+      # when ZIMSERVICE_ALLOW_MULTI_INSTANCE=1, and the *_mirrors_env tests
+      # assert against the env as found — the two legs together cover the
+      # union of both arms. "0" (not unset) also pins the documented
+      # exact-"1" parse: any other value leaves the full guard enforced.
+      fail-fast: false
+      matrix:
+        allow_multi: ["0", "1"]
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -306,6 +319,12 @@ jobs:
       # for the real-clock loop tests (`loop_wait_budget`, src/embed/
       # auto_loop.rs). Only the failure path stretches; green is unaffected.
       ZIMSERVICE_LOOP_TEST_BUDGET_SECS: "300"
+      # M2 matrix legs (see the `strategy:` above): exercise both arms of
+      # the live env readers on the gate — `1` enables the opt-outs (the
+      # guard refusal test self-skips on it), `0` pins the documented
+      # exact-"1" parse.
+      ZIMSERVICE_ALLOW_MULTI_INSTANCE: ${{ matrix.allow_multi }}
+      ZIMSERVICE_ALLOW_MULTI_DB: ${{ matrix.allow_multi }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust

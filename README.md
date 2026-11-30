@@ -638,17 +638,22 @@ zimservice
 `make help` lists all targets; commonly used:
 
 ```sh
+make all         # full quality gate (composition below)
 make build       # debug build
 make release     # optimized build (LTO + strip)
 make install     # install to ~/.local/bin
 make test        # full test suite (skip-tolerant for integration tests)
 make test-fast   # lib + bin tests only, no integration tests
-make test-strict # strict mode: DB required, ignored tests included
+make test-strict # strict mode: DB required (missing DB is a hard failure), runs integration suite
 make clippy      # lint (denies warnings)
-make web-check   # JS syntax check of the embedded web UI (node optional; skips if absent)
-make web-test    # behavioral unit tests for web/common.js helpers (node --test; skips if absent)
+make web-check   # JS + CSS syntax check of the embedded web UI (node optional; skips if absent)
+make web-test    # behavioral unit tests for web UI helpers + page scripts
+make web-lint    # eslint of the web UI + tests/web; needs npm install; skips if absent
 make run         # build + run `zimservice serve`
 ```
+
+`make all` is the full quality gate: `check + fmt-check + clippy + doc +
+raw-sql-lint + boundary-lint + test + web-check + web-test + web-lint`.
 
 The build only embeds migrations via `include_str!` and the static `web/`
 UI — nothing else is shipped in the binary. (Point-in-time review / research /
@@ -656,13 +661,20 @@ deep-plan process artifacts that used to live in `docs/reviews/` — previously
 `plans/` — are preserved in git history.)
 
 **Formatting.** The 100-char line limit is enforced by `cargo fmt` (rustfmt,
-`max_width = 100` in `rustfmt.toml`) on Rust code only. `web/` (JS) and the
-`migrations/` SQL are exempt — line length is not enforced there.
+`max_width = 100` in `rustfmt.toml`) on Rust code, and by eslint's `max-len`
+rule (100 cols, eslint v9 flat config in `eslint.config.mjs`) on
+`web/*.js`, `web/check-css.mjs`, and `tests/web/**/*.mjs`. Only the
+`migrations/` SQL is exempt.
 
-No JS lint tooling is used while the web UI is the current 4 static files
-checked by `make web-check`, with behavioral unit tests for the pure helpers
-in `web/common.js` under `make web-test` (`tests/web/`). Revisit if the web UI
-grows beyond those files or gains a build step (bundling/transpilation).
+**JS lint.** eslint v9 (flat config in `eslint.config.mjs`) lints the web
+UI's JavaScript: `make web-lint` covers `web/common.js`, the four page
+scripts (`web/index.js`, `web/search.js`, `web/settings.js`,
+`web/catalog.js`), `web/check-css.mjs`, and `tests/web/*.mjs`. `make
+web-lint` is part of `make all`, and CI runs it as a dedicated blocking
+`web-lint` job under `ZIMSERVICE_WEB_CHECK_STRICT=1` (a missing node or
+eslint fails the job instead of skipping). The behavioral side is
+`make web-test`: `node --test` suites (`tests/web/`) that boot the page
+scripts in a jsdom real-DOM harness.
 
 ## Operations
 

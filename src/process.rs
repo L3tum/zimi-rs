@@ -55,7 +55,7 @@ pub fn multi_db_allowed() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::multi_instance_allowed;
+    use super::{multi_db_allowed, multi_instance_allowed};
 
     /// M1: `multi_instance_allowed` mirrors the process env exactly.
     /// Mutating the process env in a parallel test would race every other
@@ -71,6 +71,26 @@ mod tests {
             _ => assert!(
                 !multi_instance_allowed(),
                 "unset (or non-`1`) must mean single-instance mode"
+            ),
+        }
+    }
+
+    /// m-7: `multi_db_allowed` mirrors the process env exactly. Mutating the
+    /// process env in a parallel test would race every other test, so (like
+    /// the DB-gated tests in `startup`) this asserts against the env as
+    /// found: the unset/non-`1` arm unconditionally, the `1` arm when the
+    /// opt-out is set — which the CI `test` job's matrix leg
+    /// (`.github/workflows/ci.yml`) does, so the `1` arm is exercised on the
+    /// gate.
+    #[test]
+    fn multi_db_allowed_mirrors_env() {
+        match std::env::var("ZIMSERVICE_ALLOW_MULTI_DB") {
+            Ok(v) if v == "1" => {
+                assert!(multi_db_allowed(), "the `1` opt-out must be honored")
+            }
+            _ => assert!(
+                !multi_db_allowed(),
+                "unset (or non-`1`) must mean per-DB guard enforced"
             ),
         }
     }

@@ -20,6 +20,8 @@ use zimservice::startup::wait_for_task_failure;
 
 /// Interval between background re-probes of a degraded pg_trgm (WI-5).
 const TRGM_REPROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Production tick for the background auto-embed loop (tests pass ~50 ms).
+const AUTO_EMBED_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long graceful shutdown waits for background tasks to drain.
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// H2: how often the supervisor polls the background tasks' `JoinHandle`s
@@ -264,7 +266,7 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
     let embed_state = state.clone();
     let embed_handle = tokio::spawn(zimservice::embed::auto_embed_loop(
         std::sync::Arc::new(embed_state),
-        std::time::Duration::from_secs(60),
+        AUTO_EMBED_TICK,
     ));
 
     // Background trgm re-probe (WI-5): when pg_trgm was unavailable at startup,
