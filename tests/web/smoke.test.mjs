@@ -103,23 +103,20 @@ test('index: renders ZIM cards + the shared zimControls markup into a real DOM',
   const cards = booted.doc.getElementById('zims').querySelectorAll('.zim-card');
   assert.equal(cards.length, 2, 'one card per ZIM');
 
-  // Card 1: the shared zimControls() helper (web/common.js) rendered its embed
-  // toggle (data-embed), category input (data-cat) and saved marker
-  // (data-catmsg) into the real DOM with the ZIM's values.
+  // Card 1: the shared zimControls() helper (web/common.js) rendered its
+  // embed toggle (data-embed) into the real DOM with the ZIM's value. The
+  // former per-card category input + saved marker are gone — the settings
+  // row now carries only the embed toggle.
   const first = cards[0];
   const embed = first.querySelector('input[data-embed]');
   assert.ok(embed, 'embed toggle rendered');
   assert.equal(embed.getAttribute('data-embed'), 'wikipedia_en');
   assert.equal(embed.checked, true, 'embed_enabled: true -> checked');
-  const cat = first.querySelector('input[data-cat]');
-  assert.ok(cat, 'category input rendered');
-  assert.equal(cat.getAttribute('data-cat'), 'wikipedia_en');
-  assert.equal(cat.value, 'reference', 'category value echoed into input');
-  assert.ok(first.querySelector('[data-catmsg="wikipedia_en"]'), 'saved marker rendered');
+  assert.equal(first.querySelector('input[data-cat]'), null, 'no category input');
+  assert.equal(first.querySelector('.cat-saved'), null, 'no saved marker');
 
-  // Card 2: embed disabled + empty category (default).
+  // Card 2: embed disabled.
   assert.equal(cards[1].querySelector('input[data-embed]').checked, false);
-  assert.equal(cards[1].querySelector('input[data-cat]').value, '');
 });
 
 test('index: delegating change handler on the grid fires a per-ZIM PUT', async (t) => {

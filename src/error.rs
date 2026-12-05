@@ -76,6 +76,16 @@ pub enum Error {
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
+    /// Upstream-network failure that does not carry a `reqwest::Error`: a
+    /// DNS resolution in the pinned-GET machinery (`netguard::
+    /// resolve_download_host`) failed, so the request never reached the
+    /// upstream. Like [`Error::Http`], this is an upstream failure →
+    /// HTTP 502 "upstream request failed" (F8: a DNS failure used to land
+    /// in [`Error::Io`] → 500 "internal server error", mislabeling a dead
+    /// upstream host as a local fault).
+    #[error("upstream network error: {0}")]
+    Upstream(String),
+
     /// Filesystem/IO failure (500, redacted).
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -157,12 +167,12 @@ impl axum::response::IntoResponse for Error {
 impl Error {
     /// Operator log for a surfaced HTTP error, emitted exactly once at the
     /// [`IntoResponse`] boundary. Level/field mapping per variant:
-    /// `Torrent` to warn (`kind` + upstream `msg`, SEC-L2); `Http`, `Zim`,
-    /// `Config`, `Io`, `Json`, `Embedding`, `Mcp`, `Internal` to error (full
-    /// `{self:?}`); `Database` to debug (full `{e:?}` — the sqlx `Debug`
-    /// impl carries the SQLSTATE, so no fault-site logging is required);
-    /// the client-error variants (their text goes to the response) log
-    /// nothing.
+    /// `Torrent` to warn (`kind` + upstream `msg`, SEC-L2); `Http`,
+    /// `Upstream`, `Zim`, `Config`, `Io`, `Json`, `Embedding`, `Mcp`,
+    /// `Internal` to error (full `{self:?}`); `Database` to debug (full
+    /// `{e:?}` — the sqlx `Debug` impl carries the SQLSTATE, so no
+    /// fault-site logging is required); the client-error variants (their
+    /// text goes to the response) log nothing.
     fn log(&self) {
         match self {
             Error::Torrent { kind, msg } => {
@@ -315,7 +325,12 @@ impl Error {
             ),
             _ => {
                 let (status, msg) = match self {
-                    Error::Http(_) => (StatusCode::BAD_GATEWAY, "upstream request failed"),
+                    // `Http` and `Upstream` are both upstream failures (an
+                    // HTTP fault vs. a DNS-resolution fault that happened
+                    // before any HTTP) — same 502 semantics (F8).
+                    Error::Http(_) | Error::Upstream(_) => {
+                        (StatusCode::BAD_GATEWAY, "upstream request failed")
+                    }
                     _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
                 };
                 (status, msg.into())
@@ -417,6 +432,21 @@ mod tests {
         let (status, msg) = Error::Http(err).status_and_message();
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(msg, "upstream request failed");
+    }
+
+    #[test]
+    fn upstream_dns_error_maps_to_502_not_500() {
+        // F8: a DNS-resolution failure at the netguard boundary is an
+        // upstream fault (502 "upstream request failed"), not a local
+        // internal error (500 "internal server error"). The client-safe
+        // message is fixed, so the hostname/detail can't leak either way.
+        let err = Error::Upstream(
+            "DNS resolution failed for 'feed.example': Name or service not known".into(),
+        );
+        let (status, msg) = err.status_and_message();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(msg, "upstream request failed");
+        assert!(!msg.contains("feed.example"));
     }
 
     #[test]

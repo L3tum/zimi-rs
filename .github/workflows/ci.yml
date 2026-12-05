@@ -185,8 +185,8 @@ jobs:
 
           # Point the catalog at nothing: the browser flow runs the real
           # page, and GET /catalog would otherwise perform a REAL network
-          # fetch of the default Kiwix feed (opds.kiwix.com) inside the
-          # job — nondeterministic and slow. With an empty
+          # fetch of the default Kiwix feed (opds.library.kiwix.org)
+          # inside the job — nondeterministic and slow. With an empty
           # torrent.opds_url the page deterministically shows its
           # "not configured" state. The value is the JSON empty string:
           # settings.value is JSONB NOT NULL, and the SQL literal ''

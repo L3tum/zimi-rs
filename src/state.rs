@@ -52,6 +52,12 @@ pub struct AppState {
     /// foreground search/API checkouts. Same DSN → same TLS semantics; the
     /// 10 s acquire timeout bounds any wait background work can pile up.
     pub db_bg: db::Pool,
+    /// DSN of the primary pool, kept so callers that need to open a
+    /// dedicated NON-POOLED connection can do so (the pool itself does not
+    /// retain its DSN): the index handler's run-scoped advisory lock
+    /// (2026-12 review High 1) opens one per run via
+    /// `db::pool::connect_dedicated`.
+    pub database_url: String,
     /// In-memory settings cache backed by Postgres
     pub settings: settings::SettingsCache,
     /// ZIM file manager (discovers, opens, tracks ZIM archives)

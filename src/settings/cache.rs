@@ -852,6 +852,14 @@ impl SettingsCache {
         // The transaction rolls back when the error drops it.
         check_zim_update_affected(&affected, zim_name)?;
 
+        // Cross-process invalidation (LISTEN/NOTIFY): last statement of the
+        // transaction — delivered on commit, so a peer's listener (resync +
+        // `refresh_from_db`) converges the new `embed_enabled` / `category`
+        // only for a committed update (2026-12 themed review, Architecture
+        // H2). Same transactional-producer placement as the
+        // `NOTIFY_SETTINGS_SQL` fires in `update()` / `seed_defaults`.
+        raw::execute(&mut *tx, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await?;
+
         tx.commit().await.map_err(Error::Database)?;
 
         Ok(())

@@ -123,6 +123,57 @@ test('catalog: queued download (GET /downloads) flips the entry to Queued…', a
   assert.equal(btn.textContent.trim(), 'Queued…');
 });
 
+test('catalog: name-based queued state — .meta4 entry queued via row name', async (t) => {
+  // Kiwix v2 feed: the entry's download_url is a `.zim.meta4` metalink.
+  // The queue row's URL is the RESOLVED mirror URL (the server rewrites
+  // it on enqueue), so URL matching misses the row — the row's `name`
+  // (the ZIM stem) is what matches the entry.
+  const entries = [entry({
+    name: 'devdocs_en_influxdata_2026-10',
+    title: 'Devdocs (en)',
+    download_url:
+      'https://download.example/zim/devdocs/devdocs_en_influxdata_2026-10.zim.meta4',
+  })];
+  const { handler } = catalogFetch({
+    entries,
+    downloads: [{
+      id: 9,
+      name: 'devdocs_en_influxdata_2026-10',
+      url: 'https://mirror.example/zim/devdocs/devdocs_en_influxdata_2026-10.zim',
+      status: 'queued',
+    }],
+  });
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const row = rowsOf(booted.doc)[0];
+  assert.ok(row.innerHTML.includes('badge-queued'),
+    'queued badge via the row-name match (URLs differ)');
+  assert.equal(row.querySelector('.dl-btn').disabled, true,
+    'queued button disabled');
+});
+
+test('catalog: name-based queued state — .zim-suffixed row name still matches', async (t) => {
+  // A plain direct .zim download's row name keeps the .zim suffix
+  // (the server's default_download_name) — the page strips it to reach
+  // the stem convention the catalog entries use. The row URL does NOT
+  // match the entry's download_url, so only the name path can claim it.
+  const { handler } = catalogFetch({
+    downloads: [{
+      id: 5,
+      name: 'wikipedia_en_all_maxi_2024-06.zim',
+      url: 'https://unrelated.example/other-host.zim',
+      status: 'downloading',
+    }],
+  });
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const row = rowsOf(booted.doc)[0];
+  assert.ok(row.innerHTML.includes('badge-queued'),
+    'queued badge via the normalized row-name match');
+});
+
 test('catalog: text filter matches title or name (debounced ~150 ms)', async (t) => {
   const { handler } = catalogFetch();
   // Fake timers (bootPage timers: true): the page's ~150 ms debounce

@@ -22,6 +22,15 @@ type StatusStatsTuple = (
     Option<i64>,
 );
 
+/// The dev-DB DSN the test pools connect to — the same resolution
+/// `download::test_pool()` uses, so the dedicated non-pooled connection
+/// `index_zims` opens for its run-scoped advisory lock (2026-12 review
+/// High 1) reaches the same database as the test's pool.
+pub(crate) fn test_dsn() -> String {
+    std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://zimservice:zimservice@127.0.0.1:5432/zimservice".into())
+}
+
 pub(crate) mod state {
     use super::*;
 
@@ -209,6 +218,7 @@ mod qbit_configured {
             override_url,
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         )
     }
 
@@ -394,6 +404,7 @@ pub(crate) mod download {
             Some(server.uri()),
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         );
 
         poller.tick().await.expect("tick runs");
@@ -583,6 +594,7 @@ pub(crate) mod download {
             None,
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         );
 
         // 1) Disabled tick: no qB connect (no login, no fetch), no
@@ -839,6 +851,7 @@ pub(crate) mod download {
             Some("http://127.0.0.1:9/qb".into()),
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         );
         let qbit = std::sync::Arc::new(
             crate::torrent::QbitClient::new("http://127.0.0.1:9/qb", "user", "pass", false, None)
@@ -1656,6 +1669,7 @@ pub(crate) mod download {
             Some("http://127.0.0.1:9/qb".into()),
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         );
         let qbit = std::sync::Arc::new(
             crate::torrent::QbitClient::new("http://127.0.0.1:9/qb", "user", "pass", false, None)
@@ -1792,6 +1806,7 @@ pub(crate) mod download {
             Some(server.uri()),
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         );
 
         poller.tick().await.expect("tick runs");
@@ -1918,6 +1933,7 @@ pub(crate) mod download {
             Some(server.uri()),
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         );
         // Seed the guard as if `guarded` and `auth` already failed twice
         // consecutively with their current messages.
@@ -2098,6 +2114,7 @@ pub(crate) mod download {
             Some(server.uri()),
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         );
 
         poller.tick().await.expect("tick runs");
@@ -2223,6 +2240,7 @@ pub(crate) mod download {
             Some("http://127.0.0.1:9/qb".into()),
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         );
         // The qB client the tick would have resolved (dead port: the
         // fire-and-forget ratio-limit / delete calls fail soft).
@@ -2504,6 +2522,7 @@ mod reconcile {
             Some(server.uri()),
             "user".into(),
             "pass".into(),
+            super::test_dsn(),
         )
     }
 

@@ -259,6 +259,13 @@ fn redirect_policy_flags(allow_private: bool, allow_loopback: bool) -> reqwest::
 /// "attacker domain points at an internal IP" bypass). Returns
 /// `(host, addr)` to pin via the client's `.resolve()`, or `None` for
 /// IP-literal hosts (already range-checked by the URL validators).
+///
+/// A DNS-resolution failure (the host does not resolve at all) is an
+/// **upstream** failure, not a local one: it is returned as
+/// [`Error::Upstream`] (HTTP 502 "upstream request failed" to clients;
+/// the detail — host + resolver message — stays in the operator log and
+/// in direct-download row error text), not as [`Error::Io`] (500
+/// "internal server error") (F8).
 pub(crate) async fn resolve_download_host(
     url: &str,
     allow_private: bool,
@@ -277,7 +284,17 @@ pub(crate) async fn resolve_download_host(
         "https" => parsed.port_or_known_default().unwrap_or(443),
         _ => parsed.port_or_known_default().unwrap_or(80),
     };
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    // F8: a DNS-resolution failure is an UPSTREAM failure (the host
+    // never answered), not a local internal error — convert the
+    // `io::Error` at this single boundary so every consumer of the
+    // pinned-GET machinery (catalog fetch, direct downloads, embeds,
+    // metalink fetches, qBittorrent pinning) surfaces it as
+    // `Error::Upstream` → HTTP 502 "upstream request failed" instead of
+    // `Error::Io` → 500 "internal server error".
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| Error::Upstream(format!("DNS resolution failed for '{host}': {e}")))?
+        .collect();
     if addrs.is_empty() {
         return Err(Error::InvalidInput(format!(
             "host {host} resolved to no addresses"
@@ -681,6 +698,26 @@ mod tests {
             bad.is_err(),
             "loopback must be rejected under allow_loopback=false"
         );
+    }
+
+    /// F8: a DNS-resolution failure is an **upstream** error (502
+    /// semantics), not a local IO error (500). The RFC 2606-reserved
+    /// `.invalid` TLD is guaranteed to never resolve — the lookup fails
+    /// whether online (NXDOMAIN) or offline (resolver error), so the
+    /// test needs no real network target and is deterministic in both.
+    #[tokio::test]
+    async fn resolve_download_host_dns_failure_is_upstream_error() {
+        let err =
+            resolve_download_host("http://no-such-host-zimservice.invalid/x.zim", false, false)
+                .await
+                .expect_err("a .invalid name must never resolve");
+        assert!(
+            matches!(err, Error::Upstream(_)),
+            "DNS failure must surface as Error::Upstream, got: {err:?}"
+        );
+        // The Upstream → 502 "upstream request failed" mapping is asserted
+        // in `error.rs` (`upstream_dns_error_maps_to_502_not_500`) — this
+        // test only pins the variant produced at the netguard boundary.
     }
 
     #[test]

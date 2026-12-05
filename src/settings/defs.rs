@@ -535,9 +535,23 @@ pub static SETTING_DEFS: std::sync::LazyLock<[SettingDef; 43]> = std::sync::Lazy
             int_range: None,
             policy: SettingPolicy::default(),
         },
+        // Shipped-default contract (2026-12-02): the default points at the
+        // Kiwix OPDS v2 entries endpoint — the same feed the original Zimi
+        // project (epheterson/Zimi) used (`OPDS = "https://opds.library.kiwix.org/v2/entries"`).
+        // Verified working 2026-12-02: the `?count=5000` form serves 3693
+        // entries in ONE ~4.5 MB response (a single GET — no pagination,
+        // deliberate), under the 10 MiB `MAX_OPDS_BYTES` budget. The old
+        // default `https://opds.kiwix.com/opds_catalog` is NXDOMAIN (dead
+        // host — it made the shipped Catalog page 500 and auto-update
+        // impossible). As of the 2026-12 review Kiwix 301-redirects
+        // `/v2/entries` → `/catalog/v2/entries`; the app follows the
+        // redirect per hop (verified live), so the default keeps working —
+        // the default VALUE stays unchanged. Caveat: if the feed ever grows beyond
+        // `count=5000` entries it truncates at 5000 — operators can set
+        // any URL (incl. LAN mirror feeds) via this setting.
         SettingDef {
             key: KEY_TORRENT_OPDS_URL,
-            default: serde_json::json!("https://opds.kiwix.com/opds_catalog"),
+            default: serde_json::json!("https://opds.library.kiwix.org/v2/entries?count=5000"),
             json_type: JsonType::Str,
             int_range: None,
             policy: SettingPolicy {
@@ -1028,6 +1042,21 @@ mod tests {
                 "accessor {key:?} wants {want:?}, SETTING_DEFS row says {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn torrent_opds_url_seed_default_points_at_working_feed() {
+        // Recurrence-prevention pin (themed review 2026-12): the shipped
+        // default must stay on the working Kiwix OPDS v2 entries endpoint —
+        // a revert to the NXDOMAIN-dead `opds.kiwix.com/opds_catalog`
+        // silently breaks the Catalog page (500) and OPDS auto-update for
+        // every fresh install, and no other test would catch it.
+        assert_eq!(
+            default_settings().get(KEY_TORRENT_OPDS_URL),
+            Some(&serde_json::json!(
+                "https://opds.library.kiwix.org/v2/entries?count=5000"
+            ))
+        );
     }
 
     #[test]

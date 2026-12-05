@@ -152,7 +152,7 @@ pub struct SearchQuery {
         ("zim" = Option<String>, Query, description = "Restrict to one ZIM by name"),
         ("language" = Option<String>, Query, description = "Restrict to one language code"),
         ("mode" = Option<String>, Query, description = "Engine: fts, trgm (fuzzy/prefix), vector \
-        (semantic), or hybrid (default)"),
+        (semantic), or hybrid (default). Unknown values are rejected with 400."),
         ("highlight" = Option<bool>, Query, description = "Wrap matched terms in snippet with <b> \
         via ts_headline"),
         ("limit" = Option<usize>, Query, description = "Max results (default from settings)"),
@@ -163,7 +163,8 @@ pub struct SearchQuery {
             description = "Search results; `total` is the number of results in this page (after \
             offset/limit), not a corpus-wide match count",
             body = SearchResponse),
-        (status = 400, description = "Missing 'q' parameter", body = ErrorResponse),
+        (status = 400, description = "Missing 'q' parameter, or 'mode' is not one of \
+        fts|trgm|fuzzy|prefix|vector|semantic|hybrid", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse)
     )
 )]
@@ -172,6 +173,23 @@ pub async fn search(
     Query(params): Query<SearchQuery>,
 ) -> Result<Json<SearchResponse>, crate::error::Error> {
     let query = resolve_query(params.q, params.query)?;
+
+    // F7: an unknown engine name is a client error (400), not a silent
+    // fallback to full-text search. The accepted set is the SHARED
+    // `crate::search::KNOWN_MODES` list (Arch M1, 2026-12) — defined in
+    // the search layer next to `build_search_arms`' mode handling and
+    // pinned against the builder's mode set by
+    // `known_modes_cover_the_sql_builder_modes` (case-sensitive — a
+    // non-lowercase spelling was never a documented value); the pure
+    // search layer keeps its lenient fallback for internal callers.
+    if let Some(m) = params.mode.as_deref() {
+        if !crate::search::KNOWN_MODES.contains(&m) {
+            return Err(crate::error::Error::InvalidInput(format!(
+                "unknown search mode '{m}'; expected one of fts, trgm, vector, hybrid \
+                 (aliases: fuzzy, prefix, semantic)"
+            )));
+        }
+    }
 
     // A blank/whitespace query matches everything in the LIKE/similarity
     // predicates — short-circuit to empty results instead of a full-table scan.

@@ -252,6 +252,22 @@ pub async fn put_zim_settings(
         ));
     }
     state.settings.update_zim_settings(&name, &body).await?;
+    // H1 (2026-12 themed review): the update above wrote the `zims` row
+    // only — converge the in-memory library for this name so `GET /list`
+    // (memory-backed) shows the new `category` / `embed_enabled`
+    // immediately instead of at the next file-change resync or restart.
+    // `refresh_from_db` copies every DB-stored column for known entries —
+    // including the two UI-written fields, because the DB row IS the UI's
+    // last write — so one call covers both possible fields. Best-effort
+    // shape (same as `catalog_match`'s post-update refresh): the DB write
+    // is durable; a failed refresh degrades to the next resync / restart.
+    if let Err(e) = state
+        .zims
+        .refresh_from_db(&state.db, std::slice::from_ref(&name))
+        .await
+    {
+        tracing::warn!("PUT /settings/zim/{name}: in-memory refresh failed: {e}");
+    }
     Ok(Json(PutZimSettingsResponse { ok: true, name }))
 }
 

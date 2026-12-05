@@ -67,9 +67,14 @@ hardlink-based file sharing, an OpenAI-compatible embedding pipeline, and an MCP
   client with fingerprint-keyed runtime cache, the `DownloadStatus` state
   machine and its allowed-transition table), `files.rs` (locate/verify/install
   — hardlink preferred, copy fallback; `verify_zim` is structural-only),
-  `opds.rs` (Kiwix OPDS catalog auto-updates), and `poller/` (background
-  download lifecycle: `reconcile`, `inflight`, `direct` for plain `.zim` HTTP
-  downloads, `complete`, `stats`).
+  `opds.rs` (Kiwix OPDS catalog: the shipped default points at the working
+  `opds.library.kiwix.org/v2/entries?count=5000` feed — the old
+  `opds.kiwix.com/opds_catalog` default is NXDOMAIN-dead; the v2 feed's
+  acquisition links are `.zim.meta4` metalink documents, resolved to the
+  real `.zim` download URL by `metalink.rs`; auto-updates, publisher
+  digest-claim checks, and the `POST /catalog/match` local-row matcher),
+  and `poller/` (background download lifecycle: `reconcile`, `inflight`,
+  `direct` for plain `.zim` HTTP downloads, `complete`, `stats`).
 
 - **`src/access/`** — access-control policy objects held live by `AppState`
   at the serve layer's level (the `src/health.rs` precedent: policy objects
@@ -115,8 +120,9 @@ hardlink-based file sharing, an OpenAI-compatible embedding pipeline, and an MCP
   presentation layer depends on the other; HTTP glue (extractors, ranges,
   ETag/304, security headers) stays in `src/serve/handlers/content.rs`.
 
-- **`src/health.rs`** — `/health` probes: only the qBittorrent ping is
-  memoized (2 s TTL); the Postgres `SELECT 1` probe is deliberately not.
+- **`src/health.rs`** — `/health` probes: both the qBittorrent ping and the
+  Postgres `SELECT 1` probe are memoized at a 2 s TTL (the 2026-09 PERF
+  review re-memoized the db probe, overriding PONY-N3's de-memoization).
   `DegradationTracker` records which search capabilities are degraded.
 
 - **`src/process.rs`** — live readers for the process-mode opt-out flags
@@ -155,6 +161,31 @@ upsert staging rows into `articles`, with the `search_vector` tsvector
 computed in Postgres. A pid-scoped checkpoint file under the temp dir makes a
 run resumable; finalization prunes stale rows atomically with the
 `index_status = 'ready'` flip so a reindex never leaves the ZIM search-empty.
+**In-process trigger.** The CLI `zimservice index` refuses to run while
+`serve` holds the instance advisory lock (and vice versa), so a serve-host
+could not index manually placed ZIM files without stopping the server.
+`POST /index` closes that gap: no body = bulk run, `{"names": [...]}` =
+targeted (max 50). The request is acknowledged immediately and the work is
+spawned on the capped `db_bg` pool (mirroring the poller's auto-index
+pattern). Response semantics: `started: true` when at least one run was
+newly spawned; a 200 with `started: false` is an accepted no-op — every
+requested target was already in flight (an in-process guard: a
+reference-counted `HashMap<String, u32>` of in-flight names — the count
+lets two concurrent runs of the same name each hold a share without the
+first one releasing the entry while the second is still running — plus a
+`"*"` bulk sentinel in `src/serve/handlers/indexing.rs`; the guard is never
+held across an await, and each spawned task's RAII token releases its
+share on drop, so a mid-task panic cannot leak the entry). Idempotency comes from `run_index`'s skip-if-unchanged gate +
+per-ZIM advisory locks, so already-indexed ZIMs are no-ops. After each
+spawned run the task calls `ZimManager::refresh_from_db` with the run's
+names — the pipeline writes status/progress to Postgres only and a pure
+index run changes no files, so without that refresh the in-memory library
+(the source of truth for `GET /list` and the pipeline's ready-skip gate)
+would stay `pending` until a restart.
+`POST /catalog/match` complements it by enriching unindexed rows
+(`pending`/`error`) with the catalog feed's metadata via exact stem match
+before indexing — indexed rows are never touched (archive-derived metadata
+is authoritative once indexed).
 
 **Embedding.** `auto_embed_loop` (spawned by `serve`; no-op when embedding is
 disabled) picks up newly indexed articles, batch-calls the endpoint, and
@@ -246,7 +277,8 @@ scheme):
   unsetting the env var reverts to the single-pool default;
 - a dedicated **background** pool on the primary URL, capped at 4
   connections (`db_bg`, PERF-10): the auto-embed loop, the vector-index
-  builds, and the poller-triggered ZIM auto-index check out from here,
+  builds, the poller-triggered ZIM auto-index, and the `POST /index`
+  in-process trigger check out from here,
   never from the primary pool, so a background burst can never starve
   foreground search/API checkouts.
 

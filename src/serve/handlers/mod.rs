@@ -1,5 +1,5 @@
 //! HTTP route handlers: ZIMs, search, content, settings, downloads,
-//! and the OPDS catalog browser.
+//! indexing, and the OPDS catalog browser.
 //!
 //! Thin axum handlers over `AppState`; each submodule carries its own
 //! `#[utoipa::path]` OpenAPI docs, re-exported here so `serve::openapi`
@@ -10,6 +10,9 @@ pub mod catalog;
 pub mod content;
 /// Download-queue handlers: list, enqueue (SSRF guard, URL dedup), and cancel.
 pub mod downloads;
+/// In-process indexing trigger: `POST /index` (serve-hosts index manually
+/// placed ZIMs without stopping the server).
+pub mod indexing;
 /// Search handlers: full-text / fuzzy / semantic search, suggestions, random articles,
 /// cross-language links.
 pub mod search;
@@ -23,6 +26,7 @@ pub mod zims;
 pub use catalog::*;
 pub use content::*;
 pub use downloads::*;
+pub use indexing::*;
 pub use search::*;
 pub use settings::*;
 pub use web::*;

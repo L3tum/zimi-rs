@@ -87,6 +87,8 @@ idempotent and advisory-locked), so a fresh database migrates on the first
 | `/settings` | GET/PUT | Settings CRUD |
 | `/settings/zim/{name}` | GET/PUT | Per-ZIM settings |
 | `/catalog` | GET | OPDS catalog entries (`torrent.opds_url` feed; per-entry downloaded flag from the local library, feed TTL-cached in-process) |
+| `/catalog/match` | POST | Apply the feed's metadata (title/description/language/publisher/author/date) to unindexed local ZIM rows — exact stem match on `pending`/`error` rows only; indexed rows are never touched |
+| `/index` | POST | Start indexing in-process (works while `serve` holds the instance lock, unlike the CLI `index` command): no body / `names: null` = all ZIMs, `{"names": [...]}` = targeted (max 50). Idempotent (skip-if-unchanged + per-ZIM advisory locks); runs in the background, progress via `GET /list`. `started: true` = a run was newly spawned; `started: false` (still 200) = accepted no-op — every requested target was already in flight (a running bulk covers all names) |
 | `/downloads` | GET/POST | Download management |
 | `/downloads/{id}` | DELETE | Cancel a download |
 | `/collections` | GET/POST | List / create ZIM collections |
@@ -154,7 +156,16 @@ The Library cards show a `display_title` (metadata title once indexed, a
 prettified filename before) over the raw ZIM name, with a category badge
 auto-derived from the ZIM name (first `_`-segment; the optional per-ZIM
 `category` field overrides it as a manual label). Per-ZIM settings live on the
-Library cards themselves — the Settings page has no Per-ZIM section. The
+Library cards themselves — the Settings page has no Per-ZIM section. Not-yet-
+indexed (`pending`) cards show a plain "not indexed" label with no progress
+bar (the bar implies work in progress; only `indexing` cards carry it), and
+each `pending`/`error` card has an **Index** button (`POST /index` with that
+ZIM's name). When the corpus has zero indexed articles (`GET /health` →
+`articles_count = 0`) and the library is not empty, a banner above the grid
+offers **Index pending ZIMs** (bulk `POST /index`, in-process — no restart
+needed) and **Match catalog** (`POST /catalog/match`, to enrich the
+unindexed rows from the feed before indexing). While any ZIM is `indexing`,
+the page polls `/list` every 5 s so the progress bars move. The
 Catalog page needs `torrent.opds_url` set (Settings → Torrents); without it the
 page shows a not-configured panel instead of entries.
 
@@ -690,7 +701,11 @@ the ZIM LRU. Set `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1` to override and fall back t
 warn-only (not recommended). The mutating subcommands (`index`, `embed`,
 `list --sync`) **refuse** to run while a server holds the lock (bail with the
 holder's PID, unless `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1`); the read-only
-subcommands (`status`, `mcp`) stay warn-only. For production deployments, run
+subcommands (`status`, `mcp`) stay warn-only. While a serve instance holds
+the lock, the in-process `POST /index` endpoint is the alternative to the
+CLI `index` command: it indexes manually placed ZIM files while the server
+keeps running (see the API table above). For production
+deployments, run
 at most one `serve` per Postgres database.
 
 **`zim_dir` is a per-database guarantee.** The advisory lock is per-database, so it

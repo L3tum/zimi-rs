@@ -7,6 +7,9 @@ const MAX_PERCENT = 100;
 const DOWNLOAD_POLL_INTERVAL_MS = 3000;
 // How often the library refreshes while the tab is visible (ms).
 const LIBRARY_REFRESH_INTERVAL_MS = 15000;
+// How often the library re-polls while any ZIM is `indexing` (ms): the idle
+// refresh above is too slow to track an in-flight index run.
+const INDEX_POLL_INTERVAL_MS = 5000;
 
 // ── Library ─────────────────────────────────────────────────────────────
 let zimsData = [];
@@ -73,12 +76,154 @@ async function loadLibrary() {
       `<a class="btn btn-sm" href="/openapi.json">API</a>`;
     populateFilters();
     document.getElementById('filterBar').hidden = !zimsData.length;
+    renderIndexBanner(health.articles_count || 0);
+    updateIndexPolling();
     renderZims();
   } catch (e) {
     bar.innerHTML =
       `<span><span class="dot bad"></span>Error loading library: ${esc(e.message)}</span>`;
   }
 }
+
+// ── Empty-index banner (no content indexed yet → act now) ───────────────
+// Shown when the corpus has zero indexed articles and the library is not
+// empty — the live-deployment state where manually placed ZIMs sit at
+// index_status='pending' and search returns nothing. Names the action that
+// fixes it (POST /index, in-process: no restart needed).
+function renderIndexBanner(articlesCount) {
+  const banner = document.getElementById('indexBanner');
+  const total = zimsData.length;
+  if (articlesCount > 0 || !total) { banner.hidden = true; return; }
+  const unindexed = zimsData.filter(
+    z => z.index_status === 'pending' || z.index_status === 'error',
+  ).length;
+  // The "0 of N not indexed" edge: every ZIM is already ready/indexing
+  // while the corpus still reports zero articles (e.g. article-less
+  // archives). The banner's action cannot fix that state, so hide it
+  // instead of rendering a zero count.
+  if (!unindexed) { banner.hidden = true; return; }
+  document.getElementById('indexBannerText').innerHTML =
+    `No content is indexed yet — ${unindexed} of ${total} ZIM files are not ` +
+    'indexed. Use <strong>Index pending ZIMs</strong> to start indexing in ' +
+    'the background (no restart needed).';
+  banner.hidden = false;
+}
+
+// ── Indexing progress polling ──────────────────────────────────────────
+// While any ZIM is `indexing`, refresh the library every 5 s so the cards'
+// progress bars move. A separate interval from the downloads poll (a
+// different resource at a different cadence) — the two never poll the same
+// endpoint against each other. Stops as soon as nothing is indexing.
+let indexPoll = null;
+function updateIndexPolling() {
+  const anyIndexing = zimsData.some(z => z.index_status === 'indexing');
+  if (anyIndexing && !indexPoll) {
+    indexPoll = setInterval(() => {
+      if (!document.hidden) loadLibrary();
+    }, INDEX_POLL_INTERVAL_MS);
+  } else if (!anyIndexing && indexPoll) {
+    clearInterval(indexPoll);
+    indexPoll = null;
+  }
+}
+
+// The idle library refresh tick (the 15 s cadence). Suppressed while the
+// index-progress poll above is active: the 5 s poll already refreshes the
+// same /health + /list data at a faster cadence, so running both would
+// double-poll the library during an index run. The interval is registered
+// once and never cleared — suppression happens here at tick time, so the
+// refresh simply resumes on the next idle tick once the index poll stops.
+function idleLibraryRefresh() {
+  if (document.hidden) return;
+  if (indexPoll !== null) return; // the 5 s index poll covers the data meanwhile
+  loadLibrary();
+}
+
+// ── Indexing actions (POST /index) ─────────────────────────────────────
+
+// Honest failure toast: the auth middleware's 401 body carries the error
+// string "authentication required" (apiJson throws exactly that), so an
+// auth rejection names the admin password explicitly; anything else
+// surfaces the server's message.
+function failToast(e) {
+  return e.message.includes('authentication required')
+    ? 'Admin password required — enter it when prompted'
+    : 'Failed: ' + e.message;
+}
+
+// The banner's global button: the bulk form (no body = every ZIM).
+async function indexAll() {
+  const btn = document.getElementById('indexNowBtn');
+  btn.disabled = true;
+  try {
+    const res = await apiJson('/index', { method: 'POST' });
+    // `started: false` = accepted no-op: a run covering the request is
+    // already in flight (the server's in-flight guard). Older servers
+    // omit the field entirely — treat "absent" as started (tolerant).
+    toast(res.started === false
+      ? 'Indexing is already running — nothing new started'
+      : 'Indexing started — watch the cards for progress');
+    loadLibrary();
+  } catch (e) {
+    toast(failToast(e), false);
+  }
+  btn.disabled = false;
+}
+
+document.getElementById('indexNowBtn').addEventListener('click', indexAll);
+
+// The banner's second button: enrich pending/error rows from the catalog
+// feed BEFORE indexing, so the cards show real titles right away.
+async function matchCatalog() {
+  const btn = document.getElementById('matchCatalogBtn');
+  btn.disabled = true;
+  try {
+    const res = await apiJson('/catalog/match', { method: 'POST' });
+    if (res.matched.length) {
+      toast(`Catalog metadata applied to ${res.matched.length} ` +
+        `${res.matched.length > 1 ? 'ZIMs' : 'ZIM'}`);
+      await loadLibrary(); // show the fresh titles/descriptions
+    } else {
+      toast(`No unindexed ZIMs matched the catalog feed (${res.feed_entries} entries)`);
+    }
+  } catch (e) {
+    toast(failToast(e).replace('Failed: ', 'Catalog match failed: '), false);
+  }
+  btn.disabled = false;
+}
+
+document.getElementById('matchCatalogBtn').addEventListener('click', matchCatalog);
+
+// One targeted ZIM (the per-card button): names: [name]. The button is
+// disabled for the request's duration so a double-click cannot fire a
+// second request under the first (the server-side in-flight guard would
+// still hold — `started: false` — but the disabled button is the UI-level
+// signal that a request is already under way; same idiom as `matchCatalog`).
+async function indexOne(name, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiJson('/index', {
+      method: 'POST',
+      body: JSON.stringify({ names: [name] }),
+    });
+    // `started: false` = accepted no-op (a run covering this name is
+    // already in flight); a missing field (older servers) = started.
+    toast(res.started === false
+      ? `Indexing is already running for ${name} — nothing new started`
+      : `Indexing started for ${name}`);
+    loadLibrary();
+  } catch (e) {
+    toast(failToast(e), false);
+  }
+  // `loadLibrary()` may have re-rendered the grid (detaching this button
+  // node) — re-enabling a detached node is a harmless no-op then.
+  if (btn) btn.disabled = false;
+}
+
+document.getElementById('zims').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-index]');
+  if (btn) indexOne(btn.dataset.index, btn);
+});
 
 function renderZims() {
   const grid = document.getElementById('zims');
@@ -95,8 +240,13 @@ function renderZims() {
   }
   grid.innerHTML = zims.map(z => {
     const pct = Math.min(MAX_PERCENT, Math.round((z.index_progress || 0) * 100));
-    const bar = (z.index_status === 'indexing' || z.index_status === 'pending')
+    // F9: the progress bar implies work in progress — only `indexing`
+    // cards get it. `pending` cards get a plain "not indexed" label below.
+    const bar = z.index_status === 'indexing'
       ? `<div class="prog"><div style="width:${pct}%"></div></div>` : '';
+    // Plain label for not-yet-indexed cards (the raw status word would be
+    // an opaque implementation detail here).
+    const statusLabel = z.index_status === 'pending' ? 'not indexed' : z.index_status;
     const cat = effectiveCategory(z);
     const catBadge = cat ? `<span class="badge badge-cat">${esc(cat)}</span>` : '';
     // Content-integrity record (SEC): short observed SHA-256 (full hash in
@@ -142,7 +292,7 @@ function renderZims() {
         <div>${fmtNum(z.indexed_entries)} indexed · ${pct}%</div>
         ${bar}
         <div class="mt8">
-          <span class="status status-${esc(z.index_status)}">${esc(z.index_status)}</span>
+          <span class="status status-${esc(z.index_status)}">${esc(statusLabel)}</span>
           ${embedBadge}
         </div>
       </div>
@@ -185,32 +335,6 @@ document.getElementById('zims').addEventListener('change', async (e) => {
     e.target.checked = !e.target.checked;
   }
 });
-
-let catTimers = {};
-document.getElementById('zims').addEventListener('input', (e) => {
-  const name = e.target.dataset.cat;
-  if (!name) return;
-  clearTimeout(catTimers[name]);
-  catTimers[name] = setTimeout(() => saveCategory(name, e.target), CATEGORY_SAVE_DEBOUNCE_MS);
-});
-async function saveCategory(name, input) {
-  const z = zimsData.find(x => x.name === name);
-  if (!z) return;
-  const val = input.value.trim();
-  if (val === (z.category || '')) return; // unchanged
-  try {
-    await apiJson(`/settings/zim/${encodeURIComponent(name)}`, {
-      method: 'PUT',
-      body: JSON.stringify({ category: val || null }),
-    });
-    z.category = val || null;
-    const msg = document.querySelector(`[data-catmsg="${CSS.escape(name)}"]`);
-    if (msg) {
-      msg.style.opacity = 1;
-      setTimeout(() => { msg.style.opacity = 0; }, SAVED_MARKER_FADE_MS);
-    }
-  } catch (err) { toast('Category save failed: ' + err.message, false); }
-}
 
 // ── Downloads ───────────────────────────────────────────────────────────
 let dlPoll = null;
@@ -315,5 +439,6 @@ async function cancelDownload(id) {
 
 loadLibrary();
 loadDownloads();
-setInterval(() => { if (!document.hidden) loadLibrary(); }, LIBRARY_REFRESH_INTERVAL_MS);
-// keep index progress / new files fresh (paused while the tab is hidden)
+setInterval(idleLibraryRefresh, LIBRARY_REFRESH_INTERVAL_MS);
+// keep index progress / new files fresh (paused while the tab is hidden;
+// suppressed while the index poll is active — see idleLibraryRefresh)

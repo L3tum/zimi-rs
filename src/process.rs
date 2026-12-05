@@ -27,7 +27,11 @@
 ///
 /// In that mode every instance keeps its own in-memory caches (settings,
 /// rate limiter, ZIM metadata); connected serve processes invalidate each
-/// other over `LISTEN`/`NOTIFY` (`crate::db::notify`), so the residual gap
+/// other over `LISTEN`/`NOTIFY` (`crate::db::notify`) for every
+/// low-frequency `zims` write (membership changes, pipeline status flips,
+/// per-ZIM settings, catalog metadata, integrity records — the only
+/// non-propagated `zims` write is the high-frequency `index_progress` tick,
+/// whose final state arrives with the terminal flip), so the residual gap
 /// is narrow — a one-shot CLI instance (which runs no listener) or any
 /// process whose listener is offline stays stale until its own resync or
 /// restart. The callers use this to surface that residual divergence

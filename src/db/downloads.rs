@@ -306,13 +306,23 @@ pub enum InsertOutcome {
 /// rule (BUG-3: the `.part` file is named `{name}.part`, so same-name active
 /// rows would share it).
 ///
+/// `sha256_claim` is the optional publisher-declared SHA-256 claim for the
+/// download (the `downloads.sha256` column — the queue guard's version key
+/// and the direct-download finalize path's integrity check, see migration
+/// 015). `None` (the plain direct-torrent and `.zim` paths) records no claim.
+///
 /// The `url = $2 OR name = $1` pre-check is only fast feedback — the 003/011
 /// partial unique indexes are the authority, and the `23505` (unique
 /// violation) path below closes the concurrent-POST race.
 // LINT-3 (2026-09 sweep): `INSERT … RETURNING id` always yields a row —
 // panic = DB contract violation.
 #[allow(clippy::expect_used)]
-pub async fn insert_download(pool: &Pool, name: &str, url: &str) -> Result<InsertOutcome> {
+pub async fn insert_download(
+    pool: &Pool,
+    name: &str,
+    url: &str,
+    sha256_claim: Option<&str>,
+) -> Result<InsertOutcome> {
     // The `(url = $1 OR name = $2)` pre-check is only fast feedback — the
     // 003/011 partial unique indexes are the authority, and the `23505`
     // (unique violation) path below closes the concurrent-POST race.
@@ -331,16 +341,18 @@ pub async fn insert_download(pool: &Pool, name: &str, url: &str) -> Result<Inser
     if dup.is_some() {
         return Ok(InsertOutcome::Duplicate);
     }
-    // Only the three caller-provided columns are set; `created_at` /
-    // `updated_at` keep the table's `now()` defaults (same column list as
-    // the old raw INSERT).
+    // Only the caller-provided columns are set (`sha256` may be NULL — the
+    // plain paths record no claim); `created_at` / `updated_at` keep the
+    // table's `now()` defaults.
     let id: Option<i32> = match raw::fetch_scalar_optional(
         pool,
-        "INSERT INTO downloads (name, url, status) VALUES ($1, $2, $3) RETURNING id",
+        "INSERT INTO downloads (name, url, status, sha256) \
+         VALUES ($1, $2, $3, $4) RETURNING id",
         |q| {
             q.bind(name)
                 .bind(url)
                 .bind(crate::db::downloads_lifecycle::DownloadStatus::Queued.as_str())
+                .bind(sha256_claim)
         },
     )
     .await

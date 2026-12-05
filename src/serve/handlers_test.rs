@@ -29,6 +29,26 @@ mod tests {
         String::from_utf8_lossy(&bytes).to_string()
     }
 
+    /// Serializes every test that touches the process-global `POST /index`
+    /// in-flight guard (`indexing::IN_FLIGHT` is a process-wide static and
+    /// `cargo test` runs these in parallel threads): a pre-seeded guard
+    /// from one test must not leak into another test's request mid-flight
+    /// (it would flip a `started: true` assertion to `false`). Each test
+    /// holding the lock also resets the guard at start, so a task spawned
+    /// by an earlier test (which removes its own guard entry only after its
+    /// dead-pool run fails) can never decide the outcome here.
+    static INDEX_GUARD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Take the guard-serialization lock and start from a clean guard
+    /// (see [`INDEX_GUARD_TEST_LOCK`]). The lock is taken FIRST and the
+    /// reset happens under it: resetting before acquiring would race a
+    /// still-running task spawned by the lock holder.
+    async fn index_guard_clean() -> tokio::sync::MutexGuard<'static, ()> {
+        let g = INDEX_GUARD_TEST_LOCK.lock().await;
+        crate::serve::handlers::indexing::in_flight_reset();
+        g
+    }
+
     // ── Health & info ────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -399,15 +419,20 @@ mod tests {
         let state = crate::testing::test_state_with_settings(values);
         state.feed_cache.store(
             URL,
-            vec![crate::torrent::opds::CachedCatalogEntry {
+            std::sync::Arc::new(vec![crate::torrent::opds::CachedCatalogEntry {
                 name: "wikipedia_en_all_maxi_2024-06".into(),
                 title: Some("Wikipedia EN".into()),
                 updated: None,
+                summary: None,
+                language: None,
+                author: None,
+                publisher: None,
+                issued: None,
                 download_url:
                     "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2024-06.zim"
                         .into(),
                 digest: None,
-            }],
+            }]),
         );
         let app = build_router(state);
         let resp = app
@@ -474,7 +499,7 @@ mod tests {
             serde_json::json!(URL),
         );
         let state = crate::testing::test_state_with_settings(values);
-        state.feed_cache.store(URL, vec![]);
+        state.feed_cache.store(URL, std::sync::Arc::new(vec![]));
         let app = build_router(state);
         let resp = app
             .oneshot(
@@ -498,7 +523,8 @@ mod tests {
     /// The URL is part of the cache key: a runtime change of
     /// `torrent.opds_url` is a cache MISS. The cached feed A URL does not
     /// answer requests for feed B — the (unresolvable) feed B fetch fails
-    /// with 500 instead of serving feed A's stale entries.
+    /// with 502 (F8: a DNS failure is an upstream fault) instead of
+    /// serving feed A's stale entries.
     #[tokio::test]
     async fn catalog_url_change_is_a_cache_miss() {
         const URL_A: &str = "http://nonexistent.invalid/opds";
@@ -510,7 +536,7 @@ mod tests {
         );
         let state = crate::testing::test_state_with_settings(values);
         // …but the cache still holds feed A's entries.
-        state.feed_cache.store(URL_A, vec![]);
+        state.feed_cache.store(URL_A, std::sync::Arc::new(vec![]));
         let app = build_router(state);
         let resp = app
             .oneshot(
@@ -523,9 +549,507 @@ mod tests {
             .unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "URL mismatch → miss → fetch attempt (fails on the unresolvable host)"
+            StatusCode::BAD_GATEWAY,
+            "URL mismatch → miss → fetch attempt (DNS failure on the \
+             unresolvable host → 502 upstream error per F8)"
         );
+    }
+
+    // ── POST /index (in-process indexing trigger) ───────────────────────────
+
+    /// No body at all = the bulk form: 200 `started` with `targets: "all"`
+    /// (the spawned task runs against the empty library / dead pool in the
+    /// test state — the spawn-and-return contract is what is pinned here).
+    #[tokio::test]
+    async fn index_no_body_starts_bulk() {
+        let _g = index_guard_clean().await;
+        let app = build_router(test_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["started"], true);
+        assert_eq!(v["targets"], "all");
+    }
+
+    /// `{}` and `{"names": null}` are the bulk form too (names omitted /
+    /// null = everything). The second body may hit the in-flight guard set
+    /// by the first body's still-running bulk task (dead pool) and come
+    /// back as an accepted no-op — so this pins the request-form semantics
+    /// (200 + `targets: "all"`), not `started`.
+    #[tokio::test]
+    async fn index_object_bodies_mean_bulk() {
+        let _g = index_guard_clean().await;
+        for body in ["{}", "{\"names\": null}"] {
+            let app = build_router(test_state());
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/index")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "body {body}");
+            let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+            assert_eq!(v["targets"], "all", "body {body}");
+        }
+    }
+
+    /// A name that does not exist in the library → 404 naming the missing
+    /// ZIM (mirrors `index_zims`' own NotFound convention).
+    #[tokio::test]
+    async fn index_unknown_name_returns_404() {
+        let app = build_router(test_state());
+        let body = serde_json::json!({ "names": ["nope_zim_2024-01"] });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["error"], "ZIM 'nope_zim_2024-01' not found");
+    }
+
+    /// More than 50 targeted names → 400 (use the bulk form instead).
+    #[tokio::test]
+    async fn index_more_than_50_names_returns_400() {
+        let app = build_router(test_state());
+        let names: Vec<String> = (0..51).map(|i| format!("zim_{i:03}")).collect();
+        let body = serde_json::json!({ "names": names });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("max is 50"),
+            "the error names the cap: {}",
+            v["error"]
+        );
+    }
+
+    /// A malformed non-empty body is a 400 — NEVER demoted to the bulk form
+    /// (a typo'd targeted request must not silently index the whole library).
+    #[tokio::test]
+    async fn index_malformed_body_returns_400_not_bulk() {
+        for body in [
+            "{\"names\": \"not-an-array\"}",
+            "[\"a\", \"b\"]", // an array is not an object
+            "garbage",
+        ] {
+            let app = build_router(test_state());
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/index")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body {body}");
+            let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+            assert_eq!(v["error"], "invalid JSON body", "body {body}");
+        }
+    }
+
+    /// `names: []` names nothing → 400 (an explicit empty target set is
+    /// not the same as the bulk form).
+    #[tokio::test]
+    async fn index_empty_names_returns_400() {
+        let app = build_router(test_state());
+        let body = serde_json::json!({ "names": [] });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(
+            v["error"],
+            "names is empty — use the bulk form (no body) to index all ZIMs"
+        );
+    }
+
+    /// A name that exists in the live library → 200 with `targets` echoing
+    /// the requested names (the spawned run itself fails against the dead
+    /// pool in the test state — logged, not surfaced).
+    #[tokio::test]
+    async fn index_targeted_known_name_returns_targets() {
+        let _g = index_guard_clean().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("demo.zim"), b"fake-zim-bytes").unwrap();
+        let zims =
+            crate::zim::ZimManager::new(dir.path().to_path_buf(), crate::testing::dead_pool());
+        zims.scan().await.unwrap();
+        let mut state = test_state();
+        state.zims = zims;
+        let app = build_router(state);
+        let body = serde_json::json!({ "names": ["demo"] });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["started"], true);
+        assert_eq!(v["targets"], serde_json::json!(["demo"]));
+    }
+
+    /// `POST /index` is a mutating request: in password mode without a
+    /// token it is a 401 before the handler runs.
+    #[tokio::test]
+    async fn index_requires_admin_token_in_password_mode() {
+        let mut values = crate::settings::default_settings();
+        values.insert(KEY_ACCESS_MODE.into(), serde_json::json!("password"));
+        values.insert(KEY_ACCESS_ADMIN_PASSWORD.into(), serde_json::json!("pw"));
+        let app = build_router(crate::testing::test_state_with_settings(values));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Guard semantics (bulk): with the bulk sentinel pre-seeded (simulating
+    /// a running bulk run), a no-body `POST /index` is an accepted no-op:
+    /// 200 `started: false`, `targets: "all"` — nothing is spawned.
+    #[tokio::test]
+    async fn index_bulk_noop_when_bulk_already_in_flight() {
+        let _g = index_guard_clean().await;
+        crate::serve::handlers::indexing::in_flight_preseed(&[
+            crate::serve::handlers::indexing::BULK_SENTINEL,
+        ]);
+        let app = build_router(test_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(
+            v["started"], false,
+            "a running bulk covers every name — no new spawn"
+        );
+        assert_eq!(v["targets"], "all");
+    }
+
+    /// Guard semantics (targeted): a requested name that is already in
+    /// flight is dropped from the spawn set; when nothing remains the
+    /// response is 200 `started: false` with `targets` echoing the request.
+    #[tokio::test]
+    async fn index_targeted_dropped_name_is_not_restarted() {
+        let _g = index_guard_clean().await;
+        // A one-ZIM library (same shape as
+        // `index_targeted_known_name_returns_targets`).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("demo.zim"), b"fake-zim-bytes").unwrap();
+        let zims =
+            crate::zim::ZimManager::new(dir.path().to_path_buf(), crate::testing::dead_pool());
+        zims.scan().await.unwrap();
+        let mut state = test_state();
+        state.zims = zims;
+        let app = build_router(state);
+        crate::serve::handlers::indexing::in_flight_preseed(&["demo"]);
+        let body = serde_json::json!({ "names": ["demo"] });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["started"], false, "the in-flight name is not re-spawned");
+        assert_eq!(
+            v["targets"],
+            serde_json::json!(["demo"]),
+            "targets echoes the request form"
+        );
+    }
+
+    /// Guard semantics (targeted under a running bulk): the bulk sentinel
+    /// covers EVERY name — a targeted request for a known name is a
+    /// `started: false` no-op while a bulk run is in flight.
+    #[tokio::test]
+    async fn index_targeted_dropped_when_bulk_in_flight() {
+        let _g = index_guard_clean().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("demo.zim"), b"fake-zim-bytes").unwrap();
+        let zims =
+            crate::zim::ZimManager::new(dir.path().to_path_buf(), crate::testing::dead_pool());
+        zims.scan().await.unwrap();
+        let mut state = test_state();
+        state.zims = zims;
+        let app = build_router(state);
+        crate::serve::handlers::indexing::in_flight_preseed(&[
+            crate::serve::handlers::indexing::BULK_SENTINEL,
+        ]);
+        let body = serde_json::json!({ "names": ["demo"] });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(
+            v["started"], false,
+            "a running bulk covers every targeted name"
+        );
+        assert_eq!(v["targets"], serde_json::json!(["demo"]));
+    }
+
+    /// Guard semantics (partial overlap): one of two requested names is
+    /// in flight → it is dropped, the other is spawned, and `started` is
+    /// `true` (some work was newly spawned).
+    #[tokio::test]
+    async fn index_targeted_partial_overlap_spawns_the_rest() {
+        let _g = index_guard_clean().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("demo1.zim"), b"fake-zim-bytes").unwrap();
+        std::fs::write(dir.path().join("demo2.zim"), b"fake-zim-bytes").unwrap();
+        let zims =
+            crate::zim::ZimManager::new(dir.path().to_path_buf(), crate::testing::dead_pool());
+        zims.scan().await.unwrap();
+        let mut state = test_state();
+        state.zims = zims;
+        let app = build_router(state);
+        crate::serve::handlers::indexing::in_flight_preseed(&["demo1"]);
+        let body = serde_json::json!({ "names": ["demo1", "demo2"] });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/index")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["started"], true, "demo2 was newly spawned");
+        assert_eq!(
+            v["targets"],
+            serde_json::json!(["demo1", "demo2"]),
+            "targets echoes the request form (including the dropped name)"
+        );
+    }
+
+    // ── POST /catalog/match ────────────────────────────────────────────────
+
+    /// No `torrent.opds_url` configured → 400 telling the operator where to
+    /// fix it (this endpoint cannot do its job without a feed — unlike
+    /// `GET /catalog`, which serves a not-configured state).
+    #[tokio::test]
+    async fn catalog_match_without_opds_url_returns_400() {
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!(""),
+        );
+        let app = build_router(crate::testing::test_state_with_settings(values));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/catalog/match")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(
+            v["error"],
+            "no catalog URL configured (set torrent.opds_url in Settings)"
+        );
+    }
+
+    /// A `torrent.opds_url` the SSRF guard rejects → 400 with the generic
+    /// client message (same policy as `GET /catalog`).
+    #[tokio::test]
+    async fn catalog_match_ssrf_blocked_url_returns_400() {
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!("http://169.254.169.254/latest/meta-data/opds"),
+        );
+        let app = build_router(crate::testing::test_state_with_settings(values));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/catalog/match")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["error"], "catalog URL rejected by the SSRF guard");
+    }
+
+    /// Cached feed whose entries match no local ZIM → 200 with an empty
+    /// `matched` list and the candidate/feed counts (no DB round-trip:
+    /// zero updates means zero UPDATEs).
+    #[tokio::test]
+    async fn catalog_match_cache_hit_no_local_match() {
+        const URL: &str = "http://nonexistent.invalid/opds";
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!(URL),
+        );
+        let state = crate::testing::test_state_with_settings(values);
+        state.feed_cache.store(
+            URL,
+            std::sync::Arc::new(vec![crate::torrent::opds::CachedCatalogEntry {
+                name: "wikipedia_en_all_maxi_2024-06".into(),
+                title: Some("Wikipedia EN".into()),
+                updated: None,
+                summary: Some("The free encyclopedia".into()),
+                language: Some("en".into()),
+                author: None,
+                publisher: None,
+                issued: Some("2024-06-01T00:00:00Z".into()),
+                download_url:
+                    "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2024-06.zim"
+                        .into(),
+                digest: None,
+            }]),
+        );
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/catalog/match")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert!(v["matched"].as_array().unwrap().is_empty());
+        assert_eq!(v["unindexed"], 0, "empty library → no candidates");
+        assert_eq!(v["feed_entries"], 1);
+    }
+
+    /// Cold cache + unresolvable feed host → 502 upstream error (F8
+    /// idiom: a DNS failure is an upstream fault).
+    #[tokio::test]
+    async fn catalog_match_unresolvable_feed_returns_502() {
+        const URL: &str = "http://nonexistent.invalid/opds";
+        let mut values = crate::settings::default_settings();
+        values.insert(
+            crate::settings::KEY_TORRENT_OPDS_URL.into(),
+            serde_json::json!(URL),
+        );
+        let app = build_router(crate::testing::test_state_with_settings(values));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/catalog/match")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    /// `POST /catalog/match` is a mutating request: in password mode without
+    /// a token it is a 401 before the handler runs.
+    #[tokio::test]
+    async fn catalog_match_requires_admin_token_in_password_mode() {
+        let mut values = crate::settings::default_settings();
+        values.insert(KEY_ACCESS_MODE.into(), serde_json::json!("password"));
+        values.insert(KEY_ACCESS_ADMIN_PASSWORD.into(), serde_json::json!("pw"));
+        let app = build_router(crate::testing::test_state_with_settings(values));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/catalog/match")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     // ── Downloads ────────────────────────────────────────────────────────────
@@ -1182,6 +1706,103 @@ mod tests {
         );
     }
 
+    // ── Search mode validation (F7) ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn search_unknown_mode_returns_400() {
+        // An unrecognized engine name is rejected at the handler boundary
+        // (400) before any DB work — the dead pool is never touched, so this
+        // test needs no real database.
+        let app = build_router(test_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/search?q=test&mode=bogus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("unknown search mode 'bogus'"),
+            "expected the mode rejection message, got: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_empty_mode_returns_400() {
+        // `?mode=` (present but empty) parses to `Some("")` — not in
+        // `KNOWN_MODES`, so the gate rejects it exactly like any other
+        // unrecognized value (it is NOT treated as "mode omitted": the
+        // default-profile search would require the parameter to be absent
+        // entirely).
+        let app = build_router(test_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/search?q=test&mode=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("unknown search mode ''"),
+            "expected the mode rejection message, got: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_known_modes_pass_validation() {
+        // Every accepted mode string clears the validation gate — the
+        // response is never the mode gate's 400. (The subsequent status
+        // depends on engine/DB state: e.g. `trgm` alone degrades to an
+        // empty 200 on a dead pool, while `fts` reaches the pool → 503 —
+        // so the contract pinned here is "not rejected at the gate".)
+        for mode in [
+            "fts", "trgm", "fuzzy", "prefix", "vector", "semantic", "hybrid",
+        ] {
+            let app = build_router(test_state());
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/search?q=test&mode={mode}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "mode={mode} must pass the mode gate (got {:?})",
+                resp.status()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_mode_case_sensitive() {
+        // "FTS" was never a documented value — the pure layer used to run it
+        // as hybrid by accident; now it is a client error like any other
+        // unknown spelling.
+        let app = build_router(test_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/search?q=test&mode=FTS")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn suggest_q_over_cap_returns_400() {
         let app = build_router(test_state());
@@ -1794,7 +2415,7 @@ mod tests {
         // `/w/{…}`, `/random`, `/settings/zim/{name}`) are excluded — they 404
         // via the empty `ZimManager`/handler logic before any DB round-trip.
         let app = build_router(test_state());
-        let routes: [(axum::http::Method, &str); 15] = [
+        let routes: [(axum::http::Method, &str); 16] = [
             (axum::http::Method::GET, "/health"),
             (axum::http::Method::GET, "/list"),
             (axum::http::Method::GET, "/search"),
@@ -1809,12 +2430,23 @@ mod tests {
             (axum::http::Method::GET, "/openapi.json"),
             (axum::http::Method::GET, "/collections"),
             (axum::http::Method::PUT, "/collections/1"),
-            // Note: `GET /catalog` is deliberately absent from this dead-
-            // pool table — the default settings ship the Kiwix catalog URL,
-            // so hitting the route with `test_state()` would attempt a real
-            // network fetch. Route reachability is pinned by
+            // `POST /index` is safe here: with an empty body it takes the
+            // bulk path and spawns one background task that fails fast on
+            // the dead pool (and releases its in-flight sentinel on drop —
+            // the module-level guard is shared across the whole test
+            // binary, so the failure must stay fast). The route's handler
+            // logic itself (validation, 404s, the typed response shape) is
+            // pinned by the dedicated handler tests below.
+            (axum::http::Method::POST, "/index"),
+            // Note: `GET /catalog` and `POST /catalog/match` are
+            // deliberately absent from this dead-pool table — the default
+            // settings ship the Kiwix catalog URL, so hitting either route
+            // with `test_state()` would attempt a real network fetch. Route
+            // reachability is pinned by
             // `catalog_unconfigured_returns_configured_false` (unconfigured
-            // state → 200 without any network I/O).
+            // state → 200 without any network I/O) and
+            // `catalog_match_without_opds_url_returns_400` (unconfigured URL
+            // → 400 without any network I/O).
             (axum::http::Method::GET, "/catalog.html"),
         ];
         for (method, path) in routes {

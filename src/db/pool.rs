@@ -387,11 +387,15 @@ pub async fn create_bg_pool(config: &Config) -> Result<Pool> {
 /// Open a dedicated, non-pooled connection that honors the same TLS mode as
 /// the pool.
 ///
-/// Used for the single-instance advisory lock (S1): a pooled connection may be
-/// recycled by the pool, silently releasing the lock, so a dedicated
-/// connection is held for the guard's lifetime. Dropping the returned
-/// connection closes the socket and releases any advisory lock held on it —
-/// the caller controls that via the `InstanceLock` guard.
+/// Used for session-scoped advisory locks that must outlive pool recycling:
+/// the single-instance advisory lock (S1) holds the connection via the
+/// `InstanceLock` guard, and the index run lock (2026-12 review, High 1)
+/// rides a run-scoped `pg_try_advisory_lock` on its own connection — on a
+/// pooled connection the pool could either recycle it (silently releasing
+/// the lock) or pin one of its slots for the whole run, exhausting the
+/// small `db_bg` pool (see `zim::index::index_single_zim`). Dropping the
+/// returned connection closes the socket and releases any advisory lock held
+/// on it — release is always caller-bounded (the guard, or function end).
 pub async fn connect_dedicated(database_url: &str) -> Result<PgConnection> {
     let tls_mode = tls_mode_from_dsn(database_url)?;
     let opts = connect_options(database_url, tls_mode)?;

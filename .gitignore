@@ -37,3 +37,7 @@ tmp/
 # JS tooling (npm / eslint)
 node_modules/
 __pycache__
+
+# Local deployment-audit report: names the live instance + dev-DB LAN IP —
+# intentionally kept out of VCS (see dev-database.sh convention).
+deployment-issues-report.md

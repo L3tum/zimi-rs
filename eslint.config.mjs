@@ -31,9 +31,7 @@ const commonJsGlobals = {
   deriveLanguage: 'readonly',
   effectiveCategory: 'readonly',
   stubTitle: 'readonly',
-  CATEGORY_SAVE_DEBOUNCE_MS: 'readonly',
   TEXT_FILTER_DEBOUNCE_MS: 'readonly',
-  SAVED_MARKER_FADE_MS: 'readonly',
 };
 
 export default [

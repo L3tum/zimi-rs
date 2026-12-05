@@ -259,12 +259,10 @@ impl DownloadPoller {
                             false
                         }
                     };
-                    let zname = dst
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if !zname.is_empty() {
+                    // B1: library name = installed file name minus the
+                    // trailing `.zim` (see `library_name_from_installed`) —
+                    // the stem key `set_content_sha256` looks up.
+                    if let Some(zname) = library_name_from_installed(&dst) {
                         if let Err(e) = self
                             .zims
                             .set_content_sha256(&zname, &digest, None, drift)
@@ -302,14 +300,32 @@ impl DownloadPoller {
         // build_state; 2026-09-26 review fix).
         let zims = self.zims.clone();
         let db_bg = self.db_bg.clone();
-        let name = dst
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .filter(|n| !n.is_empty());
-        if let Some(name) = name {
+        let database_url = self.database_url.clone();
+        // B1: library name = installed file name minus the trailing `.zim`
+        // (see `library_name_from_installed`) — the stem key
+        // `index_zims(Some(name))` looks up in the `ZimManager` cache.
+        if let Some(name) = library_name_from_installed(&dst) {
             tokio::spawn(async move {
-                if let Err(e) = index::index_zims(&zims, &db_bg, Some(&name)).await {
+                if let Err(e) =
+                    index::index_zims(&zims, &db_bg, Some(&name), &database_url, None).await
+                {
                     tracing::error!("auto-index of {name} failed: {e}");
+                }
+                // F1 (poller path): refresh the in-memory library from the
+                // DB-authoritative fields AFTER the run — success or error
+                // (the pipeline's `Err` path wrote `index_status = 'error'`
+                // to the DB via `mark_index_error` and that must be visible
+                // to `/list` too; a pure index run changes no files, so
+                // `resync`'s (mtime, size) early-out would never pick the
+                // change up — see `refresh_from_db`'s docs). The `name`
+                // above is already the library stem (`B1`):
+                // `library_name_from_installed` strips the trailing `.zim`,
+                // which is the key both `index_zims(Some(&name))` and the
+                // `zims` table use. A refresh failure only logs a warning —
+                // it never fails the completion path.
+                let refresh_names = vec![name.clone()];
+                if let Err(e) = zims.refresh_from_db(&db_bg, &refresh_names).await {
+                    tracing::warn!("auto-index of {name}: refresh_from_db failed: {e}");
                 }
             });
         }
@@ -339,12 +355,26 @@ impl DownloadPoller {
         };
         let zims = self.zims.clone();
         let settings = self.settings.clone();
+        // DSN for the auto-index run-scoped advisory lock (2026-12 review
+        // High 1) — `direct_download` passes it down to the finalize
+        // reindex.
+        let database_url = self.database_url.clone();
         let url = url.to_string();
         let part = part.to_path_buf();
         tracing::info!("direct download {id}: {}", crate::redact_url(&url));
         tokio::spawn(async move {
-            if let Err(e) =
-                direct_download(&http, &db, &db_bg, &zims, &settings, id, &url, &part).await
+            if let Err(e) = direct_download(
+                &http,
+                &db,
+                &db_bg,
+                &zims,
+                &settings,
+                id,
+                &url,
+                &part,
+                &database_url,
+            )
+            .await
             {
                 // Mark every failure, not just the early returns: otherwise a
                 // failed row stays `downloading` (with file_path set) and
@@ -362,12 +392,73 @@ impl DownloadPoller {
 // live in `crate::db::downloads_lifecycle` (ARCH M-2/M-3) and are re-exported
 // at the top of `mod.rs` (reachable here via `use super::*`).
 
+/// The library name for an installed file: the file name with a trailing
+/// `.zim` stripped (case-insensitive) — the stem space the `zims` table,
+/// the `ZimManager` cache, and `index_zims(Some(name))` all key on
+/// (`scan_snapshot_blocking` registers `path.file_stem()` and requires a
+/// case-insensitive `.zim` extension to register the file at all).
+///
+/// B1: the install destinations of this pipeline are `{stem}.zim`-shaped
+/// files (row names carry the extension at every enqueue site — plain URL,
+/// metalink, OPDS auto-update), so stripping the trailing extension
+/// recovers the library name. A file WITHOUT a `.zim` suffix cannot exist
+/// via this pipeline; it is returned unchanged rather than rejected — the
+/// name is as good as it gets. `None` when the path has no usable file
+/// name, or the name is just the extension itself.
+pub(super) fn library_name_from_installed(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    let lower = file_name.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(".zim") {
+        if stem.is_empty() {
+            return None;
+        }
+        // The suffix is ASCII, so the byte offset into `lower` is a valid
+        // offset into `file_name` — take the ORIGINAL-CASE prefix.
+        return Some(file_name[..stem.len()].to_string());
+    }
+    (!file_name.is_empty()).then_some(file_name.to_string())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::super::tests::download::{download_settings, test_pool};
 
     use super::*;
+
+    /// B1: `library_name_from_installed` — the installed-file-name → stem
+    /// key mapping the completion path uses for `set_content_sha256` and
+    /// `index_zims(Some(name))` (both look up by stem, never by file name).
+    #[test]
+    fn library_name_from_installed_table() {
+        assert_eq!(
+            library_name_from_installed(Path::new("/zims/bar.zim")).as_deref(),
+            Some("bar")
+        );
+        // Case-insensitive extension strip; original case preserved.
+        assert_eq!(
+            library_name_from_installed(Path::new("/zims/BAR.ZIM")).as_deref(),
+            Some("BAR")
+        );
+        assert_eq!(
+            library_name_from_installed(Path::new("/zims/Bar.Zim")).as_deref(),
+            Some("Bar")
+        );
+        // Internal dots survive; only a TRAILING `.zim` is stripped.
+        assert_eq!(
+            library_name_from_installed(Path::new("/zims/a.b.zim")).as_deref(),
+            Some("a.b")
+        );
+        // No `.zim` suffix (cannot exist via this pipeline): unchanged.
+        assert_eq!(
+            library_name_from_installed(Path::new("/zims/noext")).as_deref(),
+            Some("noext")
+        );
+        // Name that is ONLY the extension → nothing left → `None`.
+        assert_eq!(library_name_from_installed(Path::new("/zims/.zim")), None);
+        // No file name at all → `None`.
+        assert_eq!(library_name_from_installed(Path::new("/")), None);
+    }
 
     /// Wait (bounded) for the fire-and-forget auto-index spawned at the end
     /// of `handle_complete` to settle: the `zims` row's `index_status`
@@ -422,6 +513,7 @@ mod tests {
             None,
             String::new(),
             String::new(),
+            super::super::tests::test_dsn(),
         );
         let p = poller.settings.poller_params_snapshot();
 
@@ -558,6 +650,26 @@ mod tests {
             "the auto-index of the installed fixture must succeed"
         );
 
+        // F1 (poller path): the spawned auto-index task must refresh the
+        // IN-MEMORY cache entry after `index_zims` settles — without the
+        // `refresh_from_db` call, the stub created by the post-install
+        // `resync()` would still read `index_status = 'pending'` here (the
+        // DB flip to `ready` is what `wait_index_settled` observed above;
+        // memory only follows via the refresh). The refresh lands a beat
+        // after the DB commit the wait observed, so poll memory with a
+        // bounded deadline.
+        let mem_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut mem_status = zims.get("utiny").map(|m| m.index_status.clone());
+        while mem_status.as_deref() != Some("ready") && std::time::Instant::now() < mem_deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            mem_status = zims.get("utiny").map(|m| m.index_status.clone());
+        }
+        assert_eq!(
+            mem_status.as_deref(),
+            Some("ready"),
+            "auto-index must refresh the in-memory index_status (F1)"
+        );
+
         // Cleanup (shared single-DB suite; articles cascade off zims).
         crate::db::raw::execute(&pool, "DELETE FROM downloads WHERE id = $1", |q| q.bind(id))
             .await
@@ -597,6 +709,7 @@ mod tests {
             None,
             String::new(),
             String::new(),
+            super::super::tests::test_dsn(),
         );
         let p = poller.settings.poller_params_snapshot();
 
@@ -739,6 +852,7 @@ mod tests {
             None,
             String::new(),
             String::new(),
+            super::super::tests::test_dsn(),
         );
         let p = poller.settings.poller_params_snapshot();
 

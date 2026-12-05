@@ -552,7 +552,28 @@ impl ZimManager {
             |q| q.bind(sha256).bind(publisher).bind(drift).bind(name),
         )
         .await?;
+        // Cross-process invalidation (LISTEN/NOTIFY): the integrity write
+        // above is a low-frequency `zims` mutation, so fire the catalog
+        // channel — a peer's listener converges via `resync()` +
+        // `refresh_from_db` (2026-12 themed review, Architecture H2). Best-
+        // effort: a failed notification only degrades peers to the next
+        // local resync / restart.
+        self.fire_catalog_invalidation().await;
         Ok(())
+    }
+
+    /// Fire the catalog-invalidation channel (best-effort, never fails the
+    /// caller). Peers' listeners converge via `resync()` +
+    /// [`Self::refresh_from_db`] — see [`crate::db::notify`] for the channel
+    /// contract and the producer inventory.
+    ///
+    /// Exists so the presentation layer (`POST /catalog/match` — the handler
+    /// cannot own SQL: the raw-SQL boundary lint) can fire the channel for a
+    /// `zims` write it made through `db::zims::apply_catalog_metadata`.
+    pub async fn fire_catalog_invalidation(&self) {
+        if let Err(e) = raw::execute(&self.db, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await {
+            tracing::warn!("failed to fire catalog invalidation notification: {e}");
+        }
     }
 
     /// Read-side counterpart of [`Self::set_content_sha256`]: the integrity
@@ -752,6 +773,93 @@ impl ZimManager {
                 digest_drift: m.digest_drift,
             };
             cache.insert(m.name, meta);
+        }
+        Ok(())
+    }
+
+    /// Refresh DB-authoritative fields for already-known names; no
+    /// membership changes; disk-truth fields untouched.
+    ///
+    /// The in-process index / catalog-mutation paths write to the `zims`
+    /// table (index status + progress, catalog-feed metadata) but never to
+    /// the in-memory cache — and a pure index or metadata run changes no
+    /// files, so `resync`'s (mtime, size) early-out never fires to pick the
+    /// change up (it would only surface at a process restart, which is
+    /// exactly how the F1/F2 staleness was observed). Call this AFTER such
+    /// a write's await completes, regardless of whether the write
+    /// succeeded (the index pipeline's `Err` path writes
+    /// `index_status = 'error'` to the DB via `mark_index_error`, and that
+    /// must be visible to `/list` too):
+    ///
+    /// - `SELECT`s the same 20 columns [`load_from_db`](Self::load_from_db)
+    ///   reads (reusing its `ZimRow` mapper), `WHERE name = ANY($1)` — the
+    ///   `&[String]` bind is the repo's array-bind idiom (same shape as the
+    ///   `id = ANY($2)` in `db::downloads_lifecycle::requeue_stale_errors`).
+    /// - For each returned row **already present in the cache**, updates
+    ///   every DB-stored column: `id`, `display_title`, `description`,
+    ///   `language`, `creator`, `publisher`, `date`, `entry_count`,
+    ///   `article_count`, `category`, `index_status`, `index_progress`,
+    ///   `indexed_entries`, `embed_enabled`, `content_sha256`,
+    ///   `publisher_sha256`, `digest_drift`. `embed_enabled` / `category`
+    ///   are included because the DB row IS where the UI's last write
+    ///   lives (`PUT /settings/zim/{name}` writes the DB, not the cache),
+    ///   so copying them is convergence, never clobbering — there is no
+    ///   memory-only write path for either field (2026-12 themed review,
+    ///   Architecture H1).
+    /// - Never changes cache membership (no inserts, no evictions — a row
+    ///   whose name has no cache entry is ignored; a cache entry whose row
+    ///   vanished keeps its fields), and never overwrites the disk-truth
+    ///   fields (`file_path` / `file_size` — the on-disk stat stays
+    ///   authoritative for the indexing skip gate's size compare).
+    ///
+    /// Empty `names` is a no-op `Ok` (no query). The query runs FIRST and
+    /// the cache write lock is taken only for the field update — never
+    /// held across an await (same idiom as `load_from_db`).
+    // LINT-3 (2026-09 sweep): intentional panic-on-poisoned-lock idiom — grandfathered expect_used.
+    #[allow(clippy::expect_used)]
+    pub async fn refresh_from_db(&self, pool: &Pool, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<ZimRow> = raw::fetch_all(
+            pool,
+            "SELECT id, name, display_title, description, language, creator, publisher, date, \
+             entry_count, article_count, file_path, file_size, category, index_status, \
+             index_progress, indexed_entries, embed_enabled, content_sha256, \
+             publisher_sha256, digest_drift \
+             FROM zims WHERE name = ANY($1)",
+            |q| q.bind(names),
+        )
+        .await?;
+
+        let mut cache = self.cache.write().expect("zim cache lock poisoned");
+        for m in rows {
+            // Membership unchanged: only entries that already exist are
+            // updated (see the contract above).
+            let Some(cached) = cache.get_mut(&m.name) else {
+                continue;
+            };
+            // `date` comes back as `Option<NaiveDate>` (`NaiveDate::to_string`
+            // is the identical `YYYY-MM-DD` text) and `index_progress` as
+            // `REAL`/`f32` (exact when widened to the `f64` ZimMeta carries)
+            // — same notes as `load_from_db`.
+            cached.id = Some(m.id);
+            cached.display_title = m.display_title;
+            cached.description = m.description;
+            cached.language = m.language;
+            cached.creator = m.creator;
+            cached.publisher = m.publisher;
+            cached.date = m.date.map(|d| d.to_string());
+            cached.entry_count = count_u64(m.entry_count);
+            cached.article_count = count_u64(m.article_count);
+            cached.category = m.category;
+            cached.index_status = m.index_status;
+            cached.index_progress = m.index_progress as f64;
+            cached.indexed_entries = count_u64(m.indexed_entries);
+            cached.embed_enabled = m.embed_enabled;
+            cached.content_sha256 = m.content_sha256;
+            cached.publisher_sha256 = m.publisher_sha256;
+            cached.digest_drift = m.digest_drift;
         }
         Ok(())
     }

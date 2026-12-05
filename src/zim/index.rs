@@ -83,11 +83,69 @@ fn get_qid_regex() -> &'static regex::Regex {
     })
 }
 
+/// WP5.4: bulk indexing runs at a bounded concurrency — at most this
+/// many ZIMs are indexed in flight at once, sharing ONE sized rayon
+/// pool (see [`IndexConcurrency`]).
+const MAX_PARALLEL_ZIMS: usize = 4;
+
+/// Bounded-concurrency bundle shared by a set of concurrently-indexed
+/// ZIMs (WP5.4): at most `MAX_PARALLEL_ZIMS` runs in flight and ONE
+/// sized shared rayon pool for their extractions. The bulk path of
+/// [`index_zims`] builds one per run; the `POST /index` targeted form
+/// (2026-12 review High 2) builds ONE for the whole request and shares
+/// it across every task it spawns, so a 50-name request is bounded
+/// exactly like a bulk run.
+#[derive(Clone)]
+pub struct IndexConcurrency {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    rayon_pool: Option<Arc<rayon::ThreadPool>>,
+}
+
+impl IndexConcurrency {
+    /// The WP5.4 bundle: `MAX_PARALLEL_ZIMS` permits + a shared rayon
+    /// pool sized to (cores / MAX_PARALLEL_ZIMS). A pool build failure
+    /// degrades to `None` → per-task default pool (the bulk path's
+    /// existing degradation behavior).
+    pub fn new() -> Self {
+        let rayon_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(
+                (std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    / MAX_PARALLEL_ZIMS)
+                    .max(1),
+            )
+            .build()
+            .ok()
+            .map(Arc::new);
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_ZIMS)),
+            rayon_pool,
+        }
+    }
+}
+
+impl std::default::Default for IndexConcurrency {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Run the full indexing pipeline for one or all ZIMs.
 pub async fn index_zims(
     zims: &Arc<ZimManager>,
     pool: &Pool,
     target: Option<&str>, // None = all
+    // DSN used to open the dedicated NON-POOLED connection that holds the
+    // run-scoped per-ZIM advisory lock (2026-12 review High 1) — pool
+    // checkouts still go to `pool`.
+    database_url: &str,
+    // Optional shared [`IndexConcurrency`] bundle. The `POST /index`
+    // targeted form passes one request-wide bundle so its up-to-50
+    // spawned tasks stay bounded (High 2); `None` keeps the single-ZIM
+    // default (full-width rayon, no semaphore) for CLI / poller single
+    // runs, and the bulk path builds its own.
+    concurrency: Option<&IndexConcurrency>,
 ) -> Result<()> {
     let all = zims.list();
     let to_index: Vec<_> = match target {
@@ -106,46 +164,50 @@ pub async fn index_zims(
     // knows it failed. Bulk run: isolate per-ZIM failures — one corrupt
     // archive must not abort the rest of the batch.
     if let Some(_name) = target {
-        // Single ZIM → rayon's default (full-width) pool; no oversubscription
-        // risk with one extraction, so no custom pool is built (WP5.4).
-        return index_single_zim(zims, pool, &to_index[0], &None).await;
+        // A request-wide bundle (the `POST /index` targeted form, 2026-12
+        // review High 2) bounds the run through the shared semaphore before
+        // entering the pipeline; a direct single run (CLI / poller) keeps
+        // today's single-ZIM default: rayon's full-width pool, no semaphore
+        // — no oversubscription risk with one extraction (WP5.4).
+        if let Some(bundle) = concurrency {
+            let _permit = bundle.semaphore.clone().acquire_owned().await;
+            return index_single_zim(zims, pool, &to_index[0], &bundle.rayon_pool, database_url)
+                .await;
+        }
+        return index_single_zim(zims, pool, &to_index[0], &None, database_url).await;
     }
 
-    // Bulk indexing runs at a bounded concurrency (4) rather than strictly
-    // sequential: the per-ZIM `pg_try_advisory_lock` inside `index_single_zim`
-    // still serializes same-ZIM runs (e.g. `cmd index --all` vs the poller's
-    // auto-index), and different ZIMs parallelize safely (staging rows are
-    // independent per zim_id). Per-ZIM failures stay isolated — one corrupt
-    // archive must not abort the rest of the batch.
-    const MAX_PARALLEL_ZIMS: usize = 4;
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_ZIMS));
-    // WP5.4: one shared rayon pool sized to (cores / MAX_PARALLEL_ZIMS) so the
-    // up-to-4 concurrent extractions share the cores instead of each driving
-    // the full-width default pool (oversubscription). A build failure degrades
-    // to `None` → per-task default pool. The targeted (single-ZIM) path above
-    // passes `None` directly.
-    let rayon_pool: Option<Arc<rayon::ThreadPool>> = rayon::ThreadPoolBuilder::new()
-        .num_threads(
-            (std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                / MAX_PARALLEL_ZIMS)
-                .max(1),
-        )
-        .build()
-        .ok()
-        .map(Arc::new);
+    // Bulk indexing runs at a bounded concurrency (MAX_PARALLEL_ZIMS) rather
+    // than strictly sequential: the per-ZIM `pg_try_advisory_lock` inside
+    // `index_single_zim` still serializes same-ZIM runs (e.g. `cmd index
+    // --all` vs the poller's auto-index), and different ZIMs parallelize
+    // safely (staging rows are independent per zim_id). Per-ZIM failures
+    // stay isolated — one corrupt archive must not abort the rest of the
+    // batch. A caller-supplied bundle (2026-12 review High 2) wins over
+    // building a fresh one, so a caller sharing work across runs bounds it
+    // together.
+    let bundle = concurrency.cloned().unwrap_or_else(IndexConcurrency::new);
+    // WP5.4: the bundle carries the ONE shared rayon pool sized to
+    // (cores / MAX_PARALLEL_ZIMS) so the up-to-4 concurrent extractions
+    // share the cores instead of each driving the full-width default pool
+    // (oversubscription); a pool build failure degrades to `None` →
+    // per-task default pool (see `IndexConcurrency::new`).
+    let rayon_pool = bundle.rayon_pool.clone();
+    // The `&str` parameter can't move into the 'static spawned tasks —
+    // clone it once, then once per task.
+    let database_url = database_url.to_string();
     let mut handles = Vec::new();
     for meta in &to_index {
-        let permit = semaphore.clone();
+        let permit = bundle.semaphore.clone();
         let zims = zims.clone();
         let pool = pool.clone();
         let meta = meta.clone();
         let rp = rayon_pool.clone();
+        let database_url = database_url.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit.acquire_owned().await;
             tracing::info!("indexing ZIM: {} ({})", meta.name, meta.file_path);
-            let res = index_single_zim(&zims, &pool, &meta, &rp).await;
+            let res = index_single_zim(&zims, &pool, &meta, &rp, &database_url).await;
             (meta.name, res)
         }));
     }
@@ -176,23 +238,29 @@ pub async fn index_zims(
 
 /// Index a single ZIM archive.
 ///
-/// Cross-run safety: takes a per-ZIM Postgres advisory lock (held on a dedicated
-/// pooled connection for the whole run) so two processes — or the poller's
-/// auto-index racing a manual `zimi index` — never index the same ZIM at once.
+/// Cross-run safety: takes a per-ZIM Postgres advisory lock (held on a
+/// dedicated non-pooled connection (opened from `database_url`) for the
+/// whole run) so two processes — or the poller's auto-index racing a
+/// manual `zimi index` — never index the same ZIM at once.
 /// A run that cannot acquire the lock skips cleanly.
 async fn index_single_zim(
     zims: &Arc<ZimManager>,
     pool: &Pool,
     meta: &crate::zim::ZimMeta,
     rayon_pool: &Option<Arc<rayon::ThreadPool>>,
+    database_url: &str,
 ) -> Result<()> {
-    // Session-scoped advisory lock: held on a dedicated pooled connection
-    // for the whole run (the pool may recycle a connection mid-run and
-    // silently drop the lock, so it must not be checked in and out). Raw
-    // SQL — the pool has no advisory-lock helper.
-    let mut lock_conn = pool.acquire().await.map_err(Error::Database)?;
+    // Run-scoped advisory lock on a dedicated NON-POOLED connection
+    // (2026-12 review High 1): a pooled connection consumed by the lock
+    // would hold one of the pool's slots for the whole run — with
+    // MAX_PARALLEL_ZIMS concurrent runs the entire `db_bg` pool (4 slots)
+    // would be pinned and every intra-run checkout would time out at the
+    // 10 s acquire timeout. The dedicated connection is dropped at the
+    // end of this function — dropping closes the socket, which releases
+    // any lock the explicit unlock below missed.
+    let mut lock_conn = crate::db::pool::connect_dedicated(database_url).await?;
     let acquired: bool = raw::fetch_scalar_optional(
-        &mut *lock_conn,
+        &mut lock_conn,
         "SELECT pg_try_advisory_lock(hashtext($1))",
         |q| q.bind(&meta.name),
     )
@@ -219,7 +287,7 @@ async fn index_single_zim(
     // connection-scoped — returning it to the pool without unlocking would
     // leave the lock on that pooled connection and block future runs.
     if let Err(e) = raw::execute(
-        &mut *lock_conn,
+        &mut lock_conn,
         "SELECT pg_advisory_unlock(hashtext($1))",
         |q| q.bind(&meta.name),
     )
@@ -273,7 +341,10 @@ async fn run_index(
 /// Mark a ZIM's indexing as failed (best-effort; never masks the original
 /// error). The old code checked out a client and swallowed both the
 /// checkout and the write failure — a single builder call (which folds
-/// acquire + execute into one result) is the same best-effort shape.
+/// acquire + execute into one result) is the same best-effort shape. Also
+/// fires the catalog-invalidation channel best-effort (2026-12 themed
+/// review, Architecture H2): the `error` write is a low-frequency `zims`
+/// mutation peers must converge.
 async fn mark_index_error(pool: &Pool, meta: &crate::zim::ZimMeta) {
     let _ = raw::execute(
         pool,
@@ -281,6 +352,7 @@ async fn mark_index_error(pool: &Pool, meta: &crate::zim::ZimMeta) {
         |q| q.bind(&meta.name),
     )
     .await;
+    let _ = raw::execute(pool, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await;
 }
 
 /// The indexing pipeline for one ZIM. The caller holds the advisory lock.
@@ -1202,10 +1274,26 @@ async fn update_zim_status(
         },
     )
     .await?;
+    // Cross-process invalidation (LISTEN/NOTIFY): run start is a
+    // low-frequency `zims` mutation (feed metadata + the `indexing` flip),
+    // so fire the catalog channel best-effort after the write lands —
+    // peers converge via resync + `refresh_from_db` (2026-12 themed review,
+    // Architecture H2).
+    if let Err(e) = raw::execute(pool, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await {
+        tracing::warn!("failed to fire catalog invalidation notification: {e}");
+    }
     Ok(())
 }
 
 /// Update indexing progress.
+///
+/// Deliberately fires NO catalog-invalidation notification (2026-12 themed
+/// review, Architecture H2): progress ticks are high-frequency transient
+/// display state (one UPDATE per extraction batch), so propagating each one
+/// would make every in-process progress write trigger a full listener pass
+/// (resync + `refresh_from_db`) on every connected process. Peers converge
+/// on the terminal states instead — run start (`update_zim_status`) and the
+/// ready/error flips fire the channel.
 async fn update_progress(
     pool: &Pool,
     meta: &crate::zim::ZimMeta,
@@ -1287,6 +1375,10 @@ async fn finalize_zim(
         |q| q.bind(total as i64).bind(&meta.name),
     )
     .await?;
+    // Cross-process invalidation (LISTEN/NOTIFY): last statement of the
+    // transaction, delivered on commit — peers converge the `ready` state
+    // only for a committed run (2026-12 themed review, Architecture H2).
+    raw::execute(&mut *tx, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await?;
     tx.commit().await.map_err(Error::Database)?;
 
     tracing::info!(

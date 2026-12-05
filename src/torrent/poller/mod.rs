@@ -125,6 +125,10 @@ pub struct DownloadPoller {
     torrent_url_override: Option<String>,
     torrent_username: String,
     torrent_password: String,
+    /// DSN for the dedicated non-pooled connection the auto-index
+    /// run-scoped advisory lock needs (2026-12 review High 1) — see
+    /// `index::index_zims`.
+    database_url: String,
     http: Option<reqwest::Client>,
     /// Bounded-retry requeue guard, keyed by row id: the last transient
     /// error message, its consecutive count, and the pass on which the row
@@ -153,7 +157,7 @@ pub struct DownloadPoller {
 impl DownloadPoller {
     /// Create a new poller wired to the given DB pools (foreground +
     /// background — see the `db_bg` field), settings, and ZIM manager.
-    // one parameter per externally-wired poller field (db/db_bg/settings/zims/feed_cache/qb×4)
+    // one parameter per externally-wired poller field (db/db_bg/settings/zims/feed_cache/qb×4/database_url)
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Pool,
@@ -165,6 +169,7 @@ impl DownloadPoller {
         torrent_url_override: Option<String>,
         torrent_username: String,
         torrent_password: String,
+        database_url: String,
     ) -> Self {
         // Transfer profile: this shared client streams `.zim` bodies when the
         // host is an IP literal (pin = None → no DNS, nothing to pin in
@@ -193,6 +198,7 @@ impl DownloadPoller {
             torrent_url_override,
             torrent_username,
             torrent_password,
+            database_url,
             http,
             last_error: Arc::new(std::sync::Mutex::new(HashMap::new())),
             requeue_passes: AtomicU64::new(0),

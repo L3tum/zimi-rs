@@ -75,6 +75,8 @@ impl utoipa::Modify for AddSecuritySchemes {
         crate::serve::handlers::add_download,
         crate::serve::handlers::cancel_download,
         crate::serve::handlers::catalog_list,
+        crate::serve::handlers::catalog_match,
+        crate::serve::handlers::start_indexing,
         crate::serve::handlers::list_collections,
         crate::serve::handlers::create_collection,
         crate::serve::handlers::update_collection,
@@ -113,6 +115,9 @@ impl utoipa::Modify for AddSecuritySchemes {
         crate::serve::handlers::DownloadQueuedResponse,
         crate::serve::handlers::CatalogResponse,
         crate::serve::handlers::CatalogEntryResponse,
+        crate::serve::handlers::CatalogMatchResponse,
+        crate::serve::handlers::IndexRequest,
+        crate::serve::handlers::IndexStartedResponse,
         crate::serve::handlers::SettingsUpdateResponse,
         crate::serve::handlers::PutZimSettingsResponse,
         crate::serve::handlers::OkResponse,
@@ -156,7 +161,7 @@ mod tests {
     #[test]
     fn openapi_paths_match_route_table() {
         // Two-sided pinning, side 1 (ARCH-4): the utoipa `paths(...)` macro
-        // (23 handler refs collapsing to 18 unique path keys) must stay in
+        // (25 handler refs collapsing to 20 unique path keys) must stay in
         // sync with the axum route table in `serve::build_router`. The
         // routes intentionally absent from `paths(...)` are the web-UI
         // pages (/, /search.html, /settings.html, /catalog.html), the
@@ -184,6 +189,8 @@ mod tests {
             "/collections",
             "/collections/{id}",
             "/catalog",
+            "/catalog/match",
+            "/index",
         ]
         .into_iter()
         .map(str::to_string)

@@ -138,6 +138,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Catalog browser (OPDS feed + downloaded marking)
         .route("/catalog", axum::routing::get(handlers::catalog_list))
+        // Match unindexed local ZIMs against the catalog feed (metadata
+        // enrichment for manually placed files)
+        .route(
+            "/catalog/match",
+            axum::routing::post(handlers::catalog_match),
+        )
+        // In-process indexing trigger (serve-hosts index manually placed
+        // ZIMs without stopping the server)
+        .route("/index", axum::routing::post(handlers::start_indexing))
         // Web UI
         .route("/", axum::routing::get(handlers::web_index))
         .route("/search.html", axum::routing::get(handlers::web_search))

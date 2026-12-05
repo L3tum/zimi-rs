@@ -18,11 +18,28 @@
 //!   lazy admin-password upgrade in `settings::auth_service`). Consumer: the
 //!   `on_settings` closure wired at the composition root (`startup::`) —
 //!   a full `SettingsCache::reload()` re-read of the whole map.
-//! - [`crate::db::notify::CATALOG_CHANNEL`] — the ZIM catalog changed
-//!   (install finalize in the download poller, the startup/directory
-//!   `resync` persist). Consumer: the `on_catalog` closure wired at the
-//!   composition root (`startup::`) — `ZimManager::resync()` (re-scan +
-//!   reconcile + persist; idempotent).
+//! - [`crate::db::notify::CATALOG_CHANNEL`] — the `zims` table changed.
+//!   Fired from every **low-frequency** `zims` write path (2026-12 themed
+//!   review, Architecture H2 — before this inventory the channel fired
+//!   from exactly one site, so the frequent DB-only mutations left peers
+//!   stale indefinitely under `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1`):
+//!   the download poller's install finalize (integrity record),
+//!   startup/directory `resync` membership persist, the index pipeline's
+//!   run-start write (feed metadata + the `indexing` flip) and its
+//!   terminal flips (`ready` as the last statement of the finalize
+//!   transaction, `error` via `mark_index_error`), the per-ZIM settings
+//!   update (`SettingsCache::update_zim_settings` — last statement of its
+//!   transaction), and `POST /catalog/match` (one fire per applied batch,
+//!   not per row). Deliberately NOT fired from `index_progress` ticks —
+//!   high-frequency transient display state (one write per extraction
+//!   batch); the terminal flips carry the final state (see
+//!   `zim::index::update_progress`). Consumer: the `on_catalog` closure
+//!   wired at the composition root (`startup::`) — `ZimManager::resync()`
+//!   (membership: re-scan + reconcile + persist) followed by
+//!   `ZimManager::refresh_from_db()` over the known names (field
+//!   convergence — `resync` early-outs when the disk snapshot is
+//!   unchanged, so DB-only row writes would never surface without the
+//!   refresh step).
 //!
 //! **Listener topology**: the listener runs on a **dedicated max-1 pool** —
 //! its own long-lived connection, never a checkout from the application
@@ -46,9 +63,11 @@
 //!
 //! **Self-notify**: our own `NOTIFY`s (same database) also arrive on our
 //! listener. That is harmless by construction: both consumers are idempotent
-//! (a settings `reload()` re-reads the map we just wrote; a `resync()` with
-//! an unchanged disk snapshot early-outs without persisting — and without
-//! firing another `NOTIFY`, so there is no amplification loop).
+//! (a settings `reload()` re-reads the map we just wrote; the catalog
+//! consumer's `resync()` with an unchanged disk snapshot early-outs without
+//! persisting, and its `refresh_from_db()` step copies back the very DB
+//! values we just wrote — and neither step fires another `NOTIFY`, so there
+//! is no amplification loop).
 //!
 //! **Wire semantics**: Postgres delivers a `NOTIFY` only after the firing
 //! transaction commits. Transactional producers fire `NOTIFY` as the last
@@ -722,9 +741,13 @@ mod tests {
             })
         });
         let zims_sub = zims.clone();
+        let refresh_pool = pool.clone();
         let on_catalog: OnBump = Box::new(move |bump| {
             let zims = zims_sub.clone();
+            let pool = refresh_pool.clone();
             Box::pin(async move {
+                // Membership first (disk truth) — mirrors the
+                // production composition-root wiring in `startup::`.
                 match zims.resync().await {
                     Ok(report) if !report.is_empty() => {
                         tracing::info!(
@@ -736,6 +759,26 @@ mod tests {
                     Ok(_) => {}
                     Err(e) => {
                         tracing::error!("cross-process catalog invalidation: resync failed: {e}")
+                    }
+                }
+                // Then converge the DB-stored fields for the known names
+                // (the production consumer's second step — 2026-12 themed
+                // review, Architecture H2).
+                let names = zims.list_names();
+                if !names.is_empty() {
+                    match zims.refresh_from_db(&pool, &names).await {
+                        Ok(()) => {
+                            tracing::debug!(
+                                bump,
+                                names = names.len(),
+                                "cross-process catalog invalidation: refreshed known names from the DB"
+                            )
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "cross-process catalog invalidation: refresh_from_db failed: {e}"
+                            )
+                        }
                     }
                 }
             })

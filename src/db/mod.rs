@@ -36,6 +36,9 @@ pub mod pool;
 pub mod qid;
 /// O(1) random article selection via index seek.
 pub mod random_article;
+/// `zims`-table writes owned by `POST /catalog/match` (the presentation
+/// layer's one UPDATE, extracted per the raw-SQL boundary rule).
+pub mod zims;
 
 pub use pool::Pool;
 

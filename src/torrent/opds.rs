@@ -1,8 +1,15 @@
 //! Kiwix OPDS catalog polling for ZIM auto-update detection.
 //!
-//! The official catalog (`https://opds.kiwix.com/opds_catalog`) is an Atom
-//! feed whose entries carry `id`, `title`, `updated` and acquisition links
-//! (`<link rel="http://opds-spec.org/acquisition..." href="...zim">`).
+//! The shipped default is the Kiwix OPDS v2 entries feed
+//! (`https://opds.library.kiwix.org/v2/entries?count=5000`, see
+//! `src/settings/defs.rs` for the shipped-default contract), an Atom feed
+//! whose entries carry `id`, `title`, `updated`, rich metadata
+//! (`summary`, `language`, `author`, `publisher`, `dc:issued`,
+//! `articleCount`) and acquisition links
+//! (`<link rel="http://opds-spec.org/acquisition..." href="...zim.meta4">`).
+//! The v2 feed's acquisition links point at `.zim.meta4` metalinks, not
+//! plain `.zim` files — see [`super::metalink`] for how those are
+//! resolved before a download is queued.
 //!
 //! Update detection compares each entry's ZIM name (base + trailing date
 //! segment, e.g. `wikipedia_en_all_maxi_2024-06`) against the local
@@ -30,6 +37,18 @@ pub struct OpdsEntry {
     pub title: Option<String>,
     /// RFC 3339 timestamp from the feed, if present.
     pub updated: Option<String>,
+    /// The entry's `<summary>` text (Kiwix v2 feed), if present.
+    pub summary: Option<String>,
+    /// The entry's `<language>` code (Kiwix v2 feed), if present.
+    pub language: Option<String>,
+    /// The `<author><name>` party name (Kiwix v2 feed), if present.
+    pub author: Option<String>,
+    /// The `<publisher><name>` party name (Kiwix v2 feed), if present.
+    pub publisher: Option<String>,
+    /// The `<dc:issued>` publication timestamp (Kiwix v2 feed), if present.
+    /// quick-xml strips the `dc:` prefix from `local_name()`, so the
+    /// parser matches the local name `issued`.
+    pub issued: Option<String>,
     /// All `<link>` elements in the entry (acquisition, thumbnail, etc.).
     pub links: Vec<OpdsLink>,
 }
@@ -137,9 +156,11 @@ pub fn parse_link_digest(hash: Option<&str>, digest: Option<&str>) -> Option<Zim
     ZimDigest::parse(hash, digest)
 }
 
-/// A 64-char (case-insensitive) hex string that is exactly 32 bytes →
-/// normalized lowercase; anything else → `None`.
-fn hex_sha256(s: &str) -> Option<String> {
+/// Normalize a SHA-256 hex string to 64 lowercase hex characters —
+/// `None` for anything else (wrong length or non-hex input). Shared by
+/// [`ZimDigest::parse`] (feed-declared digests) and the `.meta4` metalink
+/// module (`super::metalink`, `<hash type="sha-256">` values).
+pub(crate) fn hex_sha256(s: &str) -> Option<String> {
     let lower = s.to_ascii_lowercase();
     if lower.len() != 64 || !lower.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -207,6 +228,12 @@ pub fn parse_catalog(xml: &str) -> Vec<OpdsEntry> {
     let mut cur: Option<OpdsEntry> = None;
     // Which text element we're accumulating into.
     let mut text_target: Option<&'static str> = None;
+    // Whether we're inside an `<author>` / `<publisher>` element — the
+    // Kiwix v2 feed nests the party name one level deep
+    // (`<author><name>…</name></author>`), so a bare `<name>` is only
+    // captured while one of those parents is open.
+    let mut in_author = false;
+    let mut in_publisher = false;
 
     'outer: loop {
         match reader.read_event_into(&mut buf) {
@@ -214,12 +241,26 @@ pub fn parse_catalog(xml: &str) -> Vec<OpdsEntry> {
                 let name = std::str::from_utf8(e.local_name().into_inner()).unwrap_or("");
                 match name {
                     "entry" => cur = Some(OpdsEntry::default()),
-                    "id" | "title" | "updated" if cur.is_some() => {
+                    // Top-level entry metadata. quick-xml strips the
+                    // namespace prefix in `local_name()`: the feed's
+                    // `<dc:issued>` arrives as `issued` (a bare
+                    // `<issued>` would too).
+                    "id" | "title" | "updated" | "summary" | "language" | "issued"
+                        if cur.is_some() =>
+                    {
                         text_target = Some(match name {
                             "id" => "id",
                             "title" => "title",
-                            _ => "updated",
+                            "updated" => "updated",
+                            "summary" => "summary",
+                            "language" => "language",
+                            _ => "issued",
                         });
+                    }
+                    "author" => in_author = true,
+                    "publisher" => in_publisher = true,
+                    "name" if cur.is_some() && (in_author || in_publisher) => {
+                        text_target = Some(if in_author { "author" } else { "publisher" });
                     }
                     _ => {}
                 }
@@ -270,7 +311,18 @@ pub fn parse_catalog(xml: &str) -> Vec<OpdsEntry> {
                         }
                         text_target = None;
                     }
-                    "id" | "title" | "updated" => text_target = None,
+                    "author" => {
+                        in_author = false;
+                        text_target = None;
+                    }
+                    "publisher" => {
+                        in_publisher = false;
+                        text_target = None;
+                    }
+                    "name" => text_target = None,
+                    "id" | "title" | "updated" | "summary" | "language" | "issued" => {
+                        text_target = None;
+                    }
                     _ => {}
                 }
             }
@@ -285,6 +337,11 @@ pub fn parse_catalog(xml: &str) -> Vec<OpdsEntry> {
                                 "id" => entry.id = Some(s),
                                 "title" => entry.title = Some(s),
                                 "updated" => entry.updated = Some(s),
+                                "summary" => entry.summary = Some(s),
+                                "language" => entry.language = Some(s),
+                                "publisher" => entry.publisher = Some(s),
+                                "author" => entry.author = Some(s),
+                                "issued" => entry.issued = Some(s),
                                 _ => {}
                             }
                         }
@@ -394,7 +451,7 @@ pub const CATALOG_CACHE_TTL: std::time::Duration = std::time::Duration::from_sec
 
 /// One feed entry in its raw shape, before the local-library comparison
 /// (feed fields only — no server-local data).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CachedCatalogEntry {
     /// ZIM name derived from the download URL's filename stem
     /// (`catalog_name_from_url`). Compared case-insensitively against the
@@ -405,6 +462,18 @@ pub struct CachedCatalogEntry {
     pub title: Option<String>,
     /// RFC 3339 update timestamp from the feed, if present.
     pub updated: Option<String>,
+    /// The feed's `<summary>` text (Kiwix v2 feed), if present.
+    pub summary: Option<String>,
+    /// The feed's `<language>` code (Kiwix v2 feed), if present.
+    pub language: Option<String>,
+    /// The feed's `<author><name>` party name (Kiwix v2 feed), if present.
+    pub author: Option<String>,
+    /// The feed's `<publisher><name>` party name (Kiwix v2 feed), if
+    /// present.
+    pub publisher: Option<String>,
+    /// The feed's `<dc:issued>` publication timestamp (Kiwix v2 feed), if
+    /// present.
+    pub issued: Option<String>,
     /// The acquisition (download) URL — the UI's button payload.
     pub download_url: String,
     /// The publisher-declared SHA-256 claim for the download (normalized;
@@ -430,8 +499,10 @@ pub struct CatalogCache {
     pub url: String,
     /// When this feed was fetched.
     pub fetched_at: chrono::DateTime<chrono::Utc>,
-    /// The parsed feed entries (feed order).
-    pub entries: Vec<CachedCatalogEntry>,
+    /// The parsed feed entries (feed order), shared by reference:
+    /// [`FeedCache::fresh`] hands out an O(1) `Arc::clone` instead of a
+    /// deep copy of the whole entry list (Perf P4, 2026-12).
+    pub entries: std::sync::Arc<Vec<CachedCatalogEntry>>,
 }
 
 /// In-process OPDS feed cache SHARED by both consumers of the configured
@@ -467,10 +538,15 @@ impl FeedCache {
     /// [`crate::serve::handlers::catalog`] and the poller's `opds_check`
     /// both route through here, so a regression in the predicate
     /// (inverted comparison, wrong field) can't split the two consumers.
+    /// The entries come back `Arc`-shared with the cache (Perf P4, 2026-12):
+    /// a warm hit clones the pointer, not the entry list.
     pub fn fresh(
         &self,
         url: &str,
-    ) -> Option<(Vec<CachedCatalogEntry>, chrono::DateTime<chrono::Utc>)> {
+    ) -> Option<(
+        std::sync::Arc<Vec<CachedCatalogEntry>>,
+        chrono::DateTime<chrono::Utc>,
+    )> {
         let cache = self.0.lock().expect("feed cache lock poisoned");
         let c = cache.as_ref()?;
         // A different feed is a miss by construction (the key IS the URL).
@@ -484,7 +560,9 @@ impl FeedCache {
     }
 
     /// Publish a freshly fetched feed view (replaces any previous one).
-    pub fn store(&self, url: &str, entries: Vec<CachedCatalogEntry>) {
+    /// `entries` is wrapped in the same `Arc` that [`FeedCache::fresh`]
+    /// hands out, so publishing costs the allocation, not a copy.
+    pub fn store(&self, url: &str, entries: std::sync::Arc<Vec<CachedCatalogEntry>>) {
         *self.0.lock().expect("feed cache lock poisoned") = Some(CatalogCache {
             url: url.into(),
             fetched_at: chrono::Utc::now(),
@@ -505,6 +583,11 @@ pub fn entries_to_feed(entries: &[CachedCatalogEntry]) -> Vec<OpdsEntry> {
             id: None,
             title: e.title.clone(),
             updated: e.updated.clone(),
+            summary: e.summary.clone(),
+            language: e.language.clone(),
+            publisher: e.publisher.clone(),
+            author: e.author.clone(),
+            issued: e.issued.clone(),
             links: vec![OpdsLink {
                 rel: Some("http://opds-spec.org/acquisition/open-access".into()),
                 href: Some(e.download_url.clone()),
@@ -531,6 +614,11 @@ pub fn cache_entries_from_feed(feed: &[OpdsEntry]) -> Vec<CachedCatalogEntry> {
                 name,
                 title: e.title.clone(),
                 updated: e.updated.clone(),
+                summary: e.summary.clone(),
+                language: e.language.clone(),
+                publisher: e.publisher.clone(),
+                author: e.author.clone(),
+                issued: e.issued.clone(),
                 download_url: url.to_string(),
                 digest: e.download_digest(),
             })
@@ -711,14 +799,255 @@ fn candidate_rank(cat_version: Option<(u32, u32)>, updated: Option<&str>) -> (u3
     }
 }
 
+// ── `POST /catalog/match`: metadata enrichment for unindexed local rows ──
+
+/// One local `zims` row considered for catalog-metadata matching
+/// (`POST /catalog/match`): the name (canonical on-disk case) and the
+/// current `index_status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalZimRow {
+    /// `zims.name` (filename stem without `.zim`).
+    pub name: String,
+    /// `zims.index_status` (`"pending" | "indexing" | "ready" | "error"`).
+    pub index_status: String,
+}
+
+/// Metadata to apply from one feed entry to one unindexed local row.
+/// `None` fields are absent from the feed and stay untouched by the
+/// update (present-only semantics — see [`match_local_to_catalog`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogMetadataUpdate {
+    /// The local `zims.name` (canonical on-disk case) to update.
+    pub name: String,
+    /// Feed `<title>` → `display_title` (overwrites the pre-index stub title).
+    pub display_title: Option<String>,
+    /// Feed `<summary>` → `description`.
+    pub description: Option<String>,
+    /// Feed `<language>` → `language`.
+    pub language: Option<String>,
+    /// Feed `<publisher><name>` → `publisher`.
+    pub publisher: Option<String>,
+    /// Feed `<author><name>` → `creator`.
+    pub creator: Option<String>,
+    /// Feed `<dc:issued>` → `date` (the leading `YYYY-MM-DD`; `None` when
+    /// the timestamp is absent or unparseable).
+    pub date: Option<String>,
+}
+
+/// Match unindexed local ZIM rows against feed entries and produce the
+/// metadata updates to apply (`POST /catalog/match`).
+///
+/// Eligibility: `index_status IN ('pending', 'error')` **and** the row's
+/// name equals a feed entry's name case-insensitively — an EXACT stem
+/// match only (Kiwix files keep their canonical naming; no fuzzy / base
+/// matching, unlike [`find_updates`]). Indexed rows (`ready`, `indexing`)
+/// are never touched: archive-derived metadata is authoritative once
+/// indexed. When several feed entries share a stem, the first in feed
+/// order wins (deterministic).
+///
+/// Present-only semantics: each field is set only when the feed entry
+/// actually carries it (the parser never stores empty text — see
+/// [`parse_catalog`]), so a sparse feed entry enriches without
+/// clobbering.
+pub fn match_local_to_catalog(
+    entries: &[CachedCatalogEntry],
+    local: &[LocalZimRow],
+) -> Vec<CatalogMetadataUpdate> {
+    let mut out = Vec::new();
+    for row in local {
+        if row.index_status != "pending" && row.index_status != "error" {
+            continue;
+        }
+        let Some(entry) = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(&row.name))
+        else {
+            continue;
+        };
+        out.push(CatalogMetadataUpdate {
+            name: row.name.clone(),
+            display_title: entry.title.clone(),
+            description: entry.summary.clone(),
+            language: entry.language.clone(),
+            publisher: entry.publisher.clone(),
+            creator: entry.author.clone(),
+            date: issued_date_prefix(entry.issued.as_deref()),
+        });
+    }
+    out
+}
+
+/// The leading `YYYY-MM-DD` of an RFC 3339 timestamp, when it parses as
+/// a calendar date — `None` when the timestamp is absent or unparseable
+/// (a bad `<dc:issued>` is skipped, never guessed at).
+fn issued_date_prefix(issued: Option<&str>) -> Option<String> {
+    let issued = issued?;
+    // Floor to a char boundary so a hostile non-ASCII `<dc:issued>` can't
+    // panic the byte slice (same idiom as `candidate_rank`).
+    let end = issued.floor_char_boundary(10);
+    if end < 10 {
+        return None;
+    }
+    let prefix = &issued[..end];
+    match chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d") {
+        Ok(d) => Some(d.format("%Y-%m-%d").to_string()),
+        Err(_) => None,
+    }
+}
+
 /// Extract the ZIM file name (without `.zim`) from a download URL.
+///
+/// Accepts both plain `.zim` URLs and the Kiwix v2 feed's `.zim.meta4`
+/// metalink URLs (strip a trailing `.meta4` first, then the `.zim`
+/// suffix — case-insensitive throughout). So
+/// `.../devdocs_en_influxdata_2026-10.zim.meta4` →
+/// `devdocs_en_influxdata_2026-10`.
 pub fn catalog_name_from_url(url: &str) -> Option<String> {
     let file = url.rsplit('/').next()?.to_string();
     // Drop any query/fragment first, then the extension (case-insensitive).
     let file = strip_query_fragment(&file);
     let lower = file.to_ascii_lowercase();
-    let name = lower.strip_suffix(".zim")?;
+    let name = lower
+        .strip_suffix(".zim.meta4")
+        .or_else(|| lower.strip_suffix(".zim"))?;
     (!name.is_empty()).then_some(name.to_string())
+}
+
+// ── Unit tests for the `POST /catalog/match` pure function ──────────────
+
+#[cfg(test)]
+fn feed_entry_for_match(name: &str) -> CachedCatalogEntry {
+    CachedCatalogEntry {
+        name: name.to_string(),
+        title: Some(format!("Title {name}")),
+        summary: Some(format!("Summary {name}")),
+        language: Some("en".into()),
+        author: Some("Author".into()),
+        publisher: Some("Publisher".into()),
+        issued: Some("2024-06-15T12:30:00Z".into()),
+        download_url: format!("https://x/{name}.zim"),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+fn local_row(name: &str, status: &str) -> LocalZimRow {
+    LocalZimRow {
+        name: name.to_string(),
+        index_status: status.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod match_local_to_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn matches_pending_row_by_exact_name_case_insensitively() {
+        let entries = vec![feed_entry_for_match("wikipedia_en_all_maxi_2024-06")];
+        // On-disk names keep their case; feed stems are lowercase.
+        let local = vec![local_row("Wikipedia_EN_All_Maxi_2024-06", "pending")];
+        let updates = match_local_to_catalog(&entries, &local);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].name, "Wikipedia_EN_All_Maxi_2024-06");
+        assert_eq!(
+            updates[0].display_title.as_deref(),
+            Some("Title wikipedia_en_all_maxi_2024-06")
+        );
+        assert_eq!(
+            updates[0].description.as_deref(),
+            Some("Summary wikipedia_en_all_maxi_2024-06")
+        );
+        assert_eq!(updates[0].language.as_deref(), Some("en"));
+        assert_eq!(updates[0].publisher.as_deref(), Some("Publisher"));
+        assert_eq!(updates[0].creator.as_deref(), Some("Author"));
+        assert_eq!(updates[0].date.as_deref(), Some("2024-06-15"));
+    }
+
+    #[test]
+    fn no_match_for_unrelated_names() {
+        let entries = vec![feed_entry_for_match("ted2024_multimaxi_2024-04")];
+        let local = vec![local_row("wikipedia_en_all_maxi_2024-06", "pending")];
+        assert!(match_local_to_catalog(&entries, &local).is_empty());
+    }
+
+    #[test]
+    fn base_matching_is_not_done() {
+        // The local row shares the feed entry's BASE but has a different
+        // date tag → EXACT stem match only: no update.
+        let entries = vec![feed_entry_for_match("wikipedia_en_all_maxi_2024-06")];
+        let local = vec![local_row("wikipedia_en_all_maxi_2025-01", "pending")];
+        assert!(match_local_to_catalog(&entries, &local).is_empty());
+    }
+
+    #[test]
+    fn indexed_rows_are_never_touched() {
+        let entries = vec![feed_entry_for_match("wiki_en_2024-06")];
+        let local = vec![
+            local_row("wiki_en_2024-06", "ready"),
+            local_row("wiki_en_2024-06", "indexing"),
+        ];
+        assert!(match_local_to_catalog(&entries, &local).is_empty());
+    }
+
+    #[test]
+    fn error_rows_are_eligible() {
+        let entries = vec![feed_entry_for_match("wiki_en_2024-06")];
+        let local = vec![local_row("wiki_en_2024-06", "error")];
+        assert_eq!(match_local_to_catalog(&entries, &local).len(), 1);
+    }
+
+    #[test]
+    fn present_only_semantics_for_sparse_entries() {
+        // A feed entry that carries only a title: the other fields must
+        // stay `None` (the UPDATE leaves those columns untouched).
+        let entry = CachedCatalogEntry {
+            name: "sparse_zim_2024-01".into(),
+            title: Some("Only a title".into()),
+            download_url: "https://x/sparse_zim_2024-01.zim".into(),
+            ..Default::default()
+        };
+        let local = vec![local_row("sparse_zim_2024-01", "pending")];
+        let updates = match_local_to_catalog(&[entry], &local);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].display_title.as_deref(), Some("Only a title"));
+        assert!(updates[0].description.is_none());
+        assert!(updates[0].language.is_none());
+        assert!(updates[0].publisher.is_none());
+        assert!(updates[0].creator.is_none());
+        assert!(updates[0].date.is_none());
+    }
+
+    #[test]
+    fn issued_date_parsing() {
+        // Valid RFC 3339 → the leading YYYY-MM-DD.
+        let d = issued_date_prefix(Some("2024-06-15T12:30:00Z"));
+        assert_eq!(d.as_deref(), Some("2024-06-15"));
+        // A bare date also works (no time component).
+        assert_eq!(
+            issued_date_prefix(Some("2024-06-15")).as_deref(),
+            Some("2024-06-15")
+        );
+        // Unparseable / invalid calendar dates are skipped.
+        assert_eq!(issued_date_prefix(Some("garbage")), None);
+        assert_eq!(issued_date_prefix(Some("2024-13-45T00:00:00Z")), None);
+        assert_eq!(issued_date_prefix(Some("2024-06")), None);
+        assert_eq!(issued_date_prefix(None), None);
+        // Hostile non-ASCII prefix must not panic the byte slice.
+        assert_eq!(issued_date_prefix(Some("é日é日é日é日é日")), None);
+    }
+
+    #[test]
+    fn first_feed_entry_wins_on_duplicate_stems() {
+        let mut first = feed_entry_for_match("wiki_en_2024-06");
+        first.title = Some("FIRST".into());
+        let mut second = feed_entry_for_match("wiki_en_2024-06");
+        second.title = Some("SECOND".into());
+        let local = vec![local_row("wiki_en_2024-06", "pending")];
+        let updates = match_local_to_catalog(&[first, second], &local);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].display_title.as_deref(), Some("FIRST"));
+    }
 }
 
 /// Convenience: fetch the configured catalog and compare against `zims`.
@@ -886,6 +1215,106 @@ mod tests {
         );
         assert_eq!(catalog_name_from_url("https://x/nope.txt"), None);
         assert_eq!(catalog_name_from_url("https://x/"), None);
+        // Kiwix v2 feed: acquisition links end in `.zim.meta4` (metalink).
+        assert_eq!(
+            catalog_name_from_url(
+                "https://lb.download.kiwix.org/zim/devdocs/devdocs_en_influxdata_2026-10.zim.meta4"
+            )
+            .as_deref(),
+            Some("devdocs_en_influxdata_2026-10")
+        );
+        // Case-insensitive suffix handling for the metalink form too.
+        assert_eq!(
+            catalog_name_from_url("https://x/A.B.ZIM.META4").as_deref(),
+            Some("a.b")
+        );
+    }
+
+    /// The Kiwix v2 feed shape (the shipped default endpoint): rich fields
+    /// (`summary`, `language`, `<author><name>`, `<publisher><name>`,
+    /// `<dc:issued>`, `<articleCount>`) and a `.zim.meta4` acquisition link.
+    /// `dc:issued` arrives via quick-xml's `local_name()` as `issued`
+    /// (prefix stripped), so the parser matches `issued`.
+    #[test]
+    fn parse_catalog_reads_kiwix_v2_rich_fields() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <title>Kiwix catalog</title>
+  <id>opds-catalog</id>
+  <entry>
+    <id>devdocs_en_influxdata_2026-10</id>
+    <title>Devdocs (en)</title>
+    <updated>2026-12-02T23:37:14Z</updated>
+    <summary>Description of the InfluxData Devdocs</summary>
+    <language>en</language>
+    <name>devdocs_en_influxdata_2026-10</name>
+    <flavour>nopic</flavour>
+    <category>Reference</category>
+    <articleCount>53</articleCount>
+    <mediaCount>0</mediaCount>
+    <link rel="http://opds-spec.org/image/thumbnail" type="image/png"
+          href="https://lb.download.kiwix.org/zim/devdocs/devdocs_en_influxdata_2026-10.png"/>
+    <link rel="http://opds-spec.org/browse" type="text/html"
+          href="https://devdocs.io/"/>
+    <author><name>influxdata</name></author>
+    <publisher><name>influxdata</name></publisher>
+    <dc:issued>2026-10-07T10:23:40Z</dc:issued>
+    <link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim"
+          href="https://lb.download.kiwix.org/zim/devdocs/devdocs_en_influxdata_2026-10.zim.meta4"
+          length="1873255"/>
+  </entry>
+</feed>"#;
+        let entries = parse_catalog(xml);
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.id.as_deref(), Some("devdocs_en_influxdata_2026-10"));
+        assert_eq!(e.title.as_deref(), Some("Devdocs (en)"));
+        assert_eq!(e.updated.as_deref(), Some("2026-12-02T23:37:14Z"));
+        assert_eq!(
+            e.summary.as_deref(),
+            Some("Description of the InfluxData Devdocs")
+        );
+        assert_eq!(e.language.as_deref(), Some("en"));
+        assert_eq!(e.author.as_deref(), Some("influxdata"));
+        assert_eq!(e.publisher.as_deref(), Some("influxdata"));
+        assert_eq!(e.issued.as_deref(), Some("2026-10-07T10:23:40Z"));
+        // The acquisition link is the `.meta4` metalink (rel contains
+        // "acquisition") — the thumbnail/browse links are ignored.
+        assert_eq!(
+            e.download_url().as_deref(),
+            Some(
+                "https://lb.download.kiwix.org/zim/devdocs/devdocs_en_influxdata_2026-10.zim.meta4"
+            )
+        );
+        // The `.meta4` URL yields a ZIM name, so the entry survives the
+        // reduction to the cache shape (with today's old
+        // `catalog_name_from_url` this feed produced ZERO entries).
+        let cached = cache_entries_from_feed(&entries);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].name, "devdocs_en_influxdata_2026-10");
+        assert_eq!(
+            cached[0].summary.as_deref(),
+            Some("Description of the InfluxData Devdocs")
+        );
+        assert_eq!(cached[0].language.as_deref(), Some("en"));
+        assert_eq!(cached[0].author.as_deref(), Some("influxdata"));
+        assert_eq!(cached[0].publisher.as_deref(), Some("influxdata"));
+        assert_eq!(cached[0].issued.as_deref(), Some("2026-10-07T10:23:40Z"));
+        assert_eq!(
+            cached[0].download_url,
+            "https://lb.download.kiwix.org/zim/devdocs/devdocs_en_influxdata_2026-10.zim.meta4"
+        );
+        // Round-trip back to the feed shape (the poller's cache-hit path):
+        // every rich field survives `entries_to_feed`.
+        let feed = entries_to_feed(&cached);
+        assert_eq!(
+            feed[0].summary.as_deref(),
+            Some("Description of the InfluxData Devdocs")
+        );
+        assert_eq!(feed[0].language.as_deref(), Some("en"));
+        assert_eq!(feed[0].author.as_deref(), Some("influxdata"));
+        assert_eq!(feed[0].publisher.as_deref(), Some("influxdata"));
+        assert_eq!(feed[0].issued.as_deref(), Some("2026-10-07T10:23:40Z"));
     }
 
     // Build an acquisition entry for a given catalog ZIM name + optional feed
@@ -902,6 +1331,7 @@ mod tests {
                 hash: None,
                 digest: None,
             }],
+            ..Default::default()
         }
     }
 
@@ -1166,6 +1596,7 @@ mod tests {
                 hash: None,
                 digest: None,
             }],
+            ..Default::default()
         }];
         let cached = cache_entries_from_feed(&feed);
         assert_eq!(cached.len(), 1);
@@ -1185,6 +1616,7 @@ mod tests {
             updated: None,
             id: None,
             links: vec![],
+            ..Default::default()
         }];
         assert!(cache_entries_from_feed(&feed).is_empty());
     }
@@ -1207,6 +1639,7 @@ mod tests {
                 hash: Some(claim.clone()),
                 digest: None,
             }],
+            ..Default::default()
         }];
         let cached = cache_entries_from_feed(&feed);
         assert_eq!(
@@ -1228,6 +1661,7 @@ mod tests {
             updated: Some("2024-07-02T10:00:00Z".into()),
             download_url: "https://x/wikipedia_en_all_maxi_2024-06.zim".into(),
             digest: Some(digest.clone()),
+            ..Default::default()
         }];
         let feed = entries_to_feed(&cached);
         assert_eq!(feed.len(), 1);
@@ -1251,13 +1685,11 @@ mod tests {
     #[test]
     fn feed_cache_url_key_and_ttl_govern_hits() {
         let cache = FeedCache::new();
-        let entries = vec![CachedCatalogEntry {
+        let entries = std::sync::Arc::new(vec![CachedCatalogEntry {
             name: "wikipedia_en_all_maxi_2024-06".into(),
-            title: None,
-            updated: None,
             download_url: "https://x/wikipedia_en_all_maxi_2024-06.zim".into(),
-            digest: None,
-        }];
+            ..Default::default()
+        }]);
         assert!(
             cache.fresh("http://a.example/opds").is_none(),
             "empty cache"
@@ -1293,9 +1725,8 @@ mod tests {
         let cached = vec![CachedCatalogEntry {
             name: "wikipedia_en_all_maxi_2024-06".into(),
             title: Some("Wikipedia EN".into()),
-            updated: None,
             download_url: "https://x/wikipedia_en_all_maxi_2024-06.zim".into(),
-            digest: None,
+            ..Default::default()
         }];
         let feed = entries_to_feed(&cached);
         let local = vec![("wikipedia_en_all_maxi_2023-05".to_string(), None)];

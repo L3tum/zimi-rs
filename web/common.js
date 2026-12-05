@@ -1,9 +1,7 @@
 /* exported apiFetch, apiJson, esc, fillSelect, fmtBytes, fmtEta, fmtNum,
    snippetHtml, toast, zimControls, deriveCategory, deriveLanguage,
    effectiveCategory, stubTitle,
-   CATEGORY_SAVE_DEBOUNCE_MS,
-   TEXT_FILTER_DEBOUNCE_MS,
-   SAVED_MARKER_FADE_MS */
+   TEXT_FILTER_DEBOUNCE_MS */
 'use strict';
 
 // ── Magic constants (sizes / timing) ───────────────────────────────────────
@@ -11,15 +9,9 @@
 const TOAST_AUTO_DISMISS_MS = 3000;
 // Base unit for human-readable byte formatting (1 KB = 1024 B, and so on).
 const BYTES_PER_UNIT = 1024;
-// Debounce before an auto-saved category is PUT to the server (ms).
-// Used by the library page's per-card category input.
-const CATEGORY_SAVE_DEBOUNCE_MS = 800;
 // Debounce before a text filter re-renders its page (ms). Used by the
 // library page's ZIM text filter and the catalog page's `q` filter.
 const TEXT_FILTER_DEBOUNCE_MS = 150;
-// How long the "saved ✓" marker stays visible before fading (ms).
-// Used by the library page's per-card category input.
-const SAVED_MARKER_FADE_MS = 1200;
 
 // ── HTML escape ──────────────────────────────────────────────────────────
 function esc(s) {
@@ -183,20 +175,25 @@ function stubTitle(name) {
   return rest ? `${head} (${rest})` : head;
 }
 
-// ── Per-ZIM controls (embed toggle + category input + saved marker) ─────
+// ── Per-ZIM controls (embed toggle + index trigger) ──────────────────────
 // Rendered on the library page's ZIM cards (web/index.js) — the helper's
 // only consumer (the settings page's per-ZIM rows were removed in the
 // OPDS commit), so the formerly page-passed labels/ids are constants here.
+//
+// The Index button appears only on not-yet-indexed cards (`pending` and
+// `error`): it fires `POST /index` with `names: [name]` (the click is
+// delegated in web/index.js). `ready`/`indexing` cards keep the row clean —
+// re-indexing a ready ZIM is a deliberate operator act via the API/CLI.
 function zimControls(z) {
+  const indexBtn = z.index_status === 'pending' || z.index_status === 'error'
+    ? `<button class="btn btn-primary btn-xs" data-index="${esc(z.name)}" ` +
+      'title="Index this ZIM now (in-process, no restart needed)">Index</button>'
+    : '';
   return `
       <label class="toggle" title="Enable semantic (embedding) search for this ZIM">
         <input type="checkbox"
           data-embed="${esc(z.name)}" ${z.embed_enabled ? 'checked' : ''}>
         <span class="slider"></span>
       </label>
-      <span title="Embedding">embed</span>
-      <input type="text"
-        data-cat="${esc(z.name)}" value="${esc(z.category || '')}"
-        placeholder="category (default)">
-      <span class="cat-saved" data-catmsg="${esc(z.name)}">✓</span>`;
+      <span title="Embedding">embed</span>${indexBtn}`;
 }

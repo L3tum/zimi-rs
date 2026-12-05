@@ -24,10 +24,9 @@ pub const INSTANCE_LOCK_SQL: &str = "SELECT pg_try_advisory_lock(hashtext('zimse
 /// 32 bits of the (sign-extended) key, `objid` = the lower 32 bits, and
 /// `objsubid = 1` (the 2-argument form uses `objsubid = 0`). `hashtext` is a
 /// signed `int4`; `::bigint` sign-extends it and the shift/mask recover the
-/// two halves. Both `pg_locks` probes in this file share this fragment so
-/// Both `pg_locks` probes (the guard's lock check in this file and the
-/// multi-instance probe in `startup/mod.rs`) share this fragment so the two
-/// predicates cannot drift apart.
+/// two halves. Both `pg_locks` probes (the guard's lock check in this file
+/// and the multi-instance probe in `startup/mod.rs`) share this fragment so
+/// the two predicates cannot drift apart.
 pub(crate) const ADVISORY_LOCK_MATCH: &str = "l.locktype = 'advisory' AND l.objsubid = 1 \
      AND l.classid = ((hashtext('zimservice:instance')::bigint >> 32) & 4294967295)::oid \
      AND l.objid = (hashtext('zimservice:instance')::bigint & 4294967295)::oid \

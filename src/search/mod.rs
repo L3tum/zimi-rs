@@ -82,6 +82,18 @@ pub(crate) const SUGGEST_MAX_LIMIT: usize = 20;
 /// stays as a backstop for other parameters.
 pub(crate) const MAX_QUERY_CHARS: usize = 500;
 
+/// The known `mode=` spellings — the single known-mode source of truth
+/// (Arch M1, 2026-12): the HTTP front end (`crate::serve::handlers::search`)
+/// validates `?mode=` against exactly this list (unknown → 400 — strict,
+/// never a silent fallback), and `SearchEngine::build_search_arms`' mode
+/// handling is pinned against the list by
+/// `known_modes_cover_the_sql_builder_modes` (set-equality test). `hybrid`
+/// is the explicit spelling of the builder's `None` default profile — the
+/// builder itself never sees the literal "hybrid".
+pub(crate) const KNOWN_MODES: &[&str] = &[
+    "fts", "trgm", "fuzzy", "prefix", "vector", "semantic", "hybrid",
+];
+
 const SEARCH_EMBED_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Pool connections the arm gate keeps **outside** the search fan-out
@@ -1526,6 +1538,36 @@ mod tests {
             language: "en".to_string(),
             zim_name: "test".to_string(),
         }
+    }
+
+    #[test]
+    fn known_modes_cover_the_sql_builder_modes() {
+        // Arch M1 (2026-12): `KNOWN_MODES` is the single known-mode source
+        // of truth. Set-equality with the SQL builder side: the mode
+        // spellings `build_search_arms` distinguishes via its `matches!`
+        // arms are exactly `KNOWN_MODES` minus `hybrid` (the builder's
+        // `None` default IS the hybrid profile; `hybrid` is its explicit
+        // spelling at the HTTP layer — the builder never sees the literal).
+        // The builder side is transcribed here because the builder keeps
+        // its exhaustive match-arm shape by design; a mode added to one
+        // side but not the other fails this test instead of silently
+        // 400-ing at the HTTP layer (or silently behaving like `hybrid`
+        // inside the builder).
+        let builder_side: std::collections::BTreeSet<&str> =
+            ["fts", "trgm", "fuzzy", "prefix", "vector", "semantic"]
+                .into_iter()
+                .collect();
+        let known: std::collections::BTreeSet<&str> = KNOWN_MODES.iter().copied().collect();
+        let mut known_without_hybrid = known.clone();
+        known_without_hybrid.remove("hybrid");
+        assert_eq!(
+            known_without_hybrid, builder_side,
+            "KNOWN_MODES minus `hybrid` must equal the SQL builder's mode set"
+        );
+        assert!(
+            known.contains("hybrid"),
+            "`hybrid` must be accepted as the explicit spelling of the hybrid profile"
+        );
     }
 
     #[tokio::test]

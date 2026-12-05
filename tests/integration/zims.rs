@@ -1510,6 +1510,80 @@ async fn update_zim_settings_roundtrip_and_not_found() {
         .unwrap();
 }
 
+/// DB-gated: producer wiring for the catalog-invalidation channel (2026-12
+/// themed review, Architecture H2). `SettingsCache::update_zim_settings`
+/// fires `NOTIFY zimservice_catalog` as the **last statement of its
+/// transaction**, so Postgres delivers the notification only on commit —
+/// a peer process's listener (resync + `refresh_from_db`) converges the
+/// new `embed_enabled` / `category` values across processes. This opens a
+/// real `LISTEN` session (the same shape as `crate::db::notify`'s
+/// dedicated-listener session), applies a per-ZIM settings update through
+/// the production API, and asserts the notification arrives. A regression
+/// that removes the `NOTIFY` statement (or moves it out of the
+/// transaction) keeps every in-process test green — only the peer side
+/// diverges — so this is the pin for that wiring. The pipeline producers
+/// (`update_zim_status`, the ready/error flips, `set_content_sha256`,
+/// catalog-match) share the same `NOTIFY_CATALOG_SQL` constant and fire
+/// shape.
+#[tokio::test]
+async fn update_zim_settings_fires_catalog_invalidation() {
+    let (pool, _db_gate) = match pool_or_skip().await {
+        Some(p) => p,
+        None => return,
+    };
+    run_migrations(&pool).await.expect("migrations");
+    const NAME: &str = "__inotifyfire__";
+    zimservice::db::raw::execute(&pool, "DELETE FROM zims WHERE name = $1", |q| q.bind(NAME))
+        .await
+        .unwrap();
+    zimservice::db::raw::execute(
+        &pool,
+        "INSERT INTO zims (name, display_title, file_path, file_size, file_mtime, index_status)
+         VALUES ($1, 'Notify stub', '/nonexistent/notif.zim', 1, now(), 'pending')",
+        |q| q.bind(NAME),
+    )
+    .await
+    .unwrap();
+
+    let settings = SettingsCache::load(pool.clone(), HashMap::new(), HashMap::new())
+        .await
+        .expect("settings load");
+
+    // A `LISTEN` session on the catalog channel (the production listener's
+    // shape — `crate::db::notify::spawn_listener`'s dedicated max-1 pool).
+    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| super::common::DEFAULT_URL.into());
+    let mut listener = sqlx::postgres::PgListener::connect(&url)
+        .await
+        .expect("listener connects");
+    sqlx::query("LISTEN zimservice_catalog")
+        .execute(&mut listener)
+        .await
+        .expect("LISTEN accepted");
+
+    settings
+        .update_zim_settings(NAME, &serde_json::json!({ "category": "notifytest" }))
+        .await
+        .expect("update_zim_settings");
+
+    // The notification is delivered on commit — it must arrive promptly.
+    // (A notification from any other process on this channel would only
+    // make the receipt more likely; the assertion is an existence proof
+    // for the wiring, not a count proof.)
+    let notification = tokio::time::timeout(std::time::Duration::from_secs(10), listener.recv())
+        .await
+        .expect("a catalog-channel notification within 10s")
+        .expect("recv ok");
+    assert_eq!(
+        notification.channel(),
+        "zimservice_catalog",
+        "update_zim_settings's transaction fired the catalog channel"
+    );
+
+    zimservice::db::raw::execute(&pool, "DELETE FROM zims WHERE name = $1", |q| q.bind(NAME))
+        .await
+        .unwrap();
+}
+
 /// Regression (write-time SSRF): a single batch that enables
 /// `torrent.allow_private_networks` **and** sets a private-IP `torrent.url`
 /// must persist both rows — the URL's SSRF check must see the pending batch

@@ -251,6 +251,9 @@ pub async fn build_state(pool: &Pool, settings: &SettingsCache) -> Result<AppSta
         db_read: None,
         db_bg: pool.clone(),
         db: pool.clone(),
+        // The bench's own DSN resolution (`DATABASE_URL` or the loopback
+        // dev DSN) — the same DSN its pool uses (2026-12 review High 1).
+        database_url: database_url(),
         settings: settings.clone(),
         zims,
         search,

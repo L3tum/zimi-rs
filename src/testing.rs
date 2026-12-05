@@ -283,6 +283,12 @@ pub fn state_from_parts(
         db_read: None,
         db_bg: pool.clone(),
         db: pool,
+        // Same DSN resolution as `test_pool()` above (2026-12 review
+        // High 1): the dedicated non-pooled connection the advisory lock
+        // opens reaches the same database as the test's pool.
+        database_url: std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://zimservice:zimservice@127.0.0.1:5432/zimservice".into()
+        }),
         settings,
         zims,
         search,

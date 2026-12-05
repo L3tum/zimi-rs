@@ -473,6 +473,7 @@ pub(super) async fn direct_download(
     id: i32,
     url: &str,
     part: &Path,
+    database_url: &str,
 ) -> Result<()> {
     // PERF-12: snapshot the two download settings we read up front.
     let dp = settings.poller_params_snapshot();
@@ -562,7 +563,7 @@ pub(super) async fn direct_download(
 
     // Post-stream finalize (TEST-5 seam): cancel re-checks, verify, rename,
     // resync, guarded row update, auto-index.
-    finalize_direct_download(db, db_bg, zims, id, part).await
+    finalize_direct_download(db, db_bg, zims, id, part, database_url).await
 }
 
 /// Discard `dst` — the install destination a just-finalized download wrote
@@ -649,6 +650,7 @@ async fn finalize_direct_download(
     zims: &Arc<ZimManager>,
     id: i32,
     part: &Path,
+    database_url: &str,
 ) -> Result<()> {
     // Cancel re-check BEFORE the expensive verify: a cancelled partial file
     // must never be fed to verify_zim (a multi-GB central-dir parse of a
@@ -780,12 +782,10 @@ async fn finalize_direct_download(
 
     tracing::info!("direct download {id} complete: {}", dst.display());
 
-    let name = dst
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    if !name.is_empty() {
+    // B1: library name = installed file name minus the trailing `.zim`
+    // (see `library_name_from_installed`) — the stem key the `zims` row
+    // (and `index_zims(Some(name))`) is looked up by.
+    if let Some(name) = super::complete::library_name_from_installed(&dst) {
         // Drift detection (SEC): a NEW download of the SAME identity (the
         // row's source URL) whose measured bytes differ from what that URL
         // previously served is flagged, not rejected — a publisher
@@ -843,8 +843,21 @@ async fn finalize_direct_download(
         }
         // Capped background pool: the reindex's long COPY must not starve
         // foreground `db` checkouts (2026-09-26 review fix).
-        if let Err(e) = index::index_zims(zims, db_bg, Some(&name)).await {
+        if let Err(e) = index::index_zims(zims, db_bg, Some(&name), database_url, None).await {
             tracing::error!("auto-index of {name} failed: {e}");
+        }
+        // F1 (themed review 2026-12): a pure index run changes no on-disk
+        // files, so `resync`'s (mtime, size) early-out never fires and the
+        // in-memory library would keep showing `pending` until a file
+        // change or restart — refresh the DB-authoritative fields now
+        // (regardless of the run's Result: the error path's `error` state
+        // must become visible too). Warn-only: never fails the settled
+        // install.
+        if let Err(e) = zims
+            .refresh_from_db(db_bg, std::slice::from_ref(&name))
+            .await
+        {
+            tracing::warn!("post-index refresh of {name} failed: {e}");
         }
     }
 
@@ -1189,9 +1202,16 @@ mod tests {
 
         // Tests share the one pool for db and db_bg (production wires the
         // capped background pool — src/startup/mod.rs).
-        super::finalize_direct_download(&pool, &pool, &zims, id, &part)
-            .await
-            .expect("finalize must succeed");
+        super::finalize_direct_download(
+            &pool,
+            &pool,
+            &zims,
+            id,
+            &part,
+            &super::super::tests::test_dsn(),
+        )
+        .await
+        .expect("finalize must succeed");
 
         let dst = zims.zim_dir.join("utiny.zim");
         assert!(dst.exists(), "part renamed into zim_dir");
@@ -1250,6 +1270,84 @@ mod tests {
         .unwrap();
     }
 
+    /// B1 (the review-demanded regression test): trace staging → finalize
+    /// for the row-name shape every enqueue site now produces — `stem.zim`
+    /// (plain URL via `default_download_name`, metalink via
+    /// `metalink_row_name`, OPDS auto-update via `queue_opds_updates`).
+    /// Staging (`zim_dir/{name}.part`, the poller tick) + finalize (rename
+    /// to `zim_dir/{part.file_stem()}`, this module) then install a file
+    /// that ENDS in `.zim`, which the `.zim`-extension-only library scanner
+    /// registers (stem key) — and the stem key is exactly what
+    /// `library_name_from_installed` (Fix 3) derives from the installed
+    /// file for `set_content_sha256` / `index_zims(Some(name))`.
+    #[tokio::test]
+    async fn b1_stem_zim_row_name_installs_a_registered_zim() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let zim_dir = tmp.path().to_path_buf();
+
+        // The row name every fixed enqueue site now produces for this ZIM.
+        let name = "devdocs_en_influxdata_2026-10.zim";
+        // Staging (poller tick, src/torrent/poller/mod.rs): `zim_dir/{name}.part`.
+        let part = zim_dir.join(format!("{name}.part"));
+        std::fs::copy("tests/fixtures/tiny.zim", &part).expect("stage .part");
+        // Finalize (this module): rename to `zim_dir/{part.file_stem()}`.
+        let dst = zim_dir.join(part.file_stem().expect("part has a stem"));
+        assert_eq!(
+            dst.file_name().and_then(|n| n.to_str()),
+            Some("devdocs_en_influxdata_2026-10.zim"),
+            "the installed file must end in .zim"
+        );
+        std::fs::rename(&part, &dst).expect("rename into place");
+
+        // The library scanner (the production predicate) registers the
+        // installed file by its stem — the space `index_zims(Some(name))`
+        // and `set_content_sha256` key on.
+        let pool = dead_pool();
+        let zims = crate::zim::ZimManager::new(zim_dir.clone(), pool);
+        let found = zims.scan().await.expect("scan");
+        assert!(
+            found.contains(&"devdocs_en_influxdata_2026-10".to_string()),
+            "the installed .zim must be registered by the scanner (stem key), got {found:?}"
+        );
+        // Fix 3: the library name derived from the installed file is that
+        // same stem — the auto-index / digest lookup key.
+        assert_eq!(
+            super::super::complete::library_name_from_installed(&dst).as_deref(),
+            Some("devdocs_en_influxdata_2026-10")
+        );
+    }
+
+    /// B1 counter-example (documents the pre-fix failure): the bare-stem
+    /// row name the metalink/OPDS sites used before the fix stages
+    /// `zim_dir/{stem}.part` and installs `zim_dir/{stem}` — extensionless,
+    /// which the `.zim`-extension-only scanner never registers. The file
+    /// sits on disk, the library never sees it, and the auto-index's
+    /// `index_zims(Some(stem))` lookup finds no `ZimManager` cache entry.
+    #[tokio::test]
+    async fn b1_bare_stem_row_name_installs_an_unregistered_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let zim_dir = tmp.path().to_path_buf();
+
+        let name = "devdocs_en_influxdata_2026-10"; // pre-fix metalink/OPDS row shape
+        let part = zim_dir.join(format!("{name}.part"));
+        std::fs::copy("tests/fixtures/tiny.zim", &part).expect("stage .part");
+        let dst = zim_dir.join(part.file_stem().expect("part has a stem"));
+        std::fs::rename(&part, &dst).expect("rename into place");
+        assert_eq!(
+            dst.extension(),
+            None,
+            "the pre-fix shape installs extensionless"
+        );
+
+        let pool = dead_pool();
+        let zims = crate::zim::ZimManager::new(zim_dir, pool);
+        let found = zims.scan().await.expect("scan");
+        assert!(
+            found.is_empty(),
+            "an extensionless file must NOT be registered by the scanner, got {found:?}"
+        );
+    }
+
     /// SEC (CI-DB): a row carrying a catalog digest claim that MATCHES the
     /// staged bytes installs normally, and the settled row records the
     /// measured digest (= the claim).
@@ -1288,9 +1386,16 @@ mod tests {
         let part = tmp.path().join("udigest.zim.part");
         std::fs::copy("tests/fixtures/tiny.zim", &part).expect("stage part");
 
-        super::finalize_direct_download(&pool, &pool, &zims, id, &part)
-            .await
-            .expect("finalize must succeed");
+        super::finalize_direct_download(
+            &pool,
+            &pool,
+            &zims,
+            id,
+            &part,
+            &super::super::tests::test_dsn(),
+        )
+        .await
+        .expect("finalize must succeed");
 
         let (status, sha): (String, Option<String>) = crate::db::raw::fetch_optional(
             &pool,
@@ -1368,9 +1473,16 @@ mod tests {
         let sentinel = std::fs::read(&dst).expect("read sentinel");
         let measured = super::sha256_file(&part).expect("hash staged part");
 
-        super::finalize_direct_download(&pool, &pool, &zims, id, &part)
-            .await
-            .expect("refusal is Ok (the row carries the reason)");
+        super::finalize_direct_download(
+            &pool,
+            &pool,
+            &zims,
+            id,
+            &part,
+            &super::super::tests::test_dsn(),
+        )
+        .await
+        .expect("refusal is Ok (the row carries the reason)");
 
         let (status, err): (String, Option<String>) = crate::db::raw::fetch_optional(
             &pool,
@@ -1446,9 +1558,16 @@ mod tests {
         let part = tmp.path().join("uclaimless.zim.part");
         std::fs::copy("tests/fixtures/tiny.zim", &part).expect("stage part");
 
-        super::finalize_direct_download(&pool, &pool, &zims, id, &part)
-            .await
-            .expect("finalize must succeed");
+        super::finalize_direct_download(
+            &pool,
+            &pool,
+            &zims,
+            id,
+            &part,
+            &super::super::tests::test_dsn(),
+        )
+        .await
+        .expect("finalize must succeed");
 
         let (status, sha): (String, Option<String>) = crate::db::raw::fetch_optional(
             &pool,
@@ -1515,9 +1634,16 @@ mod tests {
         .unwrap();
         let part = dir.join(format!("{name}.zim.part"));
         std::fs::copy("tests/fixtures/tiny.zim", &part).expect("stage part");
-        super::finalize_direct_download(pool, pool, zims, id, &part)
-            .await
-            .expect("finalize must succeed");
+        super::finalize_direct_download(
+            pool,
+            pool,
+            zims,
+            id,
+            &part,
+            &super::super::tests::test_dsn(),
+        )
+        .await
+        .expect("finalize must succeed");
         id
     }
 
@@ -1687,9 +1813,16 @@ mod tests {
         .await
         .unwrap();
 
-        super::finalize_direct_download(&pool, &pool, &zims, id, &part)
-            .await
-            .expect("cancelled finalize still returns Ok");
+        super::finalize_direct_download(
+            &pool,
+            &pool,
+            &zims,
+            id,
+            &part,
+            &super::super::tests::test_dsn(),
+        )
+        .await
+        .expect("cancelled finalize still returns Ok");
 
         assert!(!part.exists(), "cancelled part must be removed");
         assert!(
@@ -1782,9 +1915,16 @@ mod tests {
         }
         let before = fingerprint(&a_file);
 
-        super::finalize_direct_download(&pool, &pool, &zims, b_id, &part)
-            .await
-            .expect("finalize must succeed (a refusal is Ok)");
+        super::finalize_direct_download(
+            &pool,
+            &pool,
+            &zims,
+            b_id,
+            &part,
+            &super::super::tests::test_dsn(),
+        )
+        .await
+        .expect("finalize must succeed (a refusal is Ok)");
 
         // B refused: `error` with the ownership message; its staged part is
         // gone; A's file and row are untouched.

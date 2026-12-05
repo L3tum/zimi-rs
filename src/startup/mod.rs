@@ -430,7 +430,7 @@ pub async fn build_state(
         // Composition-root invalidation wiring: `db::notify` is
         // domain-agnostic, so the per-bump domain actions are closures over
         // the caches built here (settings channel → full reload, catalog
-        // channel → resync).
+        // channel → resync + DB-field refresh).
         let settings_action = settings.clone();
         let on_settings = Box::new(
             move |bump: u64| -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -450,10 +450,14 @@ pub async fn build_state(
             },
         );
         let catalog_action = zims.clone();
+        let refresh_pool = pool.clone();
         let on_catalog = Box::new(
             move |bump: u64| -> Pin<Box<dyn Future<Output = ()> + Send>> {
                 let zims = catalog_action.clone();
+                let pool = refresh_pool.clone();
                 Box::pin(async move {
+                    // Membership first (disk truth): a peer's install /
+                    // uninstall changes files in the shared directory.
                     match zims.resync().await {
                         Ok(report) if !report.is_empty() => {
                             tracing::info!(
@@ -467,6 +471,34 @@ pub async fn build_state(
                             tracing::error!(
                                 "cross-process catalog invalidation: resync failed: {e}"
                             )
+                        }
+                    }
+                    // Then converge the DB-stored fields (`index_status`,
+                    // progress, feed metadata, `embed_enabled` / `category`,
+                    // integrity columns) for the names we already know —
+                    // `resync` early-outs when the disk snapshot is
+                    // unchanged, so DB-only row writes (the frequent kind:
+                    // pipeline status flips, per-ZIM settings, catalog
+                    // match) would never surface without this step (2026-12
+                    // themed review, Architecture H2). `refresh_from_db`
+                    // is membership-preserving, so a row a peer created
+                    // with no local file is ignored here (the next
+                    // resync/restart picks it up via disk).
+                    let names = zims.list_names();
+                    if !names.is_empty() {
+                        match zims.refresh_from_db(&pool, &names).await {
+                            Ok(()) => {
+                                tracing::debug!(
+                                    bump,
+                                    names = names.len(),
+                                    "cross-process catalog invalidation: refreshed known names from the DB"
+                                )
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    "cross-process catalog invalidation: refresh_from_db failed: {e}"
+                                )
+                            }
                         }
                     }
                 })
@@ -486,6 +518,7 @@ pub async fn build_state(
         db: pool,
         db_read,
         db_bg,
+        database_url: config.database_url.clone(),
         settings,
         zims,
         search,

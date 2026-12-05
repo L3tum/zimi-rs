@@ -25,6 +25,13 @@ const HTML = `<!doctype html>
 <html><head><title>index</title></head>
 <body>
   <div id="statusBar"></div>
+  <div class="index-banner" id="indexBanner" hidden>
+    <span id="indexBannerText"></span>
+    <span class="banner-actions">
+      <button class="btn btn-sm" id="matchCatalogBtn">Match catalog</button>
+      <button class="btn btn-sm btn-primary" id="indexNowBtn">Index pending ZIMs</button>
+    </span>
+  </div>
   <div class="filter-bar" id="filterBar" hidden>
     <input type="text" id="zimFilterText">
     <select id="zimFilterCategory"></select>
@@ -176,7 +183,6 @@ test('renderZims: full card with badges, progress bar, embed toggle, links', asy
   assert.ok(html.includes('status status-indexing'));
   assert.ok(html.includes('embedding on'));
   assert.ok(html.includes('data-embed="wiki_en" checked'));
-  assert.ok(html.includes('data-cat="wiki_en" value="Wiki"'));
   const searchHref = 'href="/search.html?q=&amp;zim=wiki_en"';
   assert.ok(html.includes(searchHref), 'q= serializes with escaped &');
   assert.ok(!html.includes('/settings.html#zim-'), 'Settings link is gone from the card');
@@ -347,6 +353,383 @@ test('renderZims: no progress bar when indexing is done; name is URL-encoded', a
   assert.ok(html.includes('data-embed="a/b"'), 'raw name in data attribute');
 });
 
+// A not-yet-indexed ZIM (the live-deployment state: manually placed, stub
+// title, index_status='pending').
+const PENDING_ZIM = {
+  name: 'wiki_en_all_2024-06',
+  display_title: 'wiki en all 2024-06', // pre-index stub form
+  language: 'en', category: null, date: null,
+  entry_count: 0, file_size: 0,
+  index_status: 'pending', index_progress: 0, indexed_entries: 0,
+  embed_enabled: false,
+};
+
+// ── Empty-index banner + indexing actions ────────────────────────────────
+
+test('index banner: shown when articles_count === 0 and ZIMs are unindexed', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const banner = doc.getElementById('indexBanner');
+  assert.equal(banner.hidden, false, 'banner visible for an empty corpus');
+  const text = banner.textContent;
+  assert.ok(text.includes('No content is indexed yet'));
+  assert.ok(text.includes('1 of 1 ZIM files are not indexed'));
+  assert.ok(text.includes('Index pending ZIMs'), 'the action is named');
+});
+
+test('index banner: hidden when articles_count > 0', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: HEALTH }, // articles_count: 12345
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  assert.equal(doc.getElementById('indexBanner').hidden, true);
+});
+
+test('index banner: hidden when the library is empty (nothing to index)', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  assert.equal(doc.getElementById('indexBanner').hidden, true,
+    'the empty-library message already covers that case');
+});
+
+test('index banner: hidden when every ZIM is indexed but the corpus is still empty', async (t) => {
+  // The "0 of N not indexed" edge: articles_count = 0 with all ZIMs
+  // already `ready` (e.g. article-less archives) — the banner's action
+  // cannot fix that state, so it must not render a zero count.
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [
+      { ...PENDING_ZIM, name: 'done_a', index_status: 'ready', index_progress: 1 },
+      { ...PENDING_ZIM, name: 'done_b', index_status: 'ready', index_progress: 1 },
+    ] } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  assert.equal(doc.getElementById('indexBanner').hidden, true,
+    'no "0 of N not indexed" banner when nothing is unindexed');
+});
+
+test('indexNowBtn click: fires POST /index with NO body + success toast', async (t) => {
+  const { fetchStub, calls } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+    { path: '/index', body: { started: true, targets: 'all' } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  doc.getElementById('indexNowBtn').click();
+  await tick();
+  const post = calls.find((c) => c.url === '/index');
+  assert.ok(post, 'POST /index sent');
+  assert.equal(post.opts.method, 'POST');
+  assert.equal(post.opts.body, undefined, 'no body = the bulk form');
+  assert.equal(
+    doc.getElementById('toast').textContent,
+    'Indexing started — watch the cards for progress',
+  );
+});
+
+test('indexNowBtn click: started: false → "already running" toast (accepted no-op)', async (t) => {
+  // `POST /index` answers 200 + `started: false` when a run covering the
+  // request is already in flight — the UI must show a distinct message
+  // instead of claiming a new run started.
+  const { fetchStub, calls } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+    { path: '/index', body: { started: false, targets: 'all' } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  doc.getElementById('indexNowBtn').click();
+  await tick();
+  const post = calls.find((c) => c.url === '/index');
+  assert.ok(post, 'POST /index sent');
+  assert.equal(
+    doc.getElementById('toast').textContent,
+    'Indexing is already running — nothing new started',
+    'distinct message for the accepted no-op, not the success toast',
+  );
+});
+
+test('indexNowBtn click: missing `started` field (older server) → success toast', async (t) => {
+  // Tolerance: a server predating the `started` field omits it — the
+  // response body is just `{ targets: 'all' }`. `undefined !== false`, so
+  // the success path must hold.
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+    { path: '/index', body: { targets: 'all' } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  doc.getElementById('indexNowBtn').click();
+  await tick();
+  assert.equal(
+    doc.getElementById('toast').textContent,
+    'Indexing started — watch the cards for progress',
+  );
+});
+
+test('indexNowBtn click: API failure → error toast, button re-enabled', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+    {
+      path: '/index',
+      body: { status: 400, ok: false, json: async () => ({ error: 'names is empty' }) },
+    },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  doc.getElementById('indexNowBtn').click();
+  await tick();
+  assert.equal(
+    doc.getElementById('toast').textContent, 'Failed: names is empty');
+  assert.ok(doc.getElementById('toast').className.includes('err'));
+  assert.equal(doc.getElementById('indexNowBtn').disabled, false);
+});
+
+test('indexNowBtn click: auth rejection → admin-password toast', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+    // The auth middleware's 401 body shape (src/serve/middleware.rs):
+    // error "authentication required" + a hint.
+    {
+      path: '/index',
+      body: {
+        status: 401, ok: false,
+        json: async () => ({ error: 'authentication required', hint: 'h' }),
+      },
+    },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  doc.getElementById('indexNowBtn').click();
+  await tick();
+  assert.equal(
+    doc.getElementById('toast').textContent,
+    'Admin password required — enter it when prompted',
+    'the UX must name the admin password, not a raw HTTP code',
+  );
+});
+
+test('pending card: no progress bar + plain "not indexed" label', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const html = doc.getElementById('zims').innerHTML;
+  assert.ok(!html.includes('class="prog"'),
+    'a pending card must not imply work in progress (F9)');
+  assert.ok(html.includes('status status-pending'), 'pill keeps its class');
+  assert.ok(html.includes('>not indexed</span>'), 'plain label');
+  assert.ok(!html.includes('>pending</span>'), 'raw status word not shown');
+});
+
+test('per-card Index button: present on pending + error cards only', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [
+      PENDING_ZIM,
+      { ...PENDING_ZIM, name: 'broken_zim', index_status: 'error' },
+      { ...PENDING_ZIM, name: 'done_zim', index_status: 'ready', index_progress: 1 },
+      ZIMS[0], // "indexing"
+    ] } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  assert.ok(doc.querySelector('[data-index="wiki_en_all_2024-06"]'),
+    'pending card gets an Index button');
+  assert.ok(doc.querySelector('[data-index="broken_zim"]'),
+    'error card gets an Index button');
+  assert.equal(doc.querySelector('[data-index="done_zim"]'), null,
+    'ready card has no Index button');
+  assert.equal(doc.querySelector('[data-index="wiki_en"]'), null,
+    'indexing card has no Index button');
+});
+
+test('per-card Index button click: POST /index {"names":[name]} + toast', async (t) => {
+  const { fetchStub, calls } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+    { path: '/index', body: { started: true, targets: ['wiki_en_all_2024-06'] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  doc.querySelector('[data-index="wiki_en_all_2024-06"]').click();
+  await tick();
+  const post = calls.find((c) => c.url === '/index');
+  assert.ok(post, 'POST /index sent');
+  assert.equal(post.opts.method, 'POST');
+  assert.deepEqual(JSON.parse(post.opts.body),
+    { names: ['wiki_en_all_2024-06'] });
+  assert.equal(doc.getElementById('toast').textContent,
+    'Indexing started for wiki_en_all_2024-06');
+});
+
+test('per-card Index click: started: false → "already running" toast for that name', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+    { path: '/index', body: { started: false, targets: ['wiki_en_all_2024-06'] } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  doc.querySelector('[data-index="wiki_en_all_2024-06"]').click();
+  await tick();
+  assert.equal(
+    doc.getElementById('toast').textContent,
+    'Indexing is already running for wiki_en_all_2024-06 — nothing new started',
+  );
+});
+
+test('matchCatalogBtn click: POST /catalog/match + toast + library refresh', async (t) => {
+  let listCalls = 0;
+  const { fetchStub, calls } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    {
+      path: '/list',
+      body: () => { listCalls += 1; return { zims: [PENDING_ZIM] }; },
+    },
+    { path: '/downloads', body: { downloads: [] } },
+    {
+      path: '/catalog/match',
+      body: { matched: ['wiki_en_all_2024-06'], unindexed: 1, feed_entries: 500 },
+    },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  doc.getElementById('matchCatalogBtn').click();
+  await tick();
+  const post = calls.find((c) => c.url === '/catalog/match');
+  assert.ok(post, 'POST /catalog/match sent');
+  assert.equal(post.opts.method, 'POST');
+  assert.equal(post.opts.body, undefined, 'the match runs over the whole library');
+  assert.equal(
+    doc.getElementById('toast').textContent,
+    'Catalog metadata applied to 1 ZIM');
+  assert.ok(listCalls >= 2, 'the library re-fetched to show fresh metadata');
+});
+
+test('matchCatalogBtn click: zero matches → informational toast', async (t) => {
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: { ...HEALTH, articles_count: 0 } },
+    { path: '/list', body: { zims: [PENDING_ZIM] } },
+    { path: '/downloads', body: { downloads: [] } },
+    { path: '/catalog/match', body: { matched: [], unindexed: 1, feed_entries: 42 } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  doc.getElementById('matchCatalogBtn').click();
+  await tick();
+  assert.equal(
+    doc.getElementById('toast').textContent,
+    'No unindexed ZIMs matched the catalog feed (42 entries)');
+});
+
+test('indexing cards start the 5 s poll; it stops when none are indexing', async (t) => {
+  let zim = { ...ZIMS[0], index_status: 'indexing', index_progress: 0.5 };
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: HEALTH },
+    { path: '/list', body: () => ({ zims: [zim] }) },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, timers, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  assert.equal(timers.intervals.filter((ms) => ms === 5000).length, 1,
+    'the 5 s index poll started');
+  zim = { ...zim, index_status: 'ready', index_progress: 1 };
+  await window.loadLibrary();
+  assert.ok(timers.cleared.length >= 1, 'polling stopped when settled');
+  assert.equal(timers.intervals.filter((ms) => ms === 5000).length, 1,
+    'no second poll was started');
+});
+
+test('idle refresh: suppressed while the index poll is active, resumes when it ends', async (t) => {
+  // The 15 s idle refresh (idleLibraryRefresh) and the 5 s index poll both
+  // fetch /health + /list — while the index poll is active the idle tick
+  // must not double-poll the library, and it resumes once nothing is
+  // indexing again.
+  let listCalls = 0;
+  let status = 'indexing';
+  const { fetchStub } = routingFetch([
+    { path: '/health', body: HEALTH },
+    { path: '/list', body: () => {
+      listCalls += 1;
+      return { zims: [{ ...ZIMS[0], index_status: status,
+        index_progress: status === 'indexing' ? 0.5 : 1 }] };
+    } },
+    { path: '/downloads', body: { downloads: [] } },
+  ]);
+  const { window, doc, timers, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  // jsdom reports `document.hidden = true` (visibilityState "prerender") —
+  // force visibility so the tick's visibility check doesn't mask the
+  // poll-suppression behavior under test.
+  Object.defineProperty(doc, 'hidden', { value: false, configurable: true });
+
+  await window.loadLibrary(); // a ZIM is `indexing` → the 5 s poll starts
+  assert.equal(timers.intervals.filter((ms) => ms === 5000).length, 1,
+    'the 5 s index poll is active');
+  const baseline = listCalls;
+
+  window.idleLibraryRefresh();
+  await tick();
+  assert.equal(listCalls, baseline,
+    'the idle tick must not re-fetch /list while the index poll runs');
+
+  // Nothing indexing anymore → the index poll stops, the idle tick resumes.
+  status = 'ready';
+  await window.loadLibrary();
+  assert.ok(timers.cleared.length >= 1, 'the index poll was cleared');
+  const baseline2 = listCalls;
+  window.idleLibraryRefresh();
+  await tick();
+  assert.equal(listCalls, baseline2 + 1,
+    'the idle refresh resumes once the index poll ends');
+});
+
 // ── Per-ZIM embed toggle (delegated change event on #zims) ──────────────
 
 test('embed toggle: change → PUT /settings/zim/<name> + success toast', async (t) => {
@@ -383,76 +766,6 @@ test('embed toggle: API failure → error toast + checkbox reverted', async (t) 
   assert.equal(cb.checked, true, 'checkbox reverted');
   assert.equal(doc.getElementById('toast').textContent, 'Save failed: denied');
   assert.ok(doc.getElementById('toast').className.includes('err'));
-});
-
-// ── Per-ZIM category editing (delegated input event, 800ms debounce) ────
-
-test('saveCategory: unchanged value → no request', async (t) => {
-  const { fetchStub, calls } = routingFetch(libraryRoutes());
-  const { window, doc, timers, close } = loadIndex({ fetch: fetchStub });
-  t.after(close);
-  await window.loadLibrary();
-  const input = doc.querySelector('[data-cat="wiki_en"]');
-  input.dispatchEvent(new window.Event('input', { bubbles: true }));
-  await timers.flush(1000);
-  assert.equal(calls.filter((c) => c.url.startsWith('/settings/zim/')).length, 0);
-});
-
-test('saveCategory: changed value → PUT {category}, flash saved marker', async (t) => {
-  const { fetchStub, calls } = routingFetch([
-    ...libraryRoutes(),
-    { path: '/settings/zim/wiki_en', body: {} },
-  ]);
-  const { window, doc, timers, close } = loadIndex({ fetch: fetchStub });
-  t.after(close);
-  await window.loadLibrary();
-  // The rendered "saved ✓" marker (data-catmsg) is what saveCategory flashes.
-  const msg = doc.querySelector('[data-catmsg="wiki_en"]');
-  const input = doc.querySelector('[data-cat="wiki_en"]');
-  input.value = 'Reference ';
-  input.dispatchEvent(new window.Event('input', { bubbles: true }));
-  // Debounced at 800ms: not fired at 100ms, fired at 1000ms.
-  await timers.flush(100);
-  assert.equal(
-    calls.filter((c) => c.url.startsWith('/settings/zim/')).length, 0, 'still debounced',
-  );
-  await timers.flush(1000);
-  const put = calls.find((c) => c.url === '/settings/zim/wiki_en');
-  assert.deepEqual(JSON.parse(put.opts.body), { category: 'Reference' }, 'trimmed');
-  assert.equal(msg.style.opacity, '1', 'saved marker flashed');
-  await timers.flush(2000);
-  assert.equal(msg.style.opacity, '0', 'marker faded');
-});
-
-test('saveCategory: cleared value → PUT {category: null}', async (t) => {
-  const { fetchStub, calls } = routingFetch([
-    ...libraryRoutes(),
-    { path: '/settings/zim/wiki_en', body: {} },
-  ]);
-  const { window, doc, timers, close } = loadIndex({ fetch: fetchStub });
-  t.after(close);
-  await window.loadLibrary();
-  const input = doc.querySelector('[data-cat="wiki_en"]');
-  input.value = '  ';
-  input.dispatchEvent(new window.Event('input', { bubbles: true }));
-  await timers.flush(1000);
-  const put = calls.find((c) => c.url === '/settings/zim/wiki_en');
-  assert.deepEqual(JSON.parse(put.opts.body), { category: null });
-});
-
-test('saveCategory: API failure → error toast, no crash', async (t) => {
-  const { fetchStub } = routingFetch([
-    ...libraryRoutes(),
-    { path: '/settings/zim/wiki_en', body: () => { throw new Error('locked'); } },
-  ]);
-  const { window, doc, timers, close } = loadIndex({ fetch: fetchStub });
-  t.after(close);
-  await window.loadLibrary();
-  const input = doc.querySelector('[data-cat="wiki_en"]');
-  input.value = 'Nope';
-  input.dispatchEvent(new window.Event('input', { bubbles: true }));
-  await timers.flush(1000);
-  assert.equal(doc.getElementById('toast').textContent, 'Category save failed: locked');
 });
 
 // ── Downloads: loadDownloads / renderDownloads / polling ────────────────

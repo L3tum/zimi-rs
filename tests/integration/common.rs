@@ -224,20 +224,39 @@ pub async fn insert_download(
 /// infrastructure fields are always fresh defaults (the invalidation
 /// listener is `None` — serve-only; the DB-gated tests in `db::notify`
 /// exercise it directly) — this is the single spelling of that
-/// boilerplate in the test suite.
+/// boilerplate in the test suite. The default test shape: the dedicated
+/// background pool is the same pool as the foreground one (background
+/// work runs against the live test pool).
 pub fn assemble_state(
     db: Pool,
     settings: SettingsCache,
     zims: Arc<ZimManager>,
     search: SearchEngine,
 ) -> AppState {
+    // Call arguments evaluate left-to-right, so the clone precedes the
+    // move (the two pools are identical anyway — a `PgPool` clone is an
+    // `Arc` share of the same pool).
+    assemble_state_with_bg(db.clone(), db, settings, zims, search)
+}
+
+/// Like [`assemble_state`] but with an explicit background pool (the
+/// production shape: `db_bg` is the 4-slot capped pool, see
+/// `db::pool::BG_POOL_MAX_CONNECTIONS`).
+pub fn assemble_state_with_bg(
+    db: Pool,
+    db_bg: Pool,
+    settings: SettingsCache,
+    zims: Arc<ZimManager>,
+    search: SearchEngine,
+) -> AppState {
     AppState {
         // Tests never enable a read replica (`None` → primary pool is the
-        // read path); the dedicated background pool is the same pool as the
-        // foreground one (background work runs against the live test pool).
+        // read path).
         db_read: None,
-        db_bg: db.clone(),
+        db_bg,
         db,
+        // Same resolution as `pool_or_skip` (2026-12 review High 1).
+        database_url: std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_URL.into()),
         settings,
         zims,
         search,

@@ -25,6 +25,7 @@ const DL_POLL_INTERVAL_MS = 5000;
 let entries = [];
 let fetchedAt = '';        // feed fetch timestamp (server, RFC3339)
 let activeUrls = new Set(); // URLs with a queued/downloading download
+let activeNames = new Set(); // ZIM names with a queued/downloading download
 let selfRows = new Map(); // url -> download-row id (rows this page enqueued)
 let shown = 0;             // rows rendered so far (chunk cursor)
 let dlPoll = null;
@@ -37,7 +38,9 @@ const availEl = document.getElementById('availFilter');
 
 function stateOf(e) {
   if (e.downloaded) return 'downloaded';
-  if (activeUrls.has(e.download_url)) return 'queued';
+  if (activeUrls.has(e.download_url)
+    || activeNames.has(String(e.name || '').toLowerCase()))
+    return 'queued';
   return 'available';
 }
 
@@ -204,6 +207,21 @@ async function pollDownloads() {
         && (d.status === 'queued' || d.status === 'downloading'))
       .map(d => d.url),
   );
+  // Name-based queued state: for `.meta4` metalink entries the queue row's
+  // URL is the RESOLVED mirror URL, not the entry's `.meta4` acquisition
+  // URL — so URL matching alone misses those rows; the row's `name` (the
+  // ZIM stem) matches the entry's `name` instead. Row names carry the
+  // entry's `.zim` suffix for plain direct downloads, so strip it to
+  // reach the stem convention the catalog entries use (same lowercase
+  // convention as the `downloaded` flags above). Open-mode rows have
+  // `name` = "[redacted]" (SEC-L1b) — the sentinel never matches an entry.
+  const nextNames = new Set(
+    rows
+      .filter(d => (d.status === 'queued' || d.status === 'downloading'))
+      .map(d => String(d.name || '')
+        .toLowerCase()
+        .replace(/\.zim$/, '')),
+  );
   // WHY id-based correlation: in open mode every row's url is the
   // "[redacted]" sentinel (SEC-L1), so URL-based correlation is
   // impossible — but row id + status are never redacted, so rows this
@@ -218,15 +236,19 @@ async function pollDownloads() {
       selfRows.delete(url); // aged out of the queue window or terminal
   }
   const wasActive = activeUrls.size > 0;
-  // Skip the full-table re-render when the active-URL set is unchanged
-  // (size + membership): the table shows per-row state only, so an
-  // unchanged queue would be a zero-visible-change swap. The drain
+  // Skip the full-table re-render when the active set (URLs AND names) is
+  // unchanged (size + membership): the table shows per-row state only, so
+  // an unchanged queue would be a zero-visible-change swap. The drain
   // transition still renders here, and refreshDownloadedFlags() renders
   // again itself when the flags flip.
-  let changed = next.size !== activeUrls.size;
+  let changed = next.size !== activeUrls.size
+    || nextNames.size !== activeNames.size;
   if (!changed)
     for (const u of next) if (!activeUrls.has(u)) { changed = true; break; }
+  if (!changed)
+    for (const n of nextNames) if (!activeNames.has(n)) { changed = true; break; }
   activeUrls = next;
+  activeNames = nextNames;
   if (changed) render();
   if (next.size && !dlPoll)
     dlPoll = setInterval(pollDownloads, DL_POLL_INTERVAL_MS);

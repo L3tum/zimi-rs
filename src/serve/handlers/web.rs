@@ -56,15 +56,7 @@ pub const RAW_CONTENT_CSP: &str =
 /// set (not just the `text/html` prefix) closes the
 /// `application/xhtml+xml` / `image/svg+xml` sandbox bypass (SEC-M1).
 ///
-/// Deliberately not in the set: the XSLT types (`application/xslt+xml`,
-/// `text/xsl`). A directly-navigated XSL document can execute
-/// `xsl:script` in engines that process XSL, whether the sandbox CSP's
-/// `script-src 'none'` reaches `xsl:script` is engine-dependent, and
-/// `X-Frame-Options` (a framing control) cannot contain top-frame
-/// execution at all — so no header combination closes this the way the
-/// Closed by the `content_type_for` script-MIME rewrite.
-///
-/// Also deliberately not in this set: the XSLT types (`application/xslt+xml`,
+/// Deliberately not in this set: the XSLT types (`application/xslt+xml`,
 /// `text/xsl`) — they are covered by the *other* control instead: the ZIM
 /// content rewrite serves script-executing MIMEs, XSLT included (F4, 2026-10
 /// review), as `text/plain`, so a directly-navigated XSL document never
@@ -97,6 +89,11 @@ pub fn raw_content_security_headers(content_type: &str) -> Vec<(header::HeaderNa
 /// with `Cache-Control: public, max-age=31536000, immutable`, so stamping
 /// them with the crate version busts stale browser caches across deploys: a
 /// new version is a new URL, and per URL the content is immutable.
+///
+/// **Release rule:** bump `version` in `Cargo.toml` on every release that
+/// changes anything in `web/` — this stamp is the only cache-buster, so a
+/// deploy that ships new JS/CSS under an unchanged version serves the stale
+/// immutable-cached assets to every returning browser.
 const ASSET_STAMP: &str = concat!("?v=", env!("CARGO_PKG_VERSION"));
 
 /// Rewrite the known embedded asset URLs in a page to carry [`ASSET_STAMP`]

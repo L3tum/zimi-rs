@@ -63,6 +63,7 @@ use axum::{
 };
 use utoipa::ToSchema;
 
+use crate::db;
 use crate::error::{Error, Result};
 use crate::serve::openapi::ErrorResponse;
 use crate::state::AppState;
@@ -122,6 +123,45 @@ fn map_entries(
         .collect()
 }
 
+/// Feed acquisition shared by `GET /catalog` and `POST /catalog/match`
+/// (dedup, 2026-12 cleanup wave) — the previously duplicated sequence:
+/// the SSRF guard on the configured URL (user-influenced — validated on
+/// every request; the URL is security-sensitive topology, so the
+/// rejection detail goes to the log and the client gets a generic
+/// message, mirroring the SEC-L2 upstream-text policy in `downloads.rs`),
+/// then the shared feed cache — [`crate::torrent::opds::FeedCache::fresh`]
+/// is the single staleness-predicate site, and a `torrent.opds_url`
+/// change is a miss by construction (the key IS the URL itself). On a
+/// miss the feed is fetched, reduced to cache entries, and stored under
+/// the URL key. Returns the entries (an `Arc` shared with the cache —
+/// `fresh()` is an O(1) `Arc::clone`, Perf P4) and when the served
+/// entries were fetched.
+async fn fetch_feed_entries(
+    state: &AppState,
+    url: &str,
+    allow_private_networks: bool,
+) -> Result<(
+    std::sync::Arc<Vec<CachedCatalogEntry>>,
+    chrono::DateTime<chrono::Utc>,
+)> {
+    if let Err(e) = crate::netguard::validate_download_url(url, allow_private_networks) {
+        tracing::warn!("catalog URL rejected by the SSRF guard: {e}");
+        return Err(Error::InvalidInput(
+            "catalog URL rejected by the SSRF guard".into(),
+        ));
+    }
+    match state.feed_cache.fresh(url) {
+        Some((entries, fetched_at)) => Ok((entries, fetched_at)),
+        None => {
+            let feed = crate::torrent::opds::fetch_catalog(&state.settings, url).await?;
+            let entries = std::sync::Arc::new(opds::cache_entries_from_feed(&feed));
+            let fetched_at = chrono::Utc::now();
+            state.feed_cache.store(url, entries.clone());
+            Ok((entries, fetched_at))
+        }
+    }
+}
+
 /// `GET /catalog` — the configured OPDS (Kiwix) feed, annotated with
 /// `downloaded` flags against the local ZIM library.
 ///
@@ -132,15 +172,14 @@ fn map_entries(
     get,
     path = "/catalog",
     responses(
-        (status = 200, description = "Catalog entries (Cache-Control: max-age=60)", body = CatalogResponse),
+        (status = 200, description = "Catalog entries (Cache-Control: \
+         max-age=60)", body = CatalogResponse),
         (status = 400, description = "Catalog URL rejected by the SSRF guard \
         (detail logged, not returned)", body = ErrorResponse),
-        (status = 500, description = "Feed fetch failed (DNS resolution; \
-        detail redacted)", body = ErrorResponse),
         (status = 502, description = "Feed fetch failed, or the upstream feed \
-        returned a non-2xx status (connect/TLS/timeout, upstream error \
-        status, or response over the 10 MiB byte budget; detail redacted \
-        — SEC-L2)", body = ErrorResponse)
+        returned a non-2xx status (DNS resolution, connect/TLS/timeout, \
+        upstream error status, or response over the 10 MiB byte budget; \
+        detail redacted — SEC-L2)", body = ErrorResponse)
     )
 )]
 pub async fn catalog_list(
@@ -171,33 +210,11 @@ pub async fn catalog_list(
         ));
     }
 
-    // SSRF guard: the configured URL is user-influenced — validated on
-    // every request (the value is re-read live from settings). The URL is
-    // security-sensitive topology (LAN mirror hostnames): log the
-    // rejection detail, give the client a generic message (SEC-L2-style).
-    if let Err(e) = crate::netguard::validate_download_url(&p.opds_url, p.allow_private_networks) {
-        tracing::warn!("catalog URL rejected by the SSRF guard: {e}");
-        return Err(Error::InvalidInput(
-            "catalog URL rejected by the SSRF guard".into(),
-        ));
-    }
-
-    // Cache lookup (URL key + TTL) via the shared feed cache — the
-    // single staleness-predicate site (`FeedCache::fresh`). A
-    // `torrent.opds_url` change is a miss by construction (the key IS
-    // the URL itself).
-    let (entries, fetched_at) = match state.feed_cache.fresh(&p.opds_url) {
-        Some((entries, fetched_at)) => {
-            (entries, fetched_at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        }
-        None => {
-            let feed = crate::torrent::opds::fetch_catalog(&state.settings, &p.opds_url).await?;
-            let entries = opds::cache_entries_from_feed(&feed);
-            let fetched_at = chrono::Utc::now();
-            state.feed_cache.store(&p.opds_url, entries.clone());
-            (entries, fetched_at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        }
-    };
+    // SSRF guard + shared feed cache (URL key + TTL) — the shared
+    // feed-acquisition path (see `fetch_feed_entries`).
+    let (entries, fetched_at) =
+        fetch_feed_entries(&state, &p.opds_url, p.allow_private_networks).await?;
+    let fetched_at = fetched_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
     // `downloaded` flag: always computed against the LIVE local library
     // (never cached) — case-insensitive (see `map_entries`).
@@ -219,6 +236,142 @@ pub async fn catalog_list(
     ))
 }
 
+/// `POST /catalog/match` response: which local unindexed rows were updated
+/// from the feed, plus the candidate/feed counts so the operator sees the
+/// shape of the match.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct CatalogMatchResponse {
+    /// Names of the local unindexed rows updated from the feed (library
+    /// order).
+    pub matched: Vec<String>,
+    /// How many local ZIM rows have `index_status` `'pending'` or
+    /// `'error'` (the candidate set the match ran over).
+    pub unindexed: i64,
+    /// How many feed entries were examined.
+    pub feed_entries: usize,
+}
+
+/// `POST /catalog/match` — match unindexed local ZIMs against the catalog
+/// feed and apply their metadata (admin-gated mutation).
+///
+/// Enriches `pending` / `error` rows (manually placed ZIMs registered as
+/// stubs) with the feed's title / description / language / publisher /
+/// author / date so the Library page is useful BEFORE indexing runs.
+/// Indexed rows are never touched — archive-derived metadata is
+/// authoritative once indexed (see
+/// [`crate::torrent::opds::match_local_to_catalog`]).
+///
+/// The feed is read through the SAME shared cache as `GET /catalog` (one
+/// fetch serves both), and the configured URL passes the same SSRF guard
+/// on every request.
+#[utoipa::path(
+    post,
+    path = "/catalog/match",
+    responses(
+        (status = 200, description = "Catalog metadata applied to unindexed \
+         local rows", body = CatalogMatchResponse),
+        (status = 400, description = "No catalog URL configured, or the \
+         configured URL was rejected by the SSRF guard (detail logged, not \
+         returned)", body = ErrorResponse),
+        (status = 502, description = "Feed fetch failed, or the upstream \
+         feed returned a non-2xx status (detail redacted — SEC-L2)", body = ErrorResponse),
+        (status = 503, description = "Database unavailable (pool checkout \
+         timeout)", body = ErrorResponse)
+    ),
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+pub async fn catalog_match(State(state): State<AppState>) -> Result<Json<CatalogMatchResponse>> {
+    let p = state.settings.poller_params_snapshot();
+
+    // Unconfigured feed → a 400 telling the operator where to fix it
+    // (unlike `GET /catalog`, which serves a not-configured state — this
+    // endpoint cannot do its job without a feed).
+    if p.opds_url.is_empty() {
+        return Err(Error::InvalidInput(
+            "no catalog URL configured (set torrent.opds_url in Settings)".into(),
+        ));
+    }
+
+    // SSRF guard + shared feed cache — the same shared path as
+    // `catalog_list` (see `fetch_feed_entries`).
+    let (entries, _fetched_at) =
+        fetch_feed_entries(&state, &p.opds_url, p.allow_private_networks).await?;
+
+    // Local candidate rows: name + index_status for the live library.
+    let local: Vec<opds::LocalZimRow> = state
+        .zims
+        .list()
+        .into_iter()
+        .map(|m| opds::LocalZimRow {
+            name: m.name,
+            index_status: m.index_status,
+        })
+        .collect();
+    let unindexed = local
+        .iter()
+        .filter(|r| r.index_status == "pending" || r.index_status == "error")
+        .count() as i64;
+
+    // Pure match → one UPDATE per matched row. The SQL lives in
+    // `db::zims::apply_catalog_metadata` (the presentation layer must not
+    // own SQL text — `make boundary-lint`); its WHERE predicate re-guards
+    // eligibility server-side: a row that was indexed between the read
+    // and the write simply does not match.
+    let updates = opds::match_local_to_catalog(&entries, &local);
+    let mut matched: Vec<String> = Vec::with_capacity(updates.len());
+    for u in &updates {
+        // Present-only via COALESCE inside the named helper: a `None`
+        // field binds NULL → the column is left at its current value.
+        let applied = db::zims::apply_catalog_metadata(
+            &state.db,
+            &u.name,
+            u.display_title.as_deref(),
+            u.description.as_deref(),
+            u.language.as_deref(),
+            u.publisher.as_deref(),
+            u.creator.as_deref(),
+            u.date.as_deref(),
+        )
+        .await?;
+        if !applied {
+            // The row flipped out of ('pending','error') between the read
+            // and the write (indexed concurrently) — nothing was applied.
+            tracing::debug!("catalog match: no row for '{}' (status changed?)", u.name);
+        } else {
+            matched.push(u.name.clone());
+        }
+    }
+    if !matched.is_empty() {
+        tracing::info!(
+            "POST /catalog/match: updated {} of {} unindexed row(s) from a feed of {feed} entries",
+            matched.len(),
+            unindexed,
+            feed = entries.len()
+        );
+        // F2: the UPDATEs above landed on the DB rows only. Refresh the
+        // in-memory library for the rows the update actually applied to, so
+        // `/list` shows the feed-enriched metadata immediately (a pure
+        // metadata update changes no files, so `resync`'s (mtime, size)
+        // early-out would never pick it up — only a process restart would).
+        if let Err(e) = state.zims.refresh_from_db(&state.db, &matched).await {
+            tracing::warn!("POST /catalog/match: in-memory refresh failed: {e}");
+        }
+        // H2 (2026-12 themed review): fire the catalog channel for the
+        // applied writes — peers converge via their listener (resync +
+        // `refresh_from_db`). One NOTIFY for the whole batch, not one per
+        // matched row.
+        state.zims.fire_catalog_invalidation().await;
+    }
+
+    Ok(Json(CatalogMatchResponse {
+        matched,
+        unindexed,
+        feed_entries: entries.len(),
+    }))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -228,9 +381,8 @@ mod tests {
         CachedCatalogEntry {
             name: name.to_string(),
             title: Some("Title".into()),
-            updated: None,
             download_url: downloaded_url.to_string(),
-            digest: None,
+            ..Default::default()
         }
     }
 

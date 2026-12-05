@@ -257,6 +257,7 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
             config.torrent_url.clone(),
             config.torrent_user.clone(),
             config.torrent_pass.clone(),
+            config.database_url.clone(),
         )
         .run(),
     );
@@ -474,7 +475,7 @@ async fn cmd_index(config: Config, zim: Option<String>, all: bool) -> anyhow::Re
 
     let target = if all { None } else { zim.as_deref() };
 
-    index::index_zims(&state.zims, &state.db, target).await?;
+    index::index_zims(&state.zims, &state.db, target, &config.database_url, None).await?;
     Ok(())
 }
 
