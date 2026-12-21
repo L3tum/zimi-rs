@@ -28,6 +28,13 @@
 .result mark { background: #3d2e00; color: #d29922; border-radius: 2px; padding: 0 2px; }
 .stats { font-size: 12px; color: var(--muted); margin-bottom: 12px; min-height: 16px; }
 .state { color: var(--muted); font-size: 14px; padding: 32px 0; text-align: center; display: none; }
+.filters button { padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border);
+  background: var(--card); color: var(--fg); font-size: 13px; cursor: pointer; }
+.filters button:hover { border-color: var(--accent); }
+.more-wrap { text-align: center; margin: 14px 0; }
+.more-wrap button { padding: 6px 18px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--card); color: var(--fg); font-size: 13px; cursor: pointer; }
+.more-wrap button:hover { border-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -36,11 +43,12 @@
   <a href="/">Library</a>
   <a href="/search.html" class="active">Search</a>
   <a href="/catalog.html">Catalog</a>
+  <a href="/activity.html">Activity</a>
   <a href="/settings.html">Settings</a>
 </nav>
 <div class="container">
   <div class="search-box">
-    <input type="text" id="q" placeholder="Search across all ZIMs…" autocomplete="off" autofocus>
+    <input type="text" id="q" aria-label="Search query" placeholder="Search across all ZIMs…" autocomplete="off" autofocus>
     <button id="go">Search</button>
     <div class="suggest-list" id="suggestions"></div>
   </div>
@@ -53,13 +61,18 @@
       <option value="trgm">Fuzzy / trigram</option>
       <option value="vector">Semantic (vector)</option>
     </select></div>
+    <button id="random" title="Open a random article (scoped to the selected ZIM)">Random article</button>
   </div>
   <div class="stats" id="stats"></div>
   <div class="state" id="loading">Searching…</div>
   <div class="state" id="error"></div>
   <div class="state" id="empty">No results. Try different terms or enable the fuzzy engine for approximate matches.</div>
   <div id="results"></div>
+  <div class="more-wrap" id="moreWrap" hidden>
+    <button id="moreBtn">Load more</button>
+  </div>
 </div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="/common.js"></script>
 <script src="/search.js"></script>
 </body>

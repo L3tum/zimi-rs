@@ -496,10 +496,12 @@ async fn catalog_match_updates_pending_rows_only() {
         std::sync::Arc::new(vec![mk_entry(pending_name), mk_entry(ready_name)]),
     );
 
-    let axum::response::Json(body) =
-        zimservice::serve::handlers::catalog_match(axum::extract::State(state))
-            .await
-            .expect("catalog_match succeeds on a live DB");
+    let axum::response::Json(body) = zimservice::serve::handlers::catalog_match(
+        axum::extract::State(state),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
+    )
+    .await
+    .expect("catalog_match succeeds on a live DB");
     assert_eq!(
         body.matched,
         vec![pending_name.to_string()],
@@ -802,6 +804,7 @@ async fn put_zim_settings_converges_in_memory() {
     let body = serde_json::json!({ "embed_enabled": false, "category": "review" });
     let axum::response::Json(resp) = zimservice::serve::handlers::put_zim_settings(
         axum::extract::State(state),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(name.to_string()),
         axum::extract::Json(body),
     )
@@ -898,10 +901,13 @@ async fn index_targeted_run_error_refreshes_memory() {
     let body_bytes = axum::body::Bytes::from(
         serde_json::to_vec(&serde_json::json!({ "names": [name] })).expect("serialize body"),
     );
-    let axum::response::Json(response) =
-        zimservice::serve::handlers::start_indexing(axum::extract::State(state), body_bytes)
-            .await
-            .expect("start_indexing succeeds");
+    let axum::response::Json(response) = zimservice::serve::handlers::start_indexing(
+        axum::extract::State(state),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
+        body_bytes,
+    )
+    .await
+    .expect("start_indexing succeeds");
     assert!(response.started, "the garbage ZIM's run was newly spawned");
     // `targets` is typed (`IndexTargets`) — assert on the wire value:
     // the enum serializes byte-identically to the previous
@@ -1020,10 +1026,13 @@ async fn index_targeted_run_success_refreshes_memory() {
     let body_bytes = axum::body::Bytes::from(
         serde_json::to_vec(&serde_json::json!({ "names": [name] })).expect("serialize body"),
     );
-    let axum::response::Json(response) =
-        zimservice::serve::handlers::start_indexing(axum::extract::State(state), body_bytes)
-            .await
-            .expect("start_indexing succeeds");
+    let axum::response::Json(response) = zimservice::serve::handlers::start_indexing(
+        axum::extract::State(state),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
+        body_bytes,
+    )
+    .await
+    .expect("start_indexing succeeds");
     assert!(response.started, "the good ZIM's run was newly spawned");
     assert_eq!(
         serde_json::to_value(&response.targets).expect("targets serializes"),
@@ -1214,6 +1223,7 @@ async fn index_bulk_run_on_bg_shaped_pool_completes() {
     // The bulk form: an EMPTY body spawns the all-ZIMs run.
     let axum::response::Json(response) = zimservice::serve::handlers::start_indexing(
         axum::extract::State(state),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::body::Bytes::new(),
     )
     .await

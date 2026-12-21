@@ -69,6 +69,19 @@ pub struct SettingsAuth {
     kdf: KdfGuard,
 }
 
+/// Outcome of a transparent hash upgrade's write attempt (see
+/// [`SettingsAuth::write_hash_upgrade`]).
+enum WriteOutcome {
+    /// The row still held the verified legacy value and was rewritten (or no
+    /// guard was expressible and the write simply ran).
+    Written,
+    /// The stored credential changed under us — a concurrent rotation — so
+    /// the write was skipped rather than overwrite it.
+    Stale,
+    /// The write failed (DB unreachable, etc.).
+    Failed,
+}
+
 /// Outcome of the shared token-verify fast path (see
 /// [`SettingsAuth::verify_fast_path`]): a fresh cached verdict, or the
 /// stored password to run the KDF against.
@@ -205,45 +218,111 @@ impl SettingsAuth {
     /// re-runs the 100k-iteration verify + UPDATE on every authenticated
     /// request. DB failure is logged and ignored — this is a convenience, not
     /// a correctness path.
-    pub async fn upgrade(&self, hashed: String) {
-        // Best-effort: a pool blip is folded into the query error (sqlx has
-        // no separate pool-get step), so both failure classes take the same
-        // warn path as before.
-        let val: serde_json::Value = serde_json::json!(hashed);
-        match raw::execute(
-            self.inner.pool(),
-            "UPDATE settings SET value = $1 WHERE key = $2",
-            |q| q.bind(&val).bind(KEY_ACCESS_ADMIN_PASSWORD),
-        )
-        .await
+    ///
+    /// `legacy` is the plaintext that was just verified — it guards the write
+    /// against a concurrent rotation (see `write_hash_upgrade`).
+    pub async fn upgrade(&self, legacy: &str, hashed: String) {
+        match self
+            .write_hash_upgrade(
+                KEY_ACCESS_ADMIN_PASSWORD,
+                legacy,
+                serde_json::json!(hashed.clone()),
+            )
+            .await
         {
-            Ok(_) => {
+            WriteOutcome::Written => {
                 tracing::info!("upgraded access.admin_password to a salted hash");
-                // Cross-process invalidation (LISTEN/NOTIFY): the UPDATE above
-                // is a single autocommit statement, so it is committed by the
-                // time this runs — fire the channel as a best-effort
-                // follow-up; a notification failure only degrades peers to
-                // the pre-LISTEN staleness bounds (next local resync /
-                // restart). See `crate::db::notify`.
-                if let Err(e) = raw::execute(
-                    self.inner.pool(),
-                    crate::db::notify::NOTIFY_SETTINGS_SQL,
-                    |q| q,
-                )
-                .await
-                {
-                    tracing::warn!("failed to fire settings invalidation notification: {e}");
-                }
+                self.notify_settings_changed().await;
             }
-            Err(e) => {
-                tracing::warn!("failed to persist upgraded admin password (cached anyway): {e}")
+            WriteOutcome::Stale => {
+                // The stored value changed while this KDF ran — someone
+                // rotated the password. Writing `hash(OLD)` would roll that
+                // back silently, so skip the write *and* the cache-set (a
+                // cached hash of a credential no longer stored would make
+                // the next verify disagree with the DB) and let the reload
+                // bring the current value in.
+                tracing::warn!(
+                    "skipped transparent admin_password upgrade: stored value changed concurrently"
+                );
+                self.inner.token_invalidate_all();
+                self.inner.bump_generation();
+                return;
             }
+            WriteOutcome::Failed => {}
         }
         // Cache the hash regardless of DB outcome so the upgrade is sticky.
         self.inner.admin_password_set(&hashed);
         // The stored password just changed — cached verifies are stale now.
         self.inner.token_invalidate_all();
         self.inner.bump_generation();
+    }
+
+    /// Persist a transparent hash upgrade, guarded against a concurrent
+    /// rotation of the same credential.
+    ///
+    /// The guard is `AND value = <the legacy plaintext just verified>`.
+    /// Without it, an `UPDATE` that lands after an operator rotated the
+    /// credential during the (deliberately slow) KDF wait writes
+    /// `hash(OLD_VALUE)` over the new one — a silent rollback of their
+    /// change, and the next request then hashes the *new* plaintext over it,
+    /// so the loss is not merely a lost write.
+    ///
+    /// The guard is only expressible while the stored form is plain JSON: an
+    /// at-rest-encrypted target stores randomized ciphertext, so no byte
+    /// comparison means "unchanged". Those writes stay unguarded (unchanged
+    /// behaviour) — rotation through `SettingsCache::update` is the path that
+    /// can collide here, and it invalidates these caches on success.
+    async fn write_hash_upgrade(
+        &self,
+        key: &str,
+        legacy: &str,
+        new_stored: serde_json::Value,
+    ) -> WriteOutcome {
+        let guarded = !self.inner.encrypts_at_rest(key);
+        let expected = serde_json::json!(legacy);
+        let res = if guarded {
+            raw::execute(
+                self.inner.pool(),
+                "UPDATE settings SET value = $1 WHERE key = $2 AND value = $3",
+                |q| q.bind(&new_stored).bind(key).bind(&expected),
+            )
+            .await
+        } else {
+            raw::execute(
+                self.inner.pool(),
+                "UPDATE settings SET value = $1 WHERE key = $2",
+                |q| q.bind(&new_stored).bind(key),
+            )
+            .await
+        };
+        match res {
+            // A guard that matched no row means the value moved under us.
+            Ok(rows) if guarded && rows == 0 => WriteOutcome::Stale,
+            Ok(_) => WriteOutcome::Written,
+            Err(e) => {
+                // A pool blip is folded into the query error (sqlx has no
+                // separate pool-get step), so both failure classes land here.
+                tracing::warn!("failed to persist upgraded {key} (cached anyway): {e}");
+                WriteOutcome::Failed
+            }
+        }
+    }
+
+    /// Cross-process invalidation (LISTEN/NOTIFY) after a settings write:
+    /// the `UPDATE` is a single autocommit statement, so it is committed by
+    /// the time this runs — fire the channel as a best-effort follow-up; a
+    /// notification failure only degrades peers to the pre-LISTEN staleness
+    /// bounds (next local resync / restart). See [`crate::db::notify`].
+    async fn notify_settings_changed(&self) {
+        if let Err(e) = raw::execute(
+            self.inner.pool(),
+            crate::db::notify::NOTIFY_SETTINGS_SQL,
+            |q| q,
+        )
+        .await
+        {
+            tracing::warn!("failed to fire settings invalidation notification: {e}");
+        }
     }
 
     /// Verify `presented` against the stored `access.read_only_token`, with
@@ -303,40 +382,35 @@ impl SettingsAuth {
     /// [`Self::upgrade`] for `access.read_only_token` (same DB-failure
     /// semantics: the cache update is authoritative for subsequent auth;
     /// both token caches are invalidated because a stored-value change
-    /// makes every cached verdict stale).
-    pub async fn upgrade_read_only(&self, hashed: String) {
+    /// makes every cached verdict stale). `legacy` guards the write (see
+    /// `write_hash_upgrade`).
+    pub async fn upgrade_read_only(&self, legacy: &str, hashed: String) {
         // SEC-L5: `access.read_only_token` is an at-rest-encrypted target
         // — persist the hash encrypted (the in-memory cache below holds
         // the plain hash either way; `stored_value_for` is a no-op without
-        // a KEK).
+        // a KEK, and without a KEK the guard in `write_hash_upgrade` can
+        // compare against the stored plaintext).
         let val = self
             .inner
             .stored_value_for(KEY_ACCESS_READ_ONLY_TOKEN, &serde_json::json!(hashed));
-        match raw::execute(
-            self.inner.pool(),
-            "UPDATE settings SET value = $1 WHERE key = $2",
-            |q| q.bind(&val).bind(KEY_ACCESS_READ_ONLY_TOKEN),
-        )
-        .await
+        match self
+            .write_hash_upgrade(KEY_ACCESS_READ_ONLY_TOKEN, legacy, val)
+            .await
         {
-            Ok(_) => {
+            WriteOutcome::Written => {
                 tracing::info!("upgraded access.read_only_token to a salted hash");
-                // Cross-process invalidation (LISTEN/NOTIFY): the UPDATE
-                // above is a single autocommit statement, so it is committed
-                // by the time this runs — best-effort, same as `upgrade`.
-                if let Err(e) = raw::execute(
-                    self.inner.pool(),
-                    crate::db::notify::NOTIFY_SETTINGS_SQL,
-                    |q| q,
-                )
-                .await
-                {
-                    tracing::warn!("failed to fire settings invalidation notification: {e}");
-                }
+                self.notify_settings_changed().await;
             }
-            Err(e) => {
-                tracing::warn!("failed to persist upgraded read-only token (cached anyway): {e}")
+            WriteOutcome::Stale => {
+                tracing::warn!(
+                    "skipped transparent read_only_token upgrade: stored value changed concurrently"
+                );
+                self.inner.token_invalidate_all();
+                self.inner.ro_token_invalidate_all();
+                self.inner.bump_generation();
+                return;
             }
+            WriteOutcome::Failed => {}
         }
         // Cache the hash regardless of DB outcome so the upgrade is sticky.
         self.inner.read_only_token_set(&hashed);

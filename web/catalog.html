@@ -46,6 +46,7 @@ table.cat tbody tr:hover { background: rgba(88,166,255,.04); }
   <a href="/">Library</a>
   <a href="/search.html">Search</a>
   <a href="/catalog.html" class="active">Catalog</a>
+  <a href="/activity.html">Activity</a>
   <a href="/settings.html">Settings</a>
 </nav>
 <div class="container">
@@ -79,7 +80,7 @@ table.cat tbody tr:hover { background: rgba(88,166,255,.04); }
     <code>https://opds.library.kiwix.org/v2/entries?count=5000</code>).
   </div>
 </div>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="/common.js"></script>
 <script src="/catalog.js"></script>
 </body>

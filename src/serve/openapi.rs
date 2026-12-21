@@ -51,7 +51,7 @@ impl utoipa::Modify for AddSecuritySchemes {
 #[openapi(
     info(
         title = "zimservice API",
-        version = env!("CARGO_PKG_VERSION"),
+        version = crate::version::version(),
         description = "Cross-ZIM search and serve platform: full-text, fuzzy and semantic \
                        search over ZIM archives, with download management and content serving."
     ),
@@ -81,6 +81,12 @@ impl utoipa::Modify for AddSecuritySchemes {
         crate::serve::handlers::create_collection,
         crate::serve::handlers::update_collection,
         crate::serve::handlers::delete_collection,
+        crate::serve::db_stats::get_db_stats,
+        crate::serve::handlers::audit::get_audit,
+        crate::serve::handlers::embedding_models,
+        crate::serve::handlers::embedding_test,
+        crate::serve::handlers::torrent_test,
+        crate::serve::handlers::opds_test,
     ),
     components(schemas(
         ErrorResponse,
@@ -123,6 +129,15 @@ impl utoipa::Modify for AddSecuritySchemes {
         crate::serve::handlers::OkResponse,
         crate::serve::handlers::OkIdResponse,
         crate::serve::handlers::CreatedIdResponse,
+        crate::db::audit_log::AuditPage,
+        crate::db::audit_log::AuditEntry,
+        crate::serve::db_stats::DbStatsResponse,
+        crate::db::stats::ArticleStats,
+        crate::serve::db_stats::ZimStatusCounts,
+        crate::serve::handlers::ProbeResponse,
+        crate::serve::handlers::EmbedProbeBody,
+        crate::serve::handlers::QbitProbeBody,
+        crate::serve::handlers::OpdsProbeBody,
     )),
     modifiers(&AddSecuritySchemes),
 )]
@@ -161,8 +176,8 @@ mod tests {
     #[test]
     fn openapi_paths_match_route_table() {
         // Two-sided pinning, side 1 (ARCH-4): the utoipa `paths(...)` macro
-        // (25 handler refs collapsing to 20 unique path keys) must stay in
-        // sync with the axum route table in `serve::build_router`. The
+        // must stay in sync with the axum route table in
+        // `serve::build_router`. The
         // routes intentionally absent from `paths(...)` are the web-UI
         // pages (/, /search.html, /settings.html, /catalog.html), the
         // static-asset routes (/style.css + the page scripts), and
@@ -191,6 +206,12 @@ mod tests {
             "/catalog",
             "/catalog/match",
             "/index",
+            "/db-stats",
+            "/audit",
+            "/settings/embedding/models",
+            "/settings/embedding/test",
+            "/settings/torrent/test",
+            "/settings/opds/test",
         ]
         .into_iter()
         .map(str::to_string)

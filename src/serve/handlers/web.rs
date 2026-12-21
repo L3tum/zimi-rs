@@ -1,4 +1,4 @@
-//! Embedded Web UI handlers: the three `include_str!` HTML pages plus the
+//! Embedded Web UI handlers: the five `include_str!` HTML pages plus the
 //! embedded JS files (`common.js` + one per page), each carrying the SEC L3
 //! security headers.
 use axum::http::header;
@@ -108,12 +108,13 @@ const ASSET_STAMP: &str = concat!("?v=", env!("CARGO_PKG_VERSION"));
 /// force-initialized at serve startup by [`prime_stamped_pages`]; this
 /// rewrite runs exactly once per page for the life of the process.
 fn stamp_assets(page: &str) -> String {
-    const ASSETS: [&str; 5] = [
+    const ASSETS: [&str; 6] = [
         "/common.js",
         "/index.js",
         "/search.js",
         "/settings.js",
         "/catalog.js",
+        "/activity.js",
     ];
     let mut out = page.to_string();
     let mut stamped = 0usize;
@@ -153,6 +154,7 @@ const INDEX_PAGE: &str = include_str!("../../../web/index.html");
 const SEARCH_PAGE: &str = include_str!("../../../web/search.html");
 const SETTINGS_PAGE: &str = include_str!("../../../web/settings.html");
 const CATALOG_PAGE: &str = include_str!("../../../web/catalog.html");
+const ACTIVITY_PAGE: &str = include_str!("../../../web/activity.html");
 
 /// Stamped body of the index page (see [`prime_stamped_pages`]).
 static INDEX_STAMPED: std::sync::LazyLock<String> =
@@ -170,6 +172,10 @@ static SETTINGS_STAMPED: std::sync::LazyLock<String> =
 static CATALOG_STAMPED: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| stamp_assets(CATALOG_PAGE));
 
+/// Stamped body of the activity page (see [`prime_stamped_pages`]).
+static ACTIVITY_STAMPED: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| stamp_assets(ACTIVITY_PAGE));
+
 /// Force-initialize the four stamped-page statics above (each a
 /// [`std::sync::LazyLock`] over [`stamp_assets`]). Called once at router
 /// build (serve startup) so a malformed asset page trips the `stamp_assets`
@@ -184,6 +190,7 @@ pub(crate) fn prime_stamped_pages() {
         &*SEARCH_STAMPED,
         &*SETTINGS_STAMPED,
         &*CATALOG_STAMPED,
+        &*ACTIVITY_STAMPED,
     );
 }
 
@@ -260,6 +267,14 @@ pub async fn web_catalog() -> Response {
     web_html_response(&CATALOG_STAMPED)
 }
 
+/// Serve the embedded web UI activity page (`web/activity.html`).
+///
+/// Body: the module-level `ACTIVITY_STAMPED` static (see
+/// `prime_stamped_pages` for the boot-time initialization rationale).
+pub async fn web_activity() -> Response {
+    web_html_response(&ACTIVITY_STAMPED)
+}
+
 /// Serve the embedded shared UI stylesheet (`web/style.css`). Mirrors the
 /// embedded JS files: SEC L3 security headers + immutable caching (the
 /// `?v=` stamp applied by `stamp_assets` to each page's `<link>` busts
@@ -313,6 +328,14 @@ pub async fn web_catalog_js() -> Response {
     web_asset_response(
         "application/javascript",
         include_str!("../../../web/catalog.js"),
+    )
+}
+
+/// Serve the embedded web UI activity script (`web/activity.js`).
+pub async fn web_activity_js() -> Response {
+    web_asset_response(
+        "application/javascript",
+        include_str!("../../../web/activity.js"),
     )
 }
 
@@ -520,6 +543,7 @@ mod tests {
             (include_str!("../../../web/search.html"), "/search.js"),
             (include_str!("../../../web/settings.html"), "/settings.js"),
             (include_str!("../../../web/catalog.html"), "/catalog.js"),
+            (include_str!("../../../web/activity.html"), "/activity.js"),
         ];
         for (page, page_js) in pages {
             assert!(

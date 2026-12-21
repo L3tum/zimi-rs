@@ -282,7 +282,10 @@ pub struct CatalogMatchResponse {
         ("bearer_auth" = [])
     )
 )]
-pub async fn catalog_match(State(state): State<AppState>) -> Result<Json<CatalogMatchResponse>> {
+pub async fn catalog_match(
+    State(state): State<AppState>,
+    meta: crate::serve::middleware::AuditMeta,
+) -> Result<Json<CatalogMatchResponse>> {
     let p = state.settings.poller_params_snapshot();
 
     // Unconfigured feed → a 400 telling the operator where to fix it
@@ -364,6 +367,19 @@ pub async fn catalog_match(State(state): State<AppState>) -> Result<Json<Catalog
         // matched row.
         state.zims.fire_catalog_invalidation().await;
     }
+    crate::audit::request(
+        &state,
+        &meta,
+        "catalog",
+        "catalog.matched",
+        None,
+        "ok",
+        Some(serde_json::json!({
+            "matched": matched.len(),
+            "unindexed": unindexed,
+            "feed_entries": entries.len(),
+        })),
+    );
 
     Ok(Json(CatalogMatchResponse {
         matched,

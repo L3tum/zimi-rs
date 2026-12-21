@@ -32,6 +32,7 @@
 //! legacy refusal, `migrations.rs`) run in temp DBs they drop — so it is safe
 //! to run against an existing dev database.
 
+mod audit;
 mod auth_tokens;
 mod common;
 mod constraints;

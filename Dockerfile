@@ -18,6 +18,12 @@ COPY Cargo.toml Cargo.lock .
 RUN mkdir -p src benches && touch src/lib.rs src/main.rs benches/search.rs benches/retrieval.rs
 RUN cargo fetch
 COPY . .
+# Release version stamp (see build.rs): CI passes the release tag here
+# (`--build-arg VERSION=v0.2.0`) so the published binary reports the tag in
+# /health / openapi / the CLI banner. Unset/empty → build.rs falls back to
+# the Cargo.toml version (the builder has no .git — see .dockerignore).
+ARG VERSION=
+ENV ZIMSERVICE_VERSION=$VERSION
 RUN cargo build --release --locked
 # Build-time glibc guard: the binary's max GLIBC requirement must fit the
 # bookworm runtime (2.36). Fails the build (with a clear message) instead of

@@ -229,10 +229,12 @@ bench-compare:
 	@DATABASE_URL="$$${DATABASE_URL:-$(DEV_DSN)}" $(CARGO) bench --bench retrieval -- --baseline week0
 	@DATABASE_URL="$$${DATABASE_URL:-$(DEV_DSN)}" $(CARGO) bench --bench search -- --baseline week0
 
-# JS syntax check for the embedded web UI (web/*.js — the pages carry no
+# JS syntax check for the embedded web UI (every web/*.js — the pages carry no
 # inline <script> blocks; the `pages_have_no_inline_scripts` Rust unit test
-# guards that). Also syntax-checks the embedded CSS: web/style.css plus
-# every page's inline <style> block. web/check-css.mjs parses with
+# guards that). Both halves take GLOBS on purpose: the old per-file lists are
+# how web/activity.js shipped unchecked behind a green gate. Also
+# syntax-checks the embedded CSS: web/style.css plus every page's inline
+# <style> block. web/check-css.mjs parses with
 # css-tree — the sanctioned CSS parser dependency (mirroring jsdom, the
 # sanctioned exception for web-test; it replaced the old hand-rolled
 # parser). Requires node; skips with a warning when node is absent. With
@@ -248,13 +250,13 @@ web-check:
 	    echo "web-check: node not found (strict mode)" >&2; exit 1; \
 	  fi; echo "web-check: node not found — skipping web syntax checks"; exit 0; \
 	else \
-	  node --check web/common.js web/index.js web/search.js web/settings.js web/catalog.js && \
+	  node --check web/*.js && \
 	  { if ! node -e "require('css-tree')" >/dev/null 2>&1; then \
 	    if [ "$${ZIMSERVICE_WEB_CHECK_STRICT:-0}" = "1" ]; then \
 	      echo "web-check: css-tree not installed (run: npm install; strict mode)" >&2; exit 1; \
 	    fi; echo "web-check: css-tree not installed (run: npm install) — skipping CSS check"; exit 0; \
 	  fi; } && \
-	  node web/check-css.mjs web/style.css web/index.html web/search.html web/settings.html web/catalog.html; \
+	  node web/check-css.mjs web/style.css web/*.html; \
 	fi
 
 # Behavioral unit tests for the web UI helpers + page scripts (node --test).
@@ -291,26 +293,25 @@ web-test:
 	  node --test tests/web/*.test.mjs; \
 	fi
 
-# Real lint (eslint) of the embedded web UI: web/common.js + the per-page
-# scripts (web/index.js, web/search.js, web/settings.js, web/catalog.js),
-# plus the web-UI test suite (tests/web/*.mjs). Requires `npm install` first (populates
+# Real lint (eslint) of the embedded web UI: every web/*.js (common.js + the
+# page scripts) — by GLOB, so page #7 cannot repeat web/activity.js shipping
+# unlinted — plus web/check-css.mjs (its own argument: it is a node CLI, not a
+# browser script) and the web-UI test suite (tests/web/*.mjs). Requires `npm install` first (populates
 # node_modules). Skips with a warning when eslint isn't installed; strict
 # mode (CI) fails instead.
 web-lint:
 	$(call WEB_WRAP,web-lint,yes,JS lint,\
-	./node_modules/.bin/eslint web/common.js web/index.js web/search.js web/settings.js web/catalog.js \
-	  web/check-css.mjs tests/web/*.mjs)
+	./node_modules/.bin/eslint web/*.js web/check-css.mjs tests/web/*.mjs)
 
 # eslint --fix for the embedded web UI (the JS half of `make fmt`): auto-fixes
-# fixable rules in web/common.js and the per-page scripts (index/search/
-# settings/catalog) — all real files, so fixes are written back. Same prerequisites/policy as web-lint: needs
+# fixable rules in every web/*.js plus web/check-css.mjs — all real files, so
+# fixes are written back. Same prerequisites/policy as web-lint: needs
 # node + `npm install` (node_modules); skips with a warning when eslint
 # isn't installed. Set ZIMSERVICE_WEB_CHECK_STRICT=1 to fail without
 # node/eslint.
 web-fmt:
 	$(call WEB_WRAP,web-fmt,yes,JS auto-fix,\
-	./node_modules/.bin/eslint --fix web/common.js web/index.js web/search.js web/settings.js web/catalog.js \
-	  web/check-css.mjs)
+	./node_modules/.bin/eslint --fix web/*.js web/check-css.mjs)
 
 # Full pre-merge check suite: type-check, format check, lint, rustdoc gate,
 # full test run, and the web UI checks (syntax, unit tests, eslint).

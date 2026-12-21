@@ -143,6 +143,7 @@ pub async fn get_settings(
 )]
 pub async fn put_settings(
     State(state): State<AppState>,
+    meta: crate::serve::middleware::AuditMeta,
     headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<SettingsUpdateResponse>, crate::error::Error> {
@@ -188,6 +189,45 @@ pub async fn put_settings(
     // key (and continues), so updates.len() - errors.len() is the exact
     // applied count.
     let count = updates.len().saturating_sub(errors.len());
+    // Audit: the requested key NAMES only (never their values — settings
+    // values are secret material; OWASP: no secrets in logs). Key names are
+    // already-validated config identifiers, so they are safe to record.
+    let mut changed_keys: Vec<&str> = updates.keys().map(String::as_str).collect();
+    changed_keys.sort_unstable();
+    // Honest outcome: this used to record `ok` even when every key was
+    // rejected, so an operator filtering the Activity trail on `error` never
+    // saw a rejected write attempt (the unauthenticated attempt on a
+    // security-sensitive key is the one they most want to see).
+    let status = if errors.is_empty() {
+        "ok"
+    } else if count == 0 {
+        "error"
+    } else {
+        "partial"
+    };
+    crate::audit::request(
+        &state,
+        &meta,
+        "settings",
+        "settings.updated",
+        // Requested keys — `detail.applied`/`rejected` say how many landed
+        // (`update` pushes exactly one error per rejected key).
+        Some(changed_keys.join(", ")),
+        status,
+        Some(serde_json::json!({
+            "applied": count,
+            "rejected": updates.len().saturating_sub(count),
+            "authenticated": authenticated,
+            // Reasons (key names + why), same strings the response returns.
+            // Capped and sanitized: a 200-key request must not turn one audit
+            // row into a payload.
+            "rejected_reasons": errors
+                .iter()
+                .take(5)
+                .map(|e| crate::audit::sanitize(e))
+                .collect::<Vec<_>>(),
+        })),
+    );
     Ok(Json(SettingsUpdateResponse {
         updated: count,
         errors: errors.into(),
@@ -240,6 +280,7 @@ pub async fn get_zim_settings(
 )]
 pub async fn put_zim_settings(
     State(state): State<AppState>,
+    meta: crate::serve::middleware::AuditMeta,
     AxumPath(name): AxumPath<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<PutZimSettingsResponse>, crate::error::Error> {
@@ -268,6 +309,20 @@ pub async fn put_zim_settings(
     {
         tracing::warn!("PUT /settings/zim/{name}: in-memory refresh failed: {e}");
     }
+    // Field names only (category / embed_enabled), never values.
+    let fields: Vec<&String> = body
+        .as_object()
+        .map(|o| o.keys().collect())
+        .unwrap_or_default();
+    crate::audit::request(
+        &state,
+        &meta,
+        "zim",
+        "zim.settings-updated",
+        Some(name.clone()),
+        "ok",
+        Some(serde_json::json!({ "fields": fields })),
+    );
     Ok(Json(PutZimSettingsResponse { ok: true, name }))
 }
 
@@ -363,6 +418,7 @@ pub async fn list_collections(
 )]
 pub async fn create_collection(
     State(state): State<AppState>,
+    meta: crate::serve::middleware::AuditMeta,
     Json(body): Json<CreateCollectionBody>,
 ) -> Result<(StatusCode, Json<CreatedIdResponse>), crate::error::Error> {
     let name = body.name.trim().to_string();
@@ -386,6 +442,15 @@ pub async fn create_collection(
     .await?
     {
         crate::db::collections::InsertOutcome::Inserted(id) => {
+            crate::audit::request(
+                &state,
+                &meta,
+                "collection",
+                "collection.created",
+                Some(name.clone()),
+                "ok",
+                Some(serde_json::json!({ "id": id, "members": zim_ids.len() })),
+            );
             Ok((StatusCode::CREATED, Json(CreatedIdResponse { id })))
         }
         crate::db::collections::InsertOutcome::Duplicate => Err(crate::error::Error::Conflict(
@@ -414,6 +479,7 @@ pub async fn create_collection(
 )]
 pub async fn update_collection(
     State(state): State<AppState>,
+    meta: crate::serve::middleware::AuditMeta,
     AxumPath(id): AxumPath<i32>,
     Json(body): Json<UpdateCollectionBody>,
 ) -> Result<Json<OkResponse>, crate::error::Error> {
@@ -452,7 +518,18 @@ pub async fn update_collection(
         is_favorite: body.is_favorite,
     };
     match crate::db::collections::update_collection(&state.db, id, &fields).await? {
-        crate::db::collections::UpdateOutcome::Updated => Ok(Json(OkResponse { ok: true })),
+        crate::db::collections::UpdateOutcome::Updated => {
+            crate::audit::request(
+                &state,
+                &meta,
+                "collection",
+                "collection.updated",
+                Some(id.to_string()),
+                "ok",
+                None,
+            );
+            Ok(Json(OkResponse { ok: true }))
+        }
         crate::db::collections::UpdateOutcome::NotFound => Err(crate::error::Error::NotFound(
             format!("collection {id} not found"),
         )),
@@ -476,10 +553,22 @@ pub async fn update_collection(
 )]
 pub async fn delete_collection(
     State(state): State<AppState>,
+    meta: crate::serve::middleware::AuditMeta,
     AxumPath(id): AxumPath<i32>,
 ) -> Result<Json<OkResponse>, crate::error::Error> {
     match crate::db::collections::delete_collection(&state.db, id).await? {
-        crate::db::collections::DeleteOutcome::Deleted => Ok(Json(OkResponse { ok: true })),
+        crate::db::collections::DeleteOutcome::Deleted => {
+            crate::audit::request(
+                &state,
+                &meta,
+                "collection",
+                "collection.deleted",
+                Some(id.to_string()),
+                "ok",
+                None,
+            );
+            Ok(Json(OkResponse { ok: true }))
+        }
         crate::db::collections::DeleteOutcome::NotFound => Err(crate::error::Error::NotFound(
             format!("collection {id} not found"),
         )),

@@ -315,8 +315,12 @@ test('catalog: footer line carries the entry count and feed fetch timestamp', as
   const footer = booted.doc.getElementById('catFooter');
   assert.equal(footer.hidden, false);
   assert.ok(footer.textContent.includes('2 entries'), 'entry count in the footer');
+  // The raw RFC 3339 stamp became a short local date (fmtDate) — compare
+  // against the same formatter the page uses so the test stays locale-true.
+  const want = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' })
+    .format(new Date('2026-01-01T00:00:00Z'));
   assert.ok(
-    footer.textContent.includes('fetched 2026-01-01T00:00:00Z'), 'fetch time in the footer',
+    footer.textContent.includes(`fetched ${want}`), `fetch date (medium) in the footer`,
   );
 });
 
@@ -362,10 +366,13 @@ test('catalog: configured but empty feed hides the table without a no-match mess
   t.after(() => booted.window.close());
   await tick();
   assert.equal(booted.doc.getElementById('catTable').hidden, true, 'empty feed → no table');
-  assert.equal(
-    booted.doc.getElementById('emptyBox').hidden, true,
-    'an empty feed is not a filter no-match — no misleading message',
-  );
+  // A configured-but-empty feed now says so (it used to render NOTHING,
+  // indistinguishable from a broken page) — but it is NOT the no-match
+  // filter message.
+  const empty = booted.doc.getElementById('emptyBox');
+  assert.equal(empty.hidden, false, 'empty feed gets a message');
+  assert.ok(empty.textContent.includes('feed is empty'), 'the feed-empty wording');
+  assert.ok(!empty.textContent.includes('match your filter'), 'not the no-match wording');
 });
 
 test('catalog: POST /downloads failure → error toast + Download button restored', async (t) => {
@@ -603,4 +610,18 @@ test('catalog: open mode — our row reaching a terminal status drops out', asyn
   const rowHtml = rowsOf(booted.doc)[0].innerHTML;
   assert.ok(!rowHtml.includes('badge-queued'), 'terminal row drops out of the active set');
   assert.ok(rowHtml.includes('badge-available'), 'entry back to Available');
+});
+
+// ── Humanized dates + empty-feed guidance (UI review P13) ───────────────
+
+test('catalog: updated column shows a short date with the raw stamp in the title', async (t) => {
+  const { handler } = catalogFetch();
+  const booted = bootPage('catalog.html', { fetchHandler: handler });
+  t.after(() => booted.window.close());
+  await tick();
+  const cell = booted.doc.querySelector('#catTable td.t-updated');
+  const want = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' })
+    .format(new Date('2024-07-01T00:00:00Z'));
+  assert.equal(cell.textContent, want, 'RFC 3339 stamp replaced by a readable date');
+  assert.equal(cell.getAttribute('title'), '2024-07-01T00:00:00Z', 'raw stamp in tooltip');
 });

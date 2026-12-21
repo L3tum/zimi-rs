@@ -186,6 +186,24 @@ impl DownloadPoller {
             "download {id} complete: 1 installed into {}",
             self.zims.zim_dir.display()
         );
+        // Audit the terminal success — the download side of the task story
+        // ("queued → … → complete"). The library side (`zim.added`) is
+        // recorded by the resync this install triggers.
+        crate::audit::record_on(
+            self.db.clone(),
+            crate::audit::AuditEvent::new(
+                "download",
+                "download.completed",
+                Some(id.to_string()),
+                "ok",
+                Some(serde_json::json!({
+                    "file": dst
+                        .file_name()
+                        .map(|f| crate::audit::sanitize(&f.to_string_lossy()))
+                        .unwrap_or_default(),
+                })),
+            ),
+        );
 
         // Content provenance (SEC): record the OBSERVED SHA-256 of the
         // installed file. The torrent's content identity is its BitTorrent

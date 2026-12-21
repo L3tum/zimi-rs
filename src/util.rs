@@ -1,5 +1,52 @@
-//! URL helpers (ARCH-7: moved out of `lib.rs`; re-exported at the crate root
-//! so `zimservice::redact_url` stays stable).
+//! Small pure text helpers with no domain dependencies (ARCH-7: moved out of
+//! `lib.rs`; the URL one is re-exported at the crate root so
+//! `zimservice::redact_url` stays stable).
+//!
+//! This is the neutral leaf for helpers that more than one layer needs, so
+//! the layers never have to reach *sideways or upward* for them: `sanitize`
+//! (logging layer, and the audit reader's filter values) and `escape_like`
+//! (the search SQL builder and the audit page query). Both are `pub`/`pub(crate)`
+//! here and re-exported at their historical paths.
+
+/// Longest sanitized value kept (a ZIM name, a download id, a key list —
+/// anything longer is truncated with an ellipsis; 512 chars is far past any
+/// real value and keeps rows small).
+const SANITIZE_MAX_CHARS: usize = 512;
+
+/// Strip control characters (CR/LF/NUL — the log-injection surface when the
+/// value is later mirrored to text logs or terminals) and clamp length.
+///
+/// Used for every field written to the audit log (and for the filter values
+/// read back out of it), so neither the DB rows, the mirrored `tracing`
+/// lines, nor the UI can be forged with embedded newlines.
+///
+/// ```
+/// assert_eq!(zimservice::sanitize("a\nb\r\u{0}c"), "abc");
+/// ```
+pub fn sanitize(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SANITIZE_MAX_CHARS)
+        .collect();
+    if s.chars().count() > SANITIZE_MAX_CHARS {
+        format!("{cleaned}…")
+    } else {
+        cleaned
+    }
+}
+
+/// Escape LIKE wildcards so a user-supplied query matches literally (pair
+/// with `ESCAPE '\'` in the SQL).
+///
+/// Table-tested in `crate::search` (`escape_like_table`, plus a
+/// round-trip/identity property test) — both `search::sql` and the audit
+/// page query go through this one implementation.
+pub(crate) fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
 
 /// Replace `user:pass@` in a URL's **authority** with `***@` so credentials
 /// never reach logs. Only the userinfo before the host is redacted — an `@` in
@@ -29,7 +76,31 @@ pub fn redact_url(url: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::redact_url;
+    use super::{escape_like, redact_url, sanitize, SANITIZE_MAX_CHARS};
+
+    #[test]
+    fn sanitize_strips_control_chars_and_clamps() {
+        assert_eq!(sanitize("a\nb\r\x00c"), "abc");
+        let long = "x".repeat(SANITIZE_MAX_CHARS + 50);
+        let s = sanitize(&long);
+        assert_eq!(
+            s.chars().count(),
+            SANITIZE_MAX_CHARS + 1,
+            "clamped + ellipsis"
+        );
+        assert!(s.ends_with('…'));
+        // Multi-byte input is clamped by CHARACTERS, not bytes (a slice at a
+        // non-boundary would panic).
+        let wide = "é".repeat(SANITIZE_MAX_CHARS + 10);
+        assert_eq!(sanitize(&wide).chars().count(), SANITIZE_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn escape_like_escapes_only_the_three_wildcards() {
+        assert_eq!(escape_like("a%b_c\\d"), "a\\%b\\_c\\\\d");
+        assert_eq!(escape_like("plain"), "plain");
+        assert_eq!(escape_like(""), "");
+    }
 
     #[test]
     fn redact_url_strips_userinfo() {

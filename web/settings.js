@@ -63,14 +63,22 @@ const FIELDS = {
 
   'torrent.enabled': {
     label: 'Enable qBittorrent',
-    desc: 'Manage ZIM downloads via the qBittorrent Web API',
+    desc: 'Manage ZIM downloads via the qBittorrent Web API. '
+      + 'Needs a reachable URL + working login below — use Test to verify.',
   },
   'torrent.url': {
     label: 'qBittorrent URL',
-    desc: 'Base URL of the Web UI, e.g. http://localhost:8080',
+    desc: 'Web API base URL, e.g. http://192.168.1.10:8080 (qBittorrent → '
+      + 'Options → Web UI). For a qB on another machine enable “Allow LAN”.',
+    probe: { path: '/settings/torrent/test', keys: ['torrent.url',
+      'torrent.username', 'torrent.password'], label: 'Test' },
   },
   'torrent.username':       { label: 'qBittorrent username' },
-  'torrent.password':       { label: 'qBittorrent password', type: 'password' },
+  'torrent.password': {
+    label: 'qBittorrent password', type: 'password',
+    desc: 'Stored server-side; never displayed back. Leave the dots alone to '
+      + 'keep it — type a new value only to replace it.',
+  },
   'torrent.save_path': {
     label: 'Save path',
     desc: 'Directory inside qBittorrent where ZIM torrents are stored',
@@ -95,7 +103,10 @@ const FIELDS = {
   },
   'torrent.opds_url': {
     label: 'OPDS catalog URL',
-    desc: 'Kiwix catalog polled for new ZIM versions',
+    desc: 'Kiwix catalog polled for new ZIM versions. Test fetches it and '
+      + 'reports the entry count.',
+    probe: { path: '/settings/opds/test', keys: ['torrent.opds_url'],
+      label: 'Test feed' },
   },
   'torrent.allow_private_networks': {
     label: 'Allow LAN qBittorrent',
@@ -110,21 +121,37 @@ const FIELDS = {
 
   'embedding.enabled': {
     label: 'Enable embeddings',
-    desc: 'Semantic (vector) search over article text',
+    desc: 'Semantic (vector) search. Needs: a reachable endpoint below, a '
+      + 'model whose output matches Vector dimension, and embedding turned '
+      + 'on per ZIM (Library cards). Search still works via keywords without '
+      + 'it.',
   },
   'embedding.endpoint': {
     label: 'Embeddings endpoint',
-    desc: 'OpenAI-compatible base URL, e.g. http://localhost:11434/v1 (Ollama)',
+    desc: 'OpenAI-compatible base URL (no /embeddings suffix): Ollama → '
+      + 'http://localhost:11434/v1 · OpenAI → https://api.openai.com/v1. '
+      + 'Test runs one probe embed and compares dimensions.',
+    probe: { path: '/settings/embedding/test', keys: ['embedding.endpoint',
+      'embedding.api_key', 'embedding.model'], label: 'Test' },
   },
   'embedding.api_key': {
     label: 'API key',
-    desc: 'Leave empty for local servers',
+    desc: 'Optional — leave empty for local servers (Ollama needs none). '
+      + 'OpenAI: a secret key starting with sk-. Stored server-side, never '
+      + 'shown back.',
     type: 'password',
   },
-  'embedding.model':            { label: 'Model' },
+  'embedding.model': {
+    label: 'Model',
+    desc: 'Must be an embedding model (returns vectors), not a chat model. '
+      + 'Load models lists what the endpoint serves.',
+    models: true,
+  },
   'embedding.dimension': {
     label: 'Vector dimension',
-    desc: 'Must match the model output size',
+    desc: 'Width the model outputs (nomic-embed-text: 768, bge-m3: 1024, '
+      + 'matryoshka-truncated: your cut). Test reports the model’s actual '
+      + 'width. Changing it re-embeds everything.',
     type: 'int',
   },
   'embedding.batch_size':       { label: 'Batch size', type: 'int' },
@@ -189,21 +216,40 @@ const CAT_NAMES = {
 let settings = {};   // raw server response: {cat: {key: {value, locked?, locked_by?}}}
 let originals = {};  // full key -> original value (for change detection + typing)
 
-async function load() {
-  settings = await apiJson('/settings');
+// Rebuild the change-detection index from the current `settings` map.
+function indexOriginals() {
   originals = {};
   for (const [cat, fields] of Object.entries(settings))
     for (const [key, info] of Object.entries(fields))
       originals[`${cat}.${key}`] = info.value;
+}
+
+async function load() {
+  settings = await apiJson('/settings');
+  indexOriginals();
   render();
 }
 
 function inputFor(fullKey, info) {
   const val = info.value;
   const locked = !!info.locked;
+  const redacted = !!info.redacted;
   const meta = FIELDS[fullKey] || {};
   const type = meta.type
     || (typeof val === 'number' ? (Number.isInteger(val) ? 'int' : 'float') : 'text');
+
+  // Topology the server hides from this (unauthenticated) view: show a
+  // disabled placeholder instead of the literal "[redacted]" — the value is
+  // stored server-side and the Test buttons work against it, so it neither
+  // needs to be visible to be used nor may be overwritten from here.
+  if (redacted) {
+    return `<input type="text" data-key="${esc(fullKey)}" disabled` +
+      ' placeholder="hidden — stored on the server"' +
+      ' title="The server hides endpoints from unauthenticated views. ' +
+      'Unlock with the admin password to reveal, or Test the connection ' +
+      'against the stored value.">'
+      + `<button class="show-pass" data-unlock="1">Unlock</button>`;
+  }
 
   if (typeof val === 'boolean') {
     const checked = val ? 'checked' : '';
@@ -221,11 +267,22 @@ function inputFor(fullKey, info) {
   if (type === 'password') {
     // A locked secret is set elsewhere (env); never echo its value into the DOM.
     const shown = locked ? '' : val;
-    const ph = locked ? ' placeholder="locked (set via env)"' : '';
+    const ph = locked ? ' placeholder="locked (set via env)"'
+      : ' placeholder="•••••• (unchanged — type to replace)"';
     const disabled = locked ? 'disabled' : '';
-    return `<input type="password" data-key="${esc(fullKey)}" value="${esc(shown)}"${ph}`
+    // The server answers secret keys with the `***` marker, never the real
+    // value: render an empty field meaning "keep the stored secret" (an
+    // empty password is treated as unchanged by currentValue()).
+    const v = shown === '***' ? '' : shown;
+    return `<input type="password" data-key="${esc(fullKey)}" value="${esc(v)}"${ph}`
       + ` ${disabled} autocomplete="new-password">`
       + `\n            <button class="show-pass" ${disabled}>show</button>`;
+  }
+  if (meta.models) {
+    // Free-text model name + a datalist populated by the Load models probe.
+    return `<input type="text" data-key="${esc(fullKey)}"` +
+      ` list="dl-${esc(fullKey)}" value="${esc(val)}" ${locked ? 'disabled' : ''}>`
+      + `<datalist id="dl-${esc(fullKey)}"></datalist>`;
   }
   const itype = type === 'int' || type === 'float' ? 'number' : 'text';
   const step = type === 'float' ? 'step="any"' : '';
@@ -248,18 +305,150 @@ function render() {
         const title = `Set via ${esc(info.locked_by || 'environment variable')}`;
         tags.push(`<span class="tag lock" title="${title}">🔒 ${esc(lockedBy)}</span>`);
       }
+      // Connection probes ride the field they test (the group's primary
+      // field carries `meta.probe`; see FIELDS).
+      const probeBtn = meta.probe
+        ? `<button class="show-pass" data-probe="${esc(meta.probe.path)}"` +
+          ` data-keys="${esc(meta.probe.keys.join(' '))}">` +
+          `${esc(meta.probe.label)}</button>`
+        : '';
+      const modelsBtn = meta.models
+        ? `<button class="show-pass" data-models="1">Load models</button>`
+        : '';
+      const controls = tags.join('') + inputFor(fullKey, info)
+        + probeBtn + modelsBtn;
       return `<div class="field" data-field="${esc(fullKey)}">
         <div>
           <div class="flabel">${esc(meta.label || key)}</div>
           ${meta.desc ? `<div class="desc">${meta.desc}</div>` : ''}
         </div>
-        <div class="fcontrol">${tags.join('')}${inputFor(fullKey, info)}</div>
+        <div class="fcontrol">${controls}</div>
       </div>`;
     }).join('');
     return `<div class="section"><h2>${esc(CAT_NAMES[cat] || cat)}</h2>${fields}</div>`;
   }).join('');
   bindChanges();
   updateSaveBtn();
+  maybeAutoLoadModels();
+}
+
+// ── Connection probes (Test / Load models buttons) ───────────────────
+// Full setting key → probe-body field name (see `EmbedProbeBody` et al. in
+// src/serve/handlers/connections.rs). Fields that are blank, locked, or
+// server-hidden are omitted from the body → the server falls back to the
+// *stored* value, so a hidden endpoint is still testable.
+const PROBE_BODY_FIELD = {
+  'embedding.endpoint': 'endpoint',
+  'embedding.api_key': 'api_key',
+  'embedding.model': 'model',
+  'torrent.url': 'url',
+  'torrent.username': 'username',
+  'torrent.password': 'password',
+  'torrent.opds_url': 'url',
+};
+
+// { fullKey: currentValueOrNull } for fields that should override the
+// stored settings in a probe body (skips disabled/blank fields).
+function probeBody(keys) {
+  const out = {};
+  for (const k of keys) {
+    const field = document.querySelector(`.field[data-field="${k}"] [data-key]`);
+    if (!field || field.disabled) continue;
+    const v = String(field.value ?? '').trim();
+    if (!v) continue;
+    const name = PROBE_BODY_FIELD[k];
+    if (name) out[name] = v;
+  }
+  return out;
+}
+
+async function runProbe(btn) {
+  const keys = (btn.dataset.keys || '').split(' ').filter(Boolean);
+  btn.disabled = true;
+  try {
+    const r = await apiJson(btn.dataset.probe, {
+      method: 'POST', body: JSON.stringify(probeBody(keys)),
+    });
+    if (!r.ok) throw new Error(r.error || 'connection failed');
+    if (r.dimension != null && r.expected_dimension != null) {
+      const match = r.dimension === r.expected_dimension;
+      toast(match
+        ? `Embedding OK — ${r.dimension}-dim vectors in ${r.latency_ms} ms`
+        : `Endpoint answers but the model returns ${r.dimension} dims while `
+          + `Vector dimension is ${r.expected_dimension} — set them equal`,
+        match);
+    } else if (r.version != null) {
+      toast(`qBittorrent ${r.version} — login OK (${r.latency_ms} ms)`);
+    } else if (r.entries != null) {
+      toast(`Feed OK — ${fmtNum(r.entries)} entries (${r.latency_ms} ms)`);
+    } else {
+      toast('Connection OK');
+    }
+  } catch (e) {
+    toast('Test failed: ' + e.message, false);
+  }
+  btn.disabled = false;
+}
+
+async function loadModels(btn, silent) {
+  btn.disabled = true;
+  try {
+    const r = await apiJson('/settings/embedding/models', {
+      method: 'POST',
+      body: JSON.stringify(probeBody(['embedding.endpoint', 'embedding.api_key'])),
+    });
+    if (!r.ok) throw new Error(r.error || 'probe failed');
+    const models = r.models || [];
+    const dl = document.getElementById('dl-embedding.model');
+    if (dl) {
+      dl.innerHTML = models.map(m => `<option value="${esc(m)}"></option>`).join('');
+    }
+    if (!silent || models.length) {
+      toast(models.length
+        ? `Endpoint serves ${models.length} model${models.length > 1 ? 's' : ''}: `
+          + `${models.slice(0, 3).join(', ')}${models.length > 3 ? ' …' : ''}`
+          + ' — pick one (or type it)'
+        : 'Endpoint answered but listed no models', models.length > 0);
+    }
+  } catch (e) {
+    if (!silent) toast('Load models failed: ' + e.message, false);
+  }
+  btn.disabled = false;
+}
+
+// "Load the models if the URL is given": on first render, when the endpoint
+// is visible and non-empty, fire the models probe once, quietly.
+let modelsAutoTried = false;
+function maybeAutoLoadModels() {
+  if (modelsAutoTried) return;
+  const info = (settings.embedding || {})['endpoint'];
+  if (!info || info.redacted || !String(info.value || '').trim()) return;
+  const btn = document.querySelector('[data-models]');
+  if (!btn) return;
+  modelsAutoTried = true;
+  loadModels(btn, true);
+}
+
+// Reveal hidden topology: store an admin token and reload (the server
+// reveals endpoint URLs only to authenticated reads; in open mode nothing
+// can reveal them — the Test buttons work against stored values anyway).
+function unlockTopology() {
+  const t = prompt('Enter the admin password to reveal endpoint URLs:');
+  if (!t) return;
+  sessionStorage.setItem('zimservice_token', t);
+  load()
+    .then(() => {
+      // GET /settings answers 200 either way — the honest verdict is
+      // whether the redaction actually lifted.
+      const stillHidden = Object.values(settings).some(
+        (cat) => Object.values(cat).some((info) => info.redacted),
+      );
+      toast(stillHidden
+        ? 'Endpoints still hidden — open mode always hides them, or the '
+          + 'password was wrong (Test still works against stored values)'
+        : 'Endpoints unlocked');
+    })
+    .catch(e => toast('Reload failed: ' + e.message, false));
 }
 
 function togglePass(btn) {
@@ -273,6 +462,11 @@ function currentValue(el) {
   if (el.type === 'checkbox') return el.checked;
   if (el.tagName === 'SELECT') return el.value;
   const orig = originals[el.dataset.key];
+  // Empty password field = "keep the stored secret" (the server never
+  // echoes secrets back, so the field renders empty by design).
+  if (el.type === 'password' && el.value === '' && typeof orig === 'string') {
+    return orig;
+  }
   if (typeof orig === 'number' || el.type === 'number') {
     const n = Number(el.value);
     return el.value.trim() === '' ? null : n;
@@ -305,7 +499,23 @@ function changedEntries() {
 }
 
 function updateSaveBtn() {
-  const n = Object.keys(changedEntries()).length;
+  const changed = changedEntries();
+  const n = Object.keys(changed).length;
+  // Field-level markers mirror the save bar: which fields are still
+  // pending, and they clear when a value is typed back to the original
+  // (the old code only ever ADDed .changed, so reverted fields stayed
+  // flagged until the next reload).
+  document.querySelectorAll('.field[data-field]').forEach(f => {
+    const isChg = Object.prototype.hasOwnProperty.call(changed, f.dataset.field);
+    f.classList.toggle('changed', isChg);
+    const chip = f.querySelector('.tag.chg');
+    if (isChg && !chip) {
+      f.querySelector('.fcontrol')
+        ?.insertAdjacentHTML('afterbegin', '<span class="tag chg">changed</span>');
+    } else if (!isChg && chip) {
+      chip.remove();
+    }
+  });
   const btn = document.getElementById('save');
   btn.disabled = n === 0 || btn.dataset.saving === '1';
   btn.textContent = n ? `Save ${n} change${n > 1 ? 's' : ''}` : 'Save';
@@ -326,6 +536,27 @@ async function saveAll() {
     if (body.errors && body.errors.length) {
       msg.className = 'msg error';
       msg.textContent = body.errors.join('\n');
+      // Reconcile immediately. The old code left the client believing it
+      // had set everything: the next Save re-sent keys the server had
+      // ALREADY accepted. Adopt the server's post-write map, then restore
+      // the rejected keys' typed values on top so they stay editable —
+      // only they remain flagged as pending.
+      const errKeys = body.errors.map(s => String(s).split(':')[0].trim());
+      const keep = {};
+      for (const k of errKeys) {
+        const el = document.querySelector(`.field[data-field="${k}"] [data-key]`);
+        if (el && !el.disabled) keep[k] = el.value;
+      }
+      if (body.settings) {
+        settings = body.settings;
+        indexOriginals();
+      }
+      render();
+      for (const [k, v] of Object.entries(keep)) {
+        const el = document.querySelector(`.field[data-field="${k}"] [data-key]`);
+        if (el) el.value = v; // differs from the new original → stays 'changed'
+      }
+      updateSaveBtn();
     } else {
       msg.className = 'msg success';
       msg.textContent = `Saved ${body.updated} setting${body.updated === 1 ? '' : 's'}.`;
@@ -341,10 +572,25 @@ async function saveAll() {
   }
 }
 
-// No inline handlers: the save button is static, the show/hide password
-// buttons are re-rendered by render(), so delegate.
+// Unsaved edits deserve a browser confirm: navigating away used to lose
+// them silently (the save bar sits below the fold on a long page).
+window.addEventListener('beforeunload', (e) => {
+  if (Object.keys(changedEntries()).length) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+// No inline handlers: the save button is static, the show/hide, probe,
+// model-list and unlock buttons are re-rendered by render(), so delegate.
 document.getElementById('save').addEventListener('click', saveAll);
 document.getElementById('sections').addEventListener('click', (e) => {
+  const unlock = e.target.closest('[data-unlock]');
+  if (unlock) { unlockTopology(); return; }
+  const probe = e.target.closest('[data-probe]');
+  if (probe) { runProbe(probe); return; }
+  const models = e.target.closest('[data-models]');
+  if (models) { loadModels(models, false); return; }
   const btn = e.target.closest('.show-pass');
   if (btn) togglePass(btn);
 });

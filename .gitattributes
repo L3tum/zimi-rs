@@ -1,0 +1,27 @@
+# Line-ending normalization.
+#
+# The repo's tracked content is 100% LF (verified: no tracked file contains a
+# CRLF), but a contributor with the common Windows `core.autocrlf=true` gets
+# `warning: in the working copy of 'x', LF will be replaced by CRLF the next
+# time Git touches it` on every add, and — worse — a real chance of committing
+# a whole-file CRLF rewrite mixed into a one-line change. Declaring the
+# contract here makes it repo-owned rather than per-machine, and the warnings
+# stop (they were the 2026-12 review's Low finding).
+#
+# `eol=lf` (rather than bare `text=auto`) so a CRLF checkout can never be the
+# source of that rewrite; the content here is text that must stay LF:
+# `include_str!`-embedded web assets, migrations applied verbatim, and
+# `#[rustfmt]`-checked Rust.
+* text=auto eol=lf
+
+# Binaries: no normalization, and keep them out of diff/text tooling entirely.
+*.zim binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.gz binary
+*.wasm binary

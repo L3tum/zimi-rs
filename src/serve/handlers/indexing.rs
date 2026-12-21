@@ -351,6 +351,7 @@ pub(crate) fn in_flight_reset() {
 )]
 pub async fn start_indexing(
     State(state): State<AppState>,
+    meta: crate::serve::middleware::AuditMeta,
     body: axum::body::Bytes,
 ) -> Result<Json<IndexStartedResponse>> {
     // The guard's mutex is never held across an await: snapshot first, then
@@ -359,7 +360,7 @@ pub async fn start_indexing(
 
     // No body at all = the bulk form (the CLI `index --all` spelling).
     if body.is_empty() {
-        return bulk_response(&state, &guarded);
+        return bulk_response(&state, &meta, &guarded);
     }
 
     // Parse strictly: a malformed body is a 400, never a silent bulk run.
@@ -368,7 +369,7 @@ pub async fn start_indexing(
 
     match req.names {
         // `null` / omitted = bulk.
-        None => bulk_response(&state, &guarded),
+        None => bulk_response(&state, &meta, &guarded),
         Some(names) if names.is_empty() => Err(Error::InvalidInput(
             "names is empty — use the bulk form (no body) to index all ZIMs".into(),
         )),
@@ -446,6 +447,15 @@ pub async fn start_indexing(
                 spawnable.len(),
                 names.len()
             );
+            crate::audit::request(
+                &state,
+                &meta,
+                "task",
+                "task.index-requested",
+                Some(spawnable.join(", ")),
+                "started",
+                Some(serde_json::json!({ "requested": names.len() })),
+            );
             Ok(Json(IndexStartedResponse {
                 started: true,
                 targets: IndexTargets::Names(names),
@@ -458,6 +468,7 @@ pub async fn start_indexing(
 /// already in flight (then a 200 `started: false` no-op — nothing spawns).
 fn bulk_response(
     state: &AppState,
+    meta: &crate::serve::middleware::AuditMeta,
     guarded: &std::collections::HashSet<String>,
 ) -> Result<Json<IndexStartedResponse>> {
     if guarded.contains(BULK_SENTINEL) {
@@ -473,6 +484,15 @@ fn bulk_response(
     let count_at_spawn = names_at_spawn.len();
     spawn_bulk_index(state, names_at_spawn);
     tracing::info!("POST /index: bulk run started ({count_at_spawn} ZIMs at spawn time)");
+    crate::audit::request(
+        state,
+        meta,
+        "task",
+        "task.index-requested",
+        Some("all".into()),
+        "started",
+        Some(serde_json::json!({ "zims": count_at_spawn })),
+    );
     Ok(Json(IndexStartedResponse {
         started: true,
         targets: IndexTargets::All,

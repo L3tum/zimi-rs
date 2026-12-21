@@ -117,6 +117,13 @@ pub enum Error {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// Caller must authenticate to read this; the message is returned to the
+    /// client (401). Distinct from [`Error::Forbidden`] (403 = identity is
+    /// known and not permitted): an operator read rejected in password mode
+    /// is fixable by presenting the credential.
+    #[error("authentication required: {0}")]
+    Unauthorized(String),
+
     /// Caller not authorized for the action; the message is returned to the client (403).
     #[error("forbidden: {0}")]
     Forbidden(String),
@@ -188,6 +195,7 @@ impl Error {
                 tracing::debug!("database error surfaced to client: {e:?}");
             }
             Error::NotFound(_)
+            | Error::Unauthorized(_)
             | Error::Forbidden(_)
             | Error::InvalidInput(_)
             | Error::Conflict(_) => {}
@@ -262,6 +270,8 @@ pub const CONSTRAINT_FIELDS: &[(&str, &str)] = &[
     ("downloads_pkey", "id"),
     ("idx_downloads_active_url", "url"),
     ("uq_downloads_active_name", "name"),
+    // audit_log (020)
+    ("audit_log_pkey", "id"),
 ];
 
 /// Table prefixes a 23505 constraint may carry, in first-match order.
@@ -307,6 +317,7 @@ impl Error {
 
         match self {
             Error::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
+            Error::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
             Error::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
             Error::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
             Error::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
@@ -458,6 +469,10 @@ mod tests {
         assert_eq!(
             Error::Forbidden("security-sensitive key".into()).status_and_message(),
             (StatusCode::FORBIDDEN, "security-sensitive key".into()),
+        );
+        assert_eq!(
+            Error::Unauthorized("admin credential required".into()).status_and_message(),
+            (StatusCode::UNAUTHORIZED, "admin credential required".into()),
         );
         assert_eq!(
             Error::InvalidInput("bad".into()).status_and_message().0,

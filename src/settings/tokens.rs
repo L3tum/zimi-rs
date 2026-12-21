@@ -254,6 +254,15 @@ pub(super) fn redacted_entry(
         && value.as_str().is_some_and(|s| !s.is_empty())
     {
         entry["value"] = serde_json::json!("[redacted]");
+        // The UI can't see the key, so it needs the flag to distinguish a
+        // masked topology value (present, revealable with auth) from a
+        // genuine value — it renders these disabled with an Unlock action.
+        entry["redacted"] = serde_json::json!(true);
+    }
+    if setting.is_some_and(|d| d.policy.secret) {
+        // Secret display value is always `***` (defs::redact) — the UI must
+        // know never to treat it as the literal stored value.
+        entry["secret"] = serde_json::json!(true);
     }
     if let Some(env_var) = env_var {
         entry["locked"] = serde_json::json!(true);

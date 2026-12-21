@@ -72,7 +72,7 @@ function rowOf(e) {
         <div class="t-title">${esc(e.title)}</div>
         <div class="t-name" title="${esc(e.name)}">${esc(e.name)}</div>
       </td>
-      <td class="t-updated">${esc(e.updated || '')}</td>
+      <td class="t-updated" title="${esc(e.updated || '')}">${esc(fmtDate(e.updated))}</td>
       <td>${badges}${badge(e)}</td>
       <td>${action}</td>
     </tr>`;
@@ -135,18 +135,24 @@ function render() {
     : 'Show more';
   document.getElementById('moreWrap').hidden = remaining <= 0;
 
-  // Footer line: entry count + feed fetch timestamp.
+  // Footer line: entry count + feed fetch timestamp (short local date;
+  // RFC 3339 was unreadable and duplicated the status line).
   const footerEl = document.getElementById('catFooter');
   footerEl.hidden = entries.length === 0;
   footerEl.textContent = entries.length
-    ? `${entries.length} entries${fetchedAt ? ` · fetched ${fetchedAt}` : ''}`
+    ? `${entries.length} entries${fetchedAt ? ` \u00b7 fetched ${fmtDate(fetchedAt)}` : ''}`
     : '';
 
+  // States. A configured feed with zero entries used to leave the page
+  // blank except a cleared status bar; now it says "feed is empty" —
+  // distinct from "no entries match your filter".
   const noMatch = entries.length > 0 && vis.length === 0;
   document.getElementById('catTable').hidden = entries.length === 0 || noMatch;
-  document.getElementById('emptyBox').hidden = !noMatch;
-  document.getElementById('emptyBox').textContent =
-    'No entries match your filter.';
+  const emptyBox = document.getElementById('emptyBox');
+  emptyBox.hidden = entries.length > 0 && !noMatch;
+  emptyBox.textContent = entries.length
+    ? 'No entries match your filter.'
+    : 'The catalog feed is empty \u2014 no entries to show.';
 }
 
 async function load() {

@@ -67,6 +67,7 @@ function indexFetch({ zims = [], health = HEALTH } = {}) {
     if (url === '/health') return res(health);
     if (url === '/list') return res({ zims });
     if (url === '/downloads') return res({ downloads: [] });
+    if (url.startsWith('/audit')) return res({ events: [], max_id: 0, total: 0 });
     if (url.startsWith('/settings/zim/')) return res({});
     throw new Error('unexpected fetch: ' + url);
   };
@@ -226,3 +227,52 @@ test('settings: page scripts boot, render sections + inputs', async (t) => {
   assert.equal(pw.disabled, true, 'locked secret is disabled');
   assert.equal(pw.value, '', 'locked secret value not echoed into the DOM');
 });
+
+// ── activity.html ────────────────────────────────────────────────────────────
+
+test('activity: page boots against real HTML and renders the log table', async (t) => {
+  const page = {
+    events: [
+      { id: 2, ts: new Date().toISOString(), category: 'task',
+        action: 'index.completed', actor: 'system', status: 'ok',
+        detail: { zims: 1, ok: 1 } },
+      { id: 1, ts: new Date().toISOString(), category: 'access',
+        action: 'auth.failed', actor: 'anonymous', addr: '203.0.113.9',
+        status: 'error' },
+    ],
+    max_id: 2,
+    total: 2,
+  };
+  const calls = [];
+  const booted = bootPage('activity.html', {
+    fetchHandler: (url, opts) => {
+      calls.push({ url, opts });
+      if (url.startsWith('/audit')) return res(page);
+      throw new Error('unexpected fetch: ' + url);
+    },
+  });
+  t.after(() => booted.window.close());
+  assert.equal(booted.errors.length, 0,
+    'no script should throw during load: ' + booted.errors.map((e) => e.message).join('; '));
+  await tick();
+
+  const rows = booted.doc.querySelectorAll('#rows tr');
+  assert.equal(rows.length, 2, 'one row per event');
+  const html = doc1(booted);
+  assert.match(html, /index\.completed/, 'action rendered');
+  assert.match(html, /203\.0\.113\.9/, 'addr surfaces via title tooltip');
+  assert.match(booted.doc.getElementById('pageInfo').textContent, /1–2 of 2/);
+  assert.match(booted.doc.getElementById('count').textContent, /2 events/);
+
+  // Filters round-trip into the query string.
+  booted.doc.getElementById('catFilter').value = 'task';
+  booted.doc.getElementById('catFilter').dispatchEvent(
+    new booted.window.Event('change', { bubbles: true }));
+  await tick();
+  assert.ok(calls.some((c) => c.url.includes('category=task')),
+    'category filter reaches the server');
+});
+
+function doc1(booted) {
+  return booted.doc.getElementById('rows').innerHTML;
+}

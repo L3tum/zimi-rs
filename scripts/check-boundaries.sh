@@ -17,7 +17,7 @@
 # src/serve/ (outside pure comment lines) is a violation.
 #
 # Rule P2 (no raw-SQL literals in presentation layers): a string literal in
-# src/serve/handlers/** or src/mcp/** that STARTS with an uppercase SQL
+# src/serve/** or src/mcp/** that STARTS with an uppercase SQL
 # statement keyword (SELECT/INSERT/UPDATE/DELETE/CREATE/ALTER/DROP/
 # TRUNCATE/COPY/WITH + whitespace) is a violation — presentation layers
 # must not carry SQL text at all. Case-sensitive on purpose: SQL in this
@@ -25,6 +25,11 @@
 # strings like "Update result". Additive vs check-raw-sql.sh (which sees
 # sqlx::query* call sites): this catches SQL text with or without a call
 # site, i.e. earlier.
+#
+# P2 covers ALL of src/serve/, not just src/serve/handlers/: the 2026-12
+# review found a stats module at src/serve/db_stats.rs holding four catalog
+# queries, which the handlers-only scope let through. The same reasoning that
+# moved those queries to src/db/stats.rs applies to any serve-layer file.
 #
 # Rule P3 (no pool creation in presentation layers): src/serve/** and
 # src/mcp/** must not create a database pool (`db::pool::create_pool` /
@@ -37,7 +42,9 @@
 # rule 2 of check-raw-sql.sh covers src/serve/handlers/ only; the same
 # "presentation layer owns no SQL" contract extends to the remaining
 # serve-layer files (mod.rs, middleware.rs, openapi.rs, ...): a
-# `db::raw::*` call site there must carry the same `// RAW-OK: <reason>`
+# a `db::raw::*` call site there (in either spelling: `db::raw::fetch_all(`
+# or the import-abbreviated `raw::fetch_all(` after `use crate::db::raw;`)
+# must carry the same `// RAW-OK: <reason>`
 # marker (on the call line or the line directly above it — identical
 # marker contract to check-raw-sql.sh, pinned by its self-test).
 #
@@ -95,10 +102,10 @@ p1_violations() {
 }
 
 # p2_violations ROOT → string literals starting with an uppercase SQL
-# statement keyword in the presentation layers (handlers + mcp).
+# statement keyword in the presentation layers (all of serve + mcp).
 p2_violations() {
   (cd "$1" && grep -rnE "\"[[:space:]]*(${SQL_KW})[[:space:]]" \
-    src/serve/handlers src/mcp --include='*.rs' 2>/dev/null) |
+    src/serve src/mcp --include='*.rs' 2>/dev/null) |
     while IFS=: read -r f l rest; do
       is_comment "$rest" && continue
       printf '%s:%s\n' "$f" "$l"
@@ -117,9 +124,11 @@ p3_violations() {
 
 # p4_violations ROOT → db::raw::* call sites in serve-layer files OUTSIDE
 # src/serve/handlers/ (which check-raw-sql.sh rule 2 already covers)
-# lacking a RAW-OK marker.
+# lacking a RAW-OK marker. Both spellings count: the 2026-12 review's stats
+# module reached the pool through `use crate::db::raw;` + `raw::fetch_all(`,
+# and a `db::raw::`-anchored pattern was blind to exactly that form.
 p4_violations() {
-  (cd "$1" && grep -rnE 'db::raw::[A-Za-z0-9_]+[^(]*\(' src/serve \
+  (cd "$1" && grep -rnE '(db::)?raw::[A-Za-z0-9_]+[^(]*\(' src/serve \
     --include='*.rs' 2>/dev/null) |
     while IFS=: read -r f l rest; do
       is_comment "$rest" && continue
@@ -186,11 +195,19 @@ mkdir -p "$selftest_dir/src/serve/handlers" "$selftest_dir/src/mcp" "$selftest_d
   printf '%s\n' 'let pool = sqlx::PgPool::connect(&url).await;'
 } > "$selftest_dir/src/mcp/e.rs"
 {
+  # P2: SQL literal in a NON-handler serve file (must be reported — the
+  # handlers-only scope was the gap a stats module's SQL text slipped through)
+  printf '%s\n' 'let q = "SELECT pg_database_size(current_database())";'
+} > "$selftest_dir/src/serve/stats.rs"
+{
   # P4: unmarked db::raw::* call in a non-handler serve file (report)
   printf '%s\n' 'let x = db::raw::fetch_all(&p, "q1", |q| q.bind(1));'
   # P4: marker on the line directly above the call (suppressed)
   printf '%s\n' '// RAW-OK: self-test marker-above contract'
   printf '%s\n' 'let y = db::raw::execute(&p, "q2", |q| q.bind(2));'
+  # P4: import-abbreviated call site (`use crate::db::raw;` then `raw::…`) —
+  # must be reported (the spelling the old anchored pattern was blind to)
+  printf '%s\n' 'let w = raw::fetch_one(&p, "q4", |q| q);'
 } > "$selftest_dir/src/serve/middleware.rs"
 {
   # P4: db::raw::* call INSIDE handlers/ (out of scope — check-raw-sql.sh
@@ -214,6 +231,8 @@ src/serve/b.rs:2
 src/serve/d.rs:1
 src/serve/handlers/c.rs:1
 src/serve/middleware.rs:1
+src/serve/middleware.rs:4
+src/serve/stats.rs:1
 src/settings/a.rs:1"
 if [ "$got" != "$want" ]; then
   echo "boundary lint: SELF-TEST FAILED — detection drifted from its pinned" >&2
@@ -235,7 +254,7 @@ fi
 # --- rule P2 ----------------------------------------------------------------
 v=$(p2_violations .)
 if [ -n "$v" ]; then
-  echo "boundary lint: P2 — raw-SQL string literal in a presentation layer (src/serve/handlers/, src/mcp/): SQL text belongs in src/db/ (move it into a named db::raw helper — see check-raw-sql.sh):" >&2
+  echo "boundary lint: P2 — raw-SQL string literal in a presentation layer (src/serve/, src/mcp/): SQL text belongs in src/db/ (move it into a named db::raw helper — see check-raw-sql.sh):" >&2
   printf '%s\n' "$v" >&2
   exit 1
 fi
@@ -251,7 +270,7 @@ fi
 # --- rule P4 ----------------------------------------------------------------
 v=$(p4_violations .)
 if [ -n "$v" ]; then
-  echo "boundary lint: P4 — db::raw::* call site in a serve-layer file outside src/serve/handlers/ (extend of the check-raw-sql.sh rule-2 contract: presentation layer files own no SQL — move it into a named src/db/ helper; a // RAW-OK: <reason> marker is a last resort, not the fix):" >&2
+  echo "boundary lint: P4 — db::raw::* call site (either spelling) in a serve-layer file outside src/serve/handlers/ (extend of the check-raw-sql.sh rule-2 contract: presentation layer files own no SQL — move it into a named src/db/ helper; a // RAW-OK: <reason> marker is a last resort, not the fix):" >&2
   printf '%s\n' "$v" >&2
   exit 1
 fi
@@ -264,4 +283,4 @@ if [ -n "$v" ]; then
   exit 1
 fi
 
-echo "boundary lint: OK — self-test passed; presentation layers separated (mcp<->serve), no raw-SQL literals or pool creation in presentation layers, no db::raw::* call sites in serve-layer files outside handlers/, no startup references from settings/ or serve/"
+echo "boundary lint: OK — self-test passed; presentation layers separated (mcp<->serve), no raw-SQL literals or pool creation in presentation layers, no db::raw::* call sites in serve-layer files outside handlers/ (both spellings), no startup references from settings/ or serve/"

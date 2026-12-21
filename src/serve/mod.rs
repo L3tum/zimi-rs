@@ -3,6 +3,9 @@
 //! `build_router(state)` assembles the route tree (auth middleware, rate
 //! limiting, JSON/HTML handlers, and the OpenAPI spec) from a shared
 //! `AppState`.
+/// `GET /db-stats`: database size/counts/index aggregates for the Library
+/// page's status panel.
+pub mod db_stats;
 /// `/diagnostic` response shapes + collector (M-diag, 2026-10 review):
 /// the operator-facing introspection payload and its probe collection,
 /// kept out of the `zims` handler module.
@@ -90,6 +93,11 @@ pub fn build_router(state: AppState) -> Router {
         // Health & info
         .route("/health", axum::routing::get(handlers::health))
         .route("/diagnostic", axum::routing::get(handlers::diagnostic))
+        .route("/db-stats", axum::routing::get(db_stats::get_db_stats))
+        .route(
+            "/audit",
+            axum::routing::get(crate::serve::handlers::audit::get_audit),
+        )
         .route("/list", axum::routing::get(handlers::list_zims))
         // Search
         .route("/search", axum::routing::get(handlers::search))
@@ -127,6 +135,25 @@ pub fn build_router(state: AppState) -> Router {
             "/settings/zim/{name}",
             axum::routing::get(handlers::get_zim_settings).put(handlers::put_zim_settings),
         )
+        // External-connection probes (Settings page "Load models"/"Test"
+        // buttons). Mutating verbs: password mode gates them behind the
+        // admin token like any PUT.
+        .route(
+            "/settings/embedding/models",
+            axum::routing::post(handlers::embedding_models),
+        )
+        .route(
+            "/settings/embedding/test",
+            axum::routing::post(handlers::embedding_test),
+        )
+        .route(
+            "/settings/torrent/test",
+            axum::routing::post(handlers::torrent_test),
+        )
+        .route(
+            "/settings/opds/test",
+            axum::routing::post(handlers::opds_test),
+        )
         // Downloads
         .route(
             "/downloads",
@@ -159,6 +186,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/settings.js",
             axum::routing::get(handlers::web_settings_js),
+        )
+        .route("/activity.html", axum::routing::get(handlers::web_activity))
+        .route(
+            "/activity.js",
+            axum::routing::get(handlers::web_activity_js),
         )
         .route("/catalog.js", axum::routing::get(handlers::web_catalog_js))
         // OpenAPI

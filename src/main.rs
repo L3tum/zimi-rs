@@ -70,7 +70,9 @@ async fn terminated() {
 #[derive(Parser)]
 #[command(
     name = "zimservice",
-    version,
+    // The build-stamped version (CI release tag / git describe), not the
+    // Cargo.toml constant — same source as /health and `status`.
+    version = zimservice::version::version(),
     about = "Cross-ZIM search and serve platform"
 )]
 struct Cli {
@@ -238,6 +240,19 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
     let addr = format!("{}:{}", config.host, config.port);
     tracing::info!("zimservice listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // Audit: server start (OWASP: log application start-up). Recorded once
+    // the bind succeeds — a bind failure exits above and is in the process
+    // log, which is the right place for it.
+    zimservice::audit::system(
+        &state,
+        "system",
+        "server.started",
+        Some(addr.clone()),
+        "started",
+        Some(serde_json::json!({
+            "version": zimservice::version::version(),
+        })),
+    );
 
     // Watch the ZIM directory for new/changed/deleted archives (auto-resyncs the DB).
     let zims_handle = state.zims.clone();
@@ -299,6 +314,7 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
     // `supervisor_handle.await` so the shutdown path can still abort them.
     let died_check = task_died.subscribe();
     let (sup_stop_tx, sup_stop_rx) = tokio::sync::watch::channel(false);
+    let sup_audit_db = state.db.clone();
     let supervisor_handle = tokio::spawn({
         let died_tx = task_died;
         async move {
@@ -325,6 +341,20 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
                         );
                     }
                 }
+                // Audit the dead task (OWASP: system events / a service
+                // pausing). This is the fail-closed trip that begins forced
+                // shutdown, so it is the event that explains the shutdown
+                // that follows.
+                zimservice::audit::record_on(
+                    sup_audit_db.clone(),
+                    zimservice::audit::AuditEvent::new(
+                        "system",
+                        "system.task-died",
+                        Some(name.to_string()),
+                        "error",
+                        None,
+                    ),
+                );
                 // Trips the graceful-shutdown arm of `axum::serve` below.
                 let _ = died_tx.send(true);
             }
@@ -370,6 +400,13 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     tracing::info!("zimservice shut down cleanly");
+    // Audit: server stop (OWASP: log shut-downs). Awaited (`record_now`):
+    // the detached variants would race the process exit and drop the row.
+    zimservice::audit::record_now(
+        &state.db,
+        zimservice::audit::AuditEvent::new("system", "server.stopped", None, "ok", None),
+    )
+    .await;
     // `guard` drops here: advisory lock released (connection closed) +
     // `.zimservice.lock` unlinked (S1 + S2).
     drop(guard);
@@ -429,7 +466,7 @@ async fn cmd_status(config: Config) -> anyhow::Result<()> {
     let zims = state.zims.list();
     let total_articles: i64 = zims.iter().map(|z| z.indexed_entries as i64).sum();
 
-    println!("zimservice v{}", env!("CARGO_PKG_VERSION"));
+    println!("zimservice v{}", zimservice::version::version());
     println!("  ZIM directory:  {}", config.zim_dir.display());
     println!(
         "  Database:       {}",

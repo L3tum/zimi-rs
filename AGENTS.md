@@ -251,6 +251,35 @@ strings by deleting spaces inside the literal. `cargo fmt` does not touch it
 and eslint does not flag the web side — this is intentional, not sloppiness.
 If a diff removes a space before a `\` continuation, restore it.
 
+## Convention: recording an audit event (and where SQL is allowed to live)
+
+The event trail is `audit_log` (migration 020), written through
+`crate::audit` and read through `crate::db::audit_log`:
+
+- **Record, do not insert.** Background/task code calls `audit::record(state,
+  ev)` (fire-and-forget on the background pool), `audit::record_now(&pool, ev)`
+  (await it, e.g. in a test), or `audit::record_on(pool, ev)`. Handler code
+  calls `audit::request(state, &meta, …)`, which fills actor/addr from the
+  `AuditMeta` extractor. **Never write an `INSERT INTO audit_log` elsewhere**:
+  there is exactly one `insert()` and the retention prune lives inside it. A
+  second write path silently un-bounds the table (the three copies that existed
+  before the 2026-12 review were only pruned by one of the three, and had
+  already drifted from each other).
+- Actor labels come from `AuditActorLabel` (middleware-decided); `detail` is
+  structured JSON and must never contain secret material. Text goes through
+  `audit::sanitize` / `util::sanitize` (control chars stripped, 512-char clamp)
+  — the write path does this for `target`, and the *read* path re-sanitizes
+  filter values, because both end up in a UI cell and a mirrored log line.
+- A failed audit write is logged and dropped, never propagated: the trail must
+  not be able to fail a request. Retention-failure detail is deliberately kept
+  in-process (see `src/audit.rs`: Postgres logs the failed statement's text
+  with its bound parameters into the journald whose disk the prune protects).
+- **SQL only in `src/db/`.** `scripts/check-boundaries.sh` rejects a SQL string
+  literal anywhere under `src/serve/` or `src/mcp/` (P2) and a `db::raw::*` /
+  `raw::*` call site under `src/serve/` (P4), so a new endpoint takes its data
+  through a named `src/db/<domain>.rs` helper — `handlers/audit.rs` +
+  `db/audit_log.rs` and `db_stats.rs` + `db/stats.rs` are the pairs to copy.
+
 ## Gates: what must be green before pushing
 
 The CI gate is the contract; the local mirror is `make test-strict-ci`
@@ -293,6 +322,17 @@ owner decision):
   of >=/8 (v4) or >=/56 (v6) fatal, like the all-zero CIDR already is.
 - At-rest secret encryption stays opt-in via `SECURITY_KEY` (keep the
   startup warning prominent).
+
+**Operator reads (`/audit`, `/db-stats`) stay open in open mode: ACCEPTED**
+(operator decision, 2026-12-30). The gate is
+`AuthContext::require_operator_read`: admin credential in `password` mode, no
+check in `open` mode. Rationale: open mode has no credential to present and
+already lets the same anonymous caller `PUT /settings`, `POST /index` and
+`POST /downloads`, so a 401 on the trail discloses nothing the caller cannot
+act on — while gating it would break the standalone `/activity.html` viewer
+and the Library's DB panel. Revisit trigger: open mode becoming reachable off
+loopback (startup refuses it today) or per-user accounts. Do not "fix" this by
+gating open mode; the behavior is pinned by `operator_reads_are_open_in_open_mode`.
 
 **Rate-limiter ownership pointer.** The service-wide single token bucket is
 a documented non-goal (docs/ARCHITECTURE.md "Per-client rate limiting";

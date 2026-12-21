@@ -25,6 +25,10 @@ const HTML = `<!doctype html>
 <html><head><title>index</title></head>
 <body>
   <div id="statusBar"></div>
+  <details class="dbstats" id="dbStats" hidden>
+    <summary>Database<span class="db-sum" id="dbStatsSummary"></span></summary>
+    <div class="db-body" id="dbStatsBody"></div>
+  </details>
   <div class="index-banner" id="indexBanner" hidden>
     <span id="indexBannerText"></span>
     <span class="banner-actions">
@@ -34,15 +38,20 @@ const HTML = `<!doctype html>
   </div>
   <div class="filter-bar" id="filterBar" hidden>
     <input type="text" id="zimFilterText">
-    <select id="zimFilterCategory"></select>
     <select id="zimFilterLanguage"></select>
     <select id="zimFilterStatus"></select>
   </div>
   <div id="zims"></div>
+  <button id="colNew">+ New</button>
+  <div id="colList"></div>
   <input type="text" id="dlUrl">
   <input type="text" id="dlName">
   <button id="dlAdd">Add</button>
   <div id="dlList"></div>
+  <details class="dbstats" id="activityBox">
+    <summary>Recent activity<span id="activitySum"></span></summary>
+    <div id="activityBody"></div>
+  </details>
   <div class="toast" id="toast"></div>
 </body></html>`;
 
@@ -90,7 +99,17 @@ function routingFetch(routes) {
   return { fetchStub, calls };
 }
 
-const HEALTH = { version: '1.2.3', articles_count: 12345, qbit_connected: true };
+// Mirrors HealthResponse (src/serve/handlers/zims.rs): status/db_connected
+// and index.building are always present on the wire; `degraded` is omitted
+// when empty.
+const HEALTH = {
+  status: 'ok',
+  version: '1.2.3',
+  articles_count: 12345,
+  db_connected: true,
+  qbit_connected: true,
+  index: { building: false },
+};
 // Shared JS<->Rust response contract (Tests Major #5): the canned /list
 // payload is loaded from the SAME fixture file the Rust integration test
 // asserts the live handler response against (tests/integration/contract.rs,
@@ -106,6 +125,7 @@ function libraryRoutes(extra = []) {
     { path: '/health', body: HEALTH },
     { path: '/list', body: { zims: ZIMS } },
     { path: '/downloads', body: { downloads: [] } },
+    { path: '/audit', body: { events: [], max_id: 0, total: 0 } },
     ...extra,
   ];
 }
@@ -125,7 +145,57 @@ test('loadLibrary: renders status bar from /health + /list', async (t) => {
   assert.ok(bar.includes('dot ok'), 'healthy qbit dot');
 });
 
-test('loadLibrary: qbit_connected=false shows bad dot + "not configured"', async (t) => {
+test('db-stats panel: summary + tables from /db-stats; hidden on failure', async (t) => {
+  const STATS = {
+    db_size_bytes: 1.5e9,
+    tables: [
+      { name: 'articles', rows_estimate: 12345, total_bytes: 9e8, index_count: 3 },
+      { name: 'zims', rows_estimate: 2, total_bytes: 32768, index_count: 2 },
+    ],
+    indexes: [
+      { table: 'articles', name: 'articles_content_ftx', bytes: 4e8, valid: true },
+      { table: 'articles', name: 'idx_bad', bytes: 1, valid: false },
+    ],
+    articles: { rows: 12345, rows_estimate: 12345, embedded: 7000 },
+    zims: { total: 2, pending: 1, indexing: 0, ready: 1, error: 0, other: 0 },
+    vector_index: { index: 'absent', embedded_rows: 7000, degraded: null },
+  };
+  const { fetchStub, calls } = routingFetch([
+    { path: '/health', body: HEALTH },
+    { path: '/list', body: { zims: [] } },
+    { path: '/downloads', body: { downloads: [] } },
+    { path: '/db-stats', body: STATS },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const panel = doc.getElementById('dbStats');
+  assert.equal(panel.hidden, false, 'panel shown');
+  assert.ok(doc.getElementById('dbStatsSummary').textContent.includes('1.4 GB'));
+  const body = doc.getElementById('dbStatsBody').innerHTML;
+  assert.ok(body.includes('articles'), 'table row');
+  assert.ok(body.includes('12,345'), 'row count');
+  assert.ok(body.includes('idx_bad'), 'invalid index listed');
+  assert.ok(body.includes('class="bad"'), 'invalid index marked');
+  assert.ok(body.includes('Semantic (vector) index'), 'vector-index note');
+  assert.ok(calls.some((c) => c.url === '/db-stats'));
+
+  // Failure path: /db-stats errors → the library still renders, panel hides.
+  const { fetchStub: f2 } = routingFetch([
+    { path: '/health', body: HEALTH },
+    { path: '/list', body: { zims: [] } },
+    { path: '/downloads', body: { downloads: [] } },
+    { path: '/db-stats', body: { status: 500, json: async () => ({ error: 'boom' }) } },
+  ]);
+  const r2 = loadIndex({ fetch: f2 });
+  t.after(r2.close);
+  await r2.window.loadLibrary();
+  assert.equal(r2.doc.getElementById('dbStats').hidden, true, 'panel hides on error');
+  assert.ok(r2.doc.getElementById('statusBar').innerHTML.includes('v1.2.3'),
+    'library renders despite the stats failure');
+});
+
+test('loadLibrary: qbit_connected=false shows bad dot + "unavailable"', async (t) => {
   const { fetchStub } = routingFetch([
     { path: '/health', body: { ...HEALTH, qbit_connected: false } },
     { path: '/list', body: { zims: [] } },
@@ -135,7 +205,9 @@ test('loadLibrary: qbit_connected=false shows bad dot + "not configured"', async
   await window.loadLibrary();
   const bar = doc.getElementById('statusBar').innerHTML;
   assert.ok(bar.includes('dot bad'));
-  assert.ok(bar.includes('qBittorrent not configured'));
+  // "unavailable" (not "not configured"): the probe cannot tell an absent
+  // qB from a configured-but-unreachable one, and the old wording lied.
+  assert.ok(bar.includes('qBittorrent unavailable'));
 });
 
 test('loadLibrary: error → status bar shows error message, HTML-escaped', async (t) => {
@@ -174,7 +246,10 @@ test('renderZims: full card with badges, progress bar, embed toggle, links', asy
   const html = doc.getElementById('zims').innerHTML;
   assert.ok(html.includes('<h3 class="zim-title">Wiki EN</h3>'), 'display_title wins');
   assert.ok(html.includes('zim-filename'), 'raw filename line present');
-  assert.ok(html.includes('<span class="badge badge-cat">Wiki</span>'), 'user category badge');
+  assert.ok(
+    html.includes('<h2 class="group-h">Wiki <span class="count">· 1</span></h2>'),
+    'card grouped under its category header',
+  );
   assert.ok(html.includes('<span class="badge">eng</span>'));
   assert.ok(html.includes('<span class="badge">2024</span>'));
   assert.ok(html.includes('100 entries · 1.0 MB'));
@@ -194,9 +269,6 @@ test('renderZims: filter row populated from the library data', async (t) => {
   t.after(close);
   await window.loadLibrary();
   assert.equal(doc.getElementById('filterBar').hidden, false, 'bar visible with data');
-  const catOpts = [...doc.getElementById('zimFilterCategory').children]
-    .map((o) => o.value);
-  assert.deepEqual(catOpts, ['', 'Wiki'], 'All + derived/user category');
   const langOpts = [...doc.getElementById('zimFilterLanguage').children]
     .map((o) => o.value);
   assert.deepEqual(langOpts, ['', 'eng']);
@@ -205,14 +277,14 @@ test('renderZims: filter row populated from the library data', async (t) => {
   assert.deepEqual(statusOpts, ['', 'indexing']);
 });
 
-test('renderZims: category filter hides non-matching ZIMs', async (t) => {
+test('renderZims: cards group under per-category sections', async (t) => {
   const { fetchStub } = routingFetch([
     { path: '/health', body: HEALTH },
     { path: '/list', body: {
       zims: [
         ZIMS[0], // category "Wiki"
         { ...ZIMS[0], name: 'ref_fr', display_title: 'Reference FR',
-          category: 'Reference', index_status: 'done', index_progress: 1 },
+          category: 'Reference', index_status: 'ready', index_progress: 1 },
       ],
     } },
     { path: '/downloads', body: { downloads: [] } },
@@ -220,16 +292,16 @@ test('renderZims: category filter hides non-matching ZIMs', async (t) => {
   const { window, doc, close } = loadIndex({ fetch: fetchStub });
   t.after(close);
   await window.loadLibrary();
-  const sel = doc.getElementById('zimFilterCategory');
-  assert.deepEqual(
-    [...sel.children].map((o) => o.value), ['', 'Reference', 'Wiki'],
-    'both categories in the select (sorted)',
-  );
-  sel.value = 'Reference';
-  sel.dispatchEvent(new window.Event('change'));
-  const html = doc.getElementById('zims').innerHTML;
-  assert.ok(html.includes('Reference FR'), 'matching ZIM stays');
-  assert.ok(!html.includes('Wiki EN'), 'non-matching ZIM hidden');
+  const root = doc.getElementById('zims');
+  const headers = [...root.querySelectorAll('h2.group-h')].map((h) => h.textContent.trim());
+  assert.deepEqual(headers, ['Reference · 1', 'Wiki · 1'], 'one section per category, sorted');
+  const sections = [...root.querySelectorAll('section.zim-group')];
+  assert.equal(sections.length, 2);
+  assert.ok(sections[0].innerHTML.includes('Reference FR'));
+  assert.ok(!sections[0].innerHTML.includes('Wiki EN'));
+  assert.ok(sections[1].innerHTML.includes('Wiki EN'));
+  assert.equal(doc.getElementById('zimFilterCategory'), null,
+    'the category filter select is gone (grouping replaced it)');
 });
 
 test('renderZims: language filter hides ZIMs of other languages', async (t) => {
@@ -333,8 +405,10 @@ test('renderZims: pre-index stub title prettified (display_title == stub form)',
     html.includes('<h3 class="zim-title">Wikipedia (en, all, maxi)</h3>'),
     'stub title title-cased, trailing date dropped',
   );
-  // User category empty → name-derived category badge.
-  assert.ok(html.includes('<span class="badge badge-cat">Wikipedia</span>'));
+  // User category empty → name-derived category drives the group header.
+  assert.ok(html.includes('<h2 class="group-h">Wikipedia <span class="count">· 1</span></h2>'),
+    'derived category section header');
+  assert.ok(html.includes('Not searchable yet'), 'pending card explains what pending means');
 });
 
 test('renderZims: no progress bar when indexing is done; name is URL-encoded', async (t) => {
@@ -752,6 +826,29 @@ test('embed toggle: change → PUT /settings/zim/<name> + success toast', async 
   assert.ok(doc.getElementById('toast').className.includes('ok'));
 });
 
+test('embed toggle: success writes through to zimsData (filter re-render keeps it)', async (t) => {
+  const { fetchStub } = routingFetch([
+    ...libraryRoutes(),
+    { path: '/settings/zim/wiki_en', body: {} },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  // Fixture starts embed-enabled; toggle off, then force a re-render from
+  // zimsData via the filter box. Without the write-through the rebuilt card
+  // would show the stale checked=true until the 15 s refresh.
+  const cb = doc.querySelector('[data-embed="wiki_en"]');
+  cb.checked = false;
+  cb.dispatchEvent(new window.Event('change', { bubbles: true }));
+  await tick();
+  // Re-render straight from zimsData (the filter box debounces ~150 ms;
+  // renderZims is the exact path it takes).
+  window.renderZims();
+  const rebuilt = doc.querySelector('[data-embed="wiki_en"]');
+  assert.ok(rebuilt, 'card re-rendered under the filter');
+  assert.equal(rebuilt.checked, false, 're-render reflects the saved state');
+});
+
 test('embed toggle: API failure → error toast + checkbox reverted', async (t) => {
   const { fetchStub } = routingFetch(libraryRoutes([
     { path: '/settings/zim/wiki_en', body: () => { throw new Error('denied'); } },
@@ -770,16 +867,21 @@ test('embed toggle: API failure → error toast + checkbox reverted', async (t) 
 
 // ── Downloads: loadDownloads / renderDownloads / polling ────────────────
 
-test('loadDownloads: fetch error is silent (no status update)', async (t) => {
+test('loadDownloads: fetch error → visible error state, keeps retrying', async (t) => {
   const { fetchStub } = routingFetch([
     { path: '/health', body: HEALTH },
     { path: '/list', body: { zims: [] } },
     { path: '/downloads', body: () => { throw new Error('nope'); } },
   ]);
-  const { window, close } = loadIndex({ fetch: fetchStub });
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
   t.after(close);
   await window.loadLibrary();
   await window.loadDownloads(); // must not throw
+  // The silent-blank behavior is gone: the section says WHY it is blank.
+  assert.ok(
+    doc.getElementById('dlList').innerHTML.includes('Downloads unavailable: nope'),
+    'visible error state instead of a blank section',
+  );
 });
 
 test('loadDownloads: no downloads → empty message, no polling', async (t) => {
@@ -792,7 +894,7 @@ test('loadDownloads: no downloads → empty message, no polling', async (t) => {
   assert.equal(noPoll, 0, 'no polling when nothing active');
 });
 
-test('loadDownloads: active download starts polling once; none stops it', async (t) => {
+test('loadDownloads: active download keeps polling; a drained queue stops it', async (t) => {
   let active = true;
   const dlBody = () => ({
     downloads: [{ id: 1, status: active ? 'downloading' : 'complete' }],
@@ -803,13 +905,15 @@ test('loadDownloads: active download starts polling once; none stops it', async 
   const { window, timers, close } = loadIndex({ fetch: fetchStub });
   t.after(close);
   await window.loadDownloads();
-  assert.equal(
-    timers.intervals.filter((ms) => ms === 3000).length, 1,
-    'top-level + this call share one poll (dlPoll guard)',
-  );
+  const dlTimers = () => [...timers.pending.values()].filter(x => x.ms === 3000).length;
+  assert.equal(dlTimers(), 1, 'one 3 s poll scheduled (startPoll, dlPoll guard)');
+  // Fire the poll while active: it re-schedules itself.
+  await timers.flush(3000);
+  assert.equal(dlTimers(), 1, 'active → poll continues');
+  // Drained: the fired poll stops instead of re-arming.
   active = false;
-  await window.loadDownloads();
-  assert.ok(timers.cleared.length >= 1, 'polling stopped');
+  await timers.flush(3000);
+  assert.equal(dlTimers(), 0, 'drained queue stops the poll');
 });
 
 test('renderDownloads: empty list message', (t) => {
@@ -943,19 +1047,24 @@ test('cancelDownload: DELETE ok → list refreshed', async (t) => {
   await tick(); // cancelDownload refreshes the list without awaiting it
   assert.equal(calls.find((c) => c.url === '/downloads/5').opts.method, 'DELETE');
   assert.ok(doc.getElementById('dlList').innerHTML.includes('No downloads yet'));
+  assert.equal(doc.getElementById('toast').textContent, 'Download cancelled');
 });
 
-test('cancelDownload: non-ok response → error toast', async (t) => {
+test('cancelDownload: non-ok response → error toast with the server message', async (t) => {
   const { fetchStub } = routingFetch([
     { path: '/health', body: HEALTH },
     { path: '/list', body: { zims: [] } },
-    { path: '/downloads/5', body: { status: 404, ok: false, json: async () => ({}) } },
+    { path: '/downloads/5',
+      body: { status: 404, ok: false, json: async () => ({ error: 'download 5 not found' }) } },
     { path: '/downloads', body: { downloads: [] } },
   ]);
   const { window, doc, close } = loadIndex({ fetch: fetchStub });
   t.after(close);
   await window.cancelDownload(5);
-  assert.equal(doc.getElementById('toast').textContent, 'Cancel failed: 404');
+  // apiJson surfaces the handler's precise error text (CancelOutcome::NotFound),
+  // not a bare status code.
+  assert.equal(doc.getElementById('toast').textContent,
+    'Cancel failed: download 5 not found');
 });
 
 test('dlList click: delegated to cancelDownload via data-id', async (t) => {
@@ -972,4 +1081,217 @@ test('dlList click: delegated to cancelDownload via data-id', async (t) => {
   doc.querySelector('[data-id="9"]').click();
   await tick();
   assert.equal(calls.find((c) => c.url === '/downloads/9').opts.method, 'DELETE');
+});
+
+// ── Status bar: degraded DB + index-build signals (UI review P2/P3) ──────
+
+test('loadLibrary: degraded /health (503 + body) still renders library + chip', async (t) => {
+  const degraded = {
+    status: 'degraded', version: '9.9.9', articles_count: 7,
+    db_connected: false, qbit_connected: true, degraded: ['db'],
+    index: { building: false },
+  };
+  const { fetchStub } = routingFetch([
+    // A 503 whose BODY is the point: the library lists from memory, and
+    // the bar must show which branch is degraded — not "Error loading".
+    { path: '/health', body: { status: 503, ok: false, json: async () => degraded } },
+    { path: '/list', body: { zims: ZIMS } },
+    { path: '/downloads', body: { downloads: [] } },
+    { path: '/db-stats', body: () => { throw new Error('db down'); } },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const bar = doc.getElementById('statusBar').innerHTML;
+  assert.ok(bar.includes('Database: degraded'), 'degraded chip names the DB');
+  assert.ok(bar.includes('db'), 'the degraded branch list is surfaced');
+  assert.ok(!bar.includes('Error loading library'), 'the library did not die on the 503');
+  // The ZIM cards still rendered (memory-backed /list) — the old code died
+  // here with "Error loading library: HTTP 503".
+  assert.ok(doc.getElementById('zims').innerHTML.includes('wiki_en'), 'cards render');
+});
+
+test('loadLibrary: index.building=true shows the building chip', async (t) => {
+  const { fetchStub } = routingFetch(libraryRoutes([
+    {
+      path: '/health',
+      body: { ...HEALTH, index: { building: true } },
+    },
+  ]));
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  assert.ok(
+    doc.getElementById('statusBar').textContent.includes('vector index building'),
+    'the hours-long CREATE INDEX gets its honest chip',
+  );
+});
+
+// ── Category override (per-card categorize) ──────────────────────────────
+
+test('categorize: prompt → PUT /settings/zim/<name> {category} + card regroup', async (t) => {
+  const { fetchStub, calls } = routingFetch([
+    ...libraryRoutes(),
+    { path: '/settings/zim/wiki_en', body: { ok: true, name: 'wiki_en' } },
+  ]);
+  const { window, doc, close } = loadIndex({
+    fetch: fetchStub, prompt: () => 'Reference',
+  });
+  t.after(close);
+  await window.loadLibrary();
+  doc.querySelector('[data-cat="wiki_en"]').click();
+  await tick();
+  const put = calls.find((c) => c.url === '/settings/zim/wiki_en');
+  assert.equal(put.opts.method, 'PUT');
+  assert.deepEqual(JSON.parse(put.opts.body), { category: 'Reference' });
+  assert.ok(doc.getElementById('toast').textContent.includes('Reference'));
+  // The card jumped to the overridden category (write-through + re-render).
+  assert.ok(doc.getElementById('zims').innerHTML.includes('Reference'), 'group header');
+});
+
+test('categorize: cancelled prompt → no request', async (t) => {
+  const { fetchStub, calls } = routingFetch(libraryRoutes());
+  const { window, doc, close } = loadIndex({ fetch: fetchStub, prompt: () => null });
+  t.after(close);
+  await window.loadLibrary();
+  doc.querySelector('[data-cat="wiki_en"]').click();
+  await tick();
+  assert.ok(!calls.some((c) => c.url.startsWith('/settings/zim/')), 'cancel is inert');
+});
+
+// ── Collections panel ─────────────────────────────────────────────────────
+
+const COLLECTIONS = {
+  collections: [
+    { id: 3, name: 'ref', label: 'Reference', zim_names: ['wiki_en'], is_favorite: false },
+  ],
+};
+
+test('collections: render + favorite click → PUT is_favorite', async (t) => {
+  const { fetchStub, calls } = routingFetch([
+    ...libraryRoutes(),
+    { path: '/collections', body: COLLECTIONS },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  void window;
+  t.after(close);
+  await tick();
+  const list = doc.getElementById('colList').innerHTML;
+  assert.ok(list.includes('Reference'), 'label rendered');
+  assert.ok(list.includes('wiki_en'), 'members rendered');
+  doc.querySelector('[data-colact="fav"]').click();
+  await tick();
+  const put = calls.find((c) => c.url === '/collections/3');
+  assert.equal(put.opts.method, 'PUT');
+  assert.deepEqual(JSON.parse(put.opts.body), { is_favorite: true });
+});
+
+test('collections: empty list gets the explainer, not blank space', async (t) => {
+  const { fetchStub } = routingFetch([
+    ...libraryRoutes(),
+    { path: '/collections', body: { collections: [] } },
+  ]);
+  const { doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await tick();
+  assert.ok(
+    doc.getElementById('colList').textContent.includes('No collections yet'),
+    'first-run guidance instead of a bare heading',
+  );
+});
+
+// ── Downloads: capped render, created_at, show-older ─────────────────────
+
+test('renderDownloads: >cap rows show a "show older" button that extends', async (t) => {
+  const { window, doc, close } = loadIndex();
+  t.after(close);
+  const many = Array.from({ length: 31 }, (_, i) => ({
+    id: i + 1, name: `z${i}.zim`, url: 'magnet:u', status: 'complete',
+  }));
+  window.renderDownloads(many);
+  const list = doc.getElementById('dlList');
+  assert.equal(list.querySelectorAll('.dl-item').length, 30, 'capped at 30 rows');
+  const more = list.querySelector('[data-dlmore]');
+  assert.ok(more && more.textContent.includes('1 older'), 'show-older button');
+  more.click();
+  assert.equal(
+    doc.querySelectorAll('#dlList .dl-item').length, 31, 'extended after click',
+  );
+});
+
+test('renderDownloads: rows carry the created_at date (raw value in title)', async (t) => {
+  const { window, doc, close } = loadIndex();
+  t.after(close);
+  window.renderDownloads([{
+    id: 1, name: 'a.zim', url: 'magnet:u', status: 'complete',
+    created_at: '2026-01-02T03:04:05Z',
+  }]);
+  const want = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' })
+    .format(new Date('2026-01-02T03:04:05Z'));
+  const span = doc.querySelector('#dlList .dl-date');
+  assert.equal(span.textContent, want, 'short local date');
+  assert.equal(span.getAttribute('title'), '2026-01-02T03:04:05Z', 'raw in tooltip');
+});
+
+test('cancel button disables while the DELETE is in flight, re-enables on failure', async (t) => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { fetchStub } = routingFetch([
+    ...libraryRoutes(),
+    {
+      path: '/downloads/7',
+      body: async () => { await gate; throw new Error('nope'); },
+    },
+  ]);
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  window.renderDownloads([{ id: 7, name: 'a', url: 'u', status: 'downloading', progress: 0.2 }]);
+  const btn = doc.querySelector('[data-id="7"]');
+  btn.click();
+  assert.equal(btn.disabled, true, 'double-click window closed');
+  release();
+  await tick();
+  assert.equal(btn.disabled, false, 'restored after the failed cancel');
+  assert.ok(doc.getElementById('toast').textContent.includes('nope'));
+});
+
+// ── Recent activity strip (GET /audit?limit=8) ───────────────────────────
+
+test('loadLibrary: activity strip renders events + headline', async (t) => {
+  const recent = {
+    events: [
+      { id: 9, ts: new Date().toISOString(), category: 'download',
+        action: 'download.queued', actor: 'admin', status: 'ok',
+        target: 'wikipedia.zim' },
+      { id: 8, ts: new Date().toISOString(), category: 'task',
+        action: 'index.failed', status: 'error' },
+    ],
+    max_id: 9,
+    total: 137,
+  };
+  const { fetchStub } = routingFetch(libraryRoutes([{ path: '/audit', body: recent }]));
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary();
+  const box = doc.getElementById('activityBox');
+  assert.equal(box.hidden, false, 'strip visible when the log answers');
+  const body = doc.getElementById('activityBody').innerHTML;
+  assert.ok(body.includes('download.queued'), 'action rendered');
+  assert.ok(body.includes('wikipedia.zim'), 'target rendered');
+  assert.ok(body.includes('error'), 'failing status rendered');
+  assert.ok(doc.getElementById('activitySum').textContent.includes('137'),
+    'headline carries the total');
+});
+
+test('loadLibrary: failed /audit hides the activity strip', async (t) => {
+  const { fetchStub } = routingFetch(libraryRoutes([
+    { path: '/audit', body: () => { throw new Error('offline'); } },
+  ]));
+  const { window, doc, close } = loadIndex({ fetch: fetchStub });
+  t.after(close);
+  await window.loadLibrary(); // the failure must not take the library down
+  assert.equal(doc.getElementById('activityBox').hidden, true,
+    'strip hides when the endpoint fails');
+  assert.ok(doc.getElementById('statusBar').innerHTML.includes('v1.2.3'),
+    'library itself still rendered');
 });

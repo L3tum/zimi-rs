@@ -1,16 +1,20 @@
-/* exported apiFetch, apiJson, esc, fillSelect, fmtBytes, fmtEta, fmtNum,
-   snippetHtml, toast, zimControls, deriveCategory, deriveLanguage,
-   effectiveCategory, stubTitle,
+/* exported apiFetch, apiJson, esc, fillSelect, fmtBytes, fmtDate, fmtEta,
+   fmtNum, snippetHtml, startPoll, toast, zimControls, deriveCategory,
+   deriveLanguage, effectiveCategory, stubTitle,
    TEXT_FILTER_DEBOUNCE_MS */
 'use strict';
 
 // ── Magic constants (sizes / timing) ───────────────────────────────────────
-// How long a toast stays on screen before auto-dismissing (ms).
+// How long an ok toast stays on screen before auto-dismissing (ms).
 const TOAST_AUTO_DISMISS_MS = 3000;
+// Error toasts often carry the server's only copy of a failure message —
+// hold them long enough to read (and they dismiss on click too).
+const TOAST_ERROR_DISMISS_MS = 10000;
 // Base unit for human-readable byte formatting (1 KB = 1024 B, and so on).
 const BYTES_PER_UNIT = 1024;
 // Debounce before a text filter re-renders its page (ms). Used by the
-// library page's ZIM text filter and the catalog page's `q` filter.
+// library page's ZIM text filter, the catalog page's `q` filter and the
+// activity page's `q` filter — one cadence for every text filter in the UI.
 const TEXT_FILTER_DEBOUNCE_MS = 150;
 
 // ── HTML escape ──────────────────────────────────────────────────────────
@@ -67,6 +71,15 @@ function fmtBytes(n) {
   return n.toFixed(n >= 100 || i === 0 ? 0 : 1) + ' ' + u[i];
 }
 function fmtNum(n) { return n == null ? '–' : n.toLocaleString(); }
+
+// RFC 3339 (server timestamps) → a short local date; the raw string when it
+// does not parse (never render "Invalid Date" in place of data).
+function fmtDate(s) {
+  if (!s) return '';
+  const d = new Date(s);
+  return isNaN(d) ? String(s)
+    : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(d);
+}
 function fmtEta(s) {
   if (s == null || !isFinite(s) || s < 0) return '';
   s = Math.round(s);
@@ -76,13 +89,53 @@ function fmtEta(s) {
 }
 
 // ── Toast notifications ──────────────────────────────────────────────────
+// Errors hold the screen ~10 s (they often carry the server's only copy of
+// the message) and dismiss on click; ok toasts use the short cadence.
+// The #toast element carries role="status" / aria-live="polite" in each
+// page's markup so the announcement reaches assistive tech.
 let _toastTimer;
 function toast(msg, ok = true) {
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.className = 'toast show ' + (ok ? 'ok' : 'err');
   clearTimeout(_toastTimer);
-  _toastTimer = setTimeout(() => t.className = 'toast', TOAST_AUTO_DISMISS_MS);
+  _toastTimer = setTimeout(
+    () => t.className = 'toast',
+    ok ? TOAST_AUTO_DISMISS_MS : TOAST_ERROR_DISMISS_MS,
+  );
+}
+// Click-to-dismiss for the lingering error toast (ok toasts vanish sooner).
+toast.dismiss = () => {
+  const t = document.getElementById('toast');
+  if (t) { clearTimeout(_toastTimer); t.className = 'toast'; }
+};
+
+// ── Poll with failure backoff ──────────────────────────────────────────
+// Runs `tick` every `intervalMs` while it succeeds; on a rejected tick the
+// interval doubles (capped at `maxIntervalMs`) instead of hammering a
+// failing endpoint, and resets on the next success. Returns stop().
+function startPoll({ intervalMs, maxIntervalMs = 60000, tick, onDone }) {
+  let current = intervalMs;
+  let timer = null;
+  const schedule = () => {
+    timer = setTimeout(async () => {
+      let keepGoing = true;
+      try {
+        keepGoing = (await tick()) !== false;
+        current = intervalMs; // success: back to the base cadence
+      } catch {
+        current = Math.min(current * 2, maxIntervalMs);
+      }
+      if (!keepGoing) {
+        timer = null;
+        if (onDone) onDone();
+        return;
+      }
+      schedule();
+    }, current);
+  };
+  schedule();
+  return () => { if (timer) { clearTimeout(timer); timer = null; } };
 }
 
 // ── Filter-select population (catalog + library pages) ─────────────────
@@ -175,6 +228,11 @@ function stubTitle(name) {
   return rest ? `${head} (${rest})` : head;
 }
 
+// Error toasts (the long-lived ones) dismiss on click — every page's
+// #toast div precedes its script tags, so the element exists here.
+const _toastEl = document.getElementById('toast');
+if (_toastEl) _toastEl.addEventListener('click', toast.dismiss);
+
 // ── Per-ZIM controls (embed toggle + index trigger) ──────────────────────
 // Rendered on the library page's ZIM cards (web/index.js) — the helper's
 // only consumer (the settings page's per-ZIM rows were removed in the
@@ -192,6 +250,7 @@ function zimControls(z) {
   return `
       <label class="toggle" title="Enable semantic (embedding) search for this ZIM">
         <input type="checkbox"
+          aria-label="Enable embedding search for ${esc(z.name)}"
           data-embed="${esc(z.name)}" ${z.embed_enabled ? 'checked' : ''}>
         <span class="slider"></span>
       </label>

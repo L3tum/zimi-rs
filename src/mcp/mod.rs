@@ -260,7 +260,7 @@ async fn dispatch(state: &AppState, method: &str, params: &Value) -> Result<Valu
             },
             "serverInfo": {
                 "name": "zimservice",
-                "version": env!("CARGO_PKG_VERSION")
+                "version": crate::version::version()
             }
         })),
 
@@ -1055,7 +1055,7 @@ mod tests {
                     "capabilities": { "tools": {} },
                     "serverInfo": {
                         "name": "zimservice",
-                        "version": env!("CARGO_PKG_VERSION")
+                        "version": crate::version::version()
                     }
                 }
             })

@@ -414,6 +414,7 @@ async fn put_settings_unauthenticated_response_redacts_topology() {
 
     let res = zimservice::serve::handlers::put_settings(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::http::HeaderMap::new(),
         axum::Json(serde_json::json!({"search.max_limit": 25})),
     )
@@ -834,6 +835,7 @@ async fn cancel_download_non_cancellable_is_409() {
     // Terminal (complete) row → 409 Conflict.
     let err = cancel_download(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(complete_id),
     )
     .await
@@ -850,6 +852,7 @@ async fn cancel_download_non_cancellable_is_409() {
     // Non-existent id → 404 NotFound.
     let missing = cancel_download(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(9_999_999),
     )
     .await
@@ -865,6 +868,7 @@ async fn cancel_download_non_cancellable_is_409() {
     // Active (queued) row → 200 cancelled.
     let res = cancel_download(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(queued_id),
     )
     .await
@@ -1131,6 +1135,7 @@ async fn collections_crud() {
     // Create.
     let (_, created) = create_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Json(CreateCollectionBody {
             name: NAME.into(),
             label: LABEL.into(),
@@ -1158,6 +1163,7 @@ async fn collections_crud() {
     // domain-specific Conflict message.
     let dup = create_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Json(CreateCollectionBody {
             name: NAME.into(),
             label: LABEL.into(),
@@ -1188,6 +1194,7 @@ async fn collections_crud() {
     // Single-field: label only (name must be untouched).
     let _ = update_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(id),
         axum::Json(UpdateCollectionBody {
             name: None,
@@ -1205,6 +1212,7 @@ async fn collections_crud() {
     // Single-field: is_favorite only.
     let _ = update_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(id),
         axum::Json(UpdateCollectionBody {
             name: None,
@@ -1239,6 +1247,7 @@ async fn collections_crud() {
         .expect("load_from_db after seeding the member");
     let _ = update_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(id),
         axum::Json(UpdateCollectionBody {
             name: None,
@@ -1259,6 +1268,7 @@ async fn collections_crud() {
     // Single-field: name only.
     let _ = update_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(id),
         axum::Json(UpdateCollectionBody {
             name: Some(NAME2.into()),
@@ -1276,6 +1286,7 @@ async fn collections_crud() {
     // Multi-field: all four at once.
     let _ = update_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(id),
         axum::Json(UpdateCollectionBody {
             name: Some(NAME.into()),
@@ -1296,6 +1307,7 @@ async fn collections_crud() {
     // second collection to collide with.
     let (_, _created) = create_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Json(CreateCollectionBody {
             name: NAME2.into(),
             label: "Other".into(),
@@ -1307,6 +1319,7 @@ async fn collections_crud() {
     .expect("create second collection");
     let dup = update_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(id),
         axum::Json(UpdateCollectionBody {
             name: Some(NAME2.into()),
@@ -1333,6 +1346,7 @@ async fn collections_crud() {
     // Unknown id → NotFound (404).
     let nf = update_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(999_999),
         axum::Json(UpdateCollectionBody {
             name: None,
@@ -1351,6 +1365,7 @@ async fn collections_crud() {
     // Empty body → 400 (nothing to update).
     let empty = update_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(id),
         axum::Json(UpdateCollectionBody {
             name: None,
@@ -1372,6 +1387,7 @@ async fn collections_crud() {
     // Unknown member ZIM → 400.
     let badz = update_collection(
         axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
         axum::extract::Path(id),
         axum::Json(UpdateCollectionBody {
             name: None,
@@ -1388,9 +1404,13 @@ async fn collections_crud() {
     );
 
     // Delete → absent.
-    let del = delete_collection(axum::extract::State(state.clone()), axum::extract::Path(id))
-        .await
-        .expect("delete");
+    let del = delete_collection(
+        axum::extract::State(state.clone()),
+        zimservice::serve::middleware::AuditMeta::synthetic("test"),
+        axum::extract::Path(id),
+    )
+    .await
+    .expect("delete");
     assert!(del.ok, "delete should report ok");
     let list2 = list_collections(axum::extract::State(state.clone()))
         .await

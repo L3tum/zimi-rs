@@ -278,9 +278,11 @@ async fn index_single_zim(
 
     let outcome = run_index(zims, pool, meta, rayon_pool).await;
 
-    // Record the failure (best-effort) so the UI can surface it.
-    if outcome.is_err() {
-        mark_index_error(pool, meta).await;
+    // Record the failure (best-effort) so the UI can surface it, carrying
+    // the error's Display text into `zims.index_error` (`{:#}` keeps anyhow
+    // causes visible to the operator — the UI truncates for display).
+    if let Err(e) = &outcome {
+        mark_index_error(pool, meta, &format!("{e:#}")).await;
     }
 
     // Release the lock while we still hold the connection. Advisory locks are
@@ -345,14 +347,34 @@ async fn run_index(
 /// fires the catalog-invalidation channel best-effort (2026-12 themed
 /// review, Architecture H2): the `error` write is a low-frequency `zims`
 /// mutation peers must converge.
-async fn mark_index_error(pool: &Pool, meta: &crate::zim::ZimMeta) {
+/// `reason` is the error text shown in `/list` and the Library card under
+/// the error badge; clamped to 2 KiB of chars (a driver's full request dump
+/// must not bloat the row — `chars`, not bytes, so the slice is a char
+/// boundary by construction).
+async fn mark_index_error(pool: &Pool, meta: &crate::zim::ZimMeta, reason: &str) {
+    let reason: String = reason.chars().take(2048).collect();
     let _ = raw::execute(
         pool,
-        "UPDATE zims SET index_status = 'error', updated_at = now() WHERE name = $1",
-        |q| q.bind(&meta.name),
+        "UPDATE zims SET index_status = 'error', index_error = $2, updated_at = now() \
+         WHERE name = $1",
+        |q| q.bind(&meta.name).bind(&reason),
     )
     .await;
     let _ = raw::execute(pool, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await;
+    // Audit the indexing failure. This is the single choke point where a
+    // ZIM's `index_status` becomes `error` (the reason already carries the
+    // `{:#}` anyhow chain, truncated upstream), so every failed run is
+    // recorded once, with the human-readable cause.
+    crate::audit::record_on(
+        pool.clone(),
+        crate::audit::AuditEvent::new(
+            "zim",
+            "zim.index-failed",
+            Some(meta.name.clone()),
+            "error",
+            Some(serde_json::json!({ "reason": crate::audit::sanitize(&reason) })),
+        ),
+    );
 }
 
 /// The indexing pipeline for one ZIM. The caller holds the advisory lock.
@@ -1261,7 +1283,7 @@ async fn update_zim_status(
         pool,
         "UPDATE zims SET display_title = $1, language = $2, description = $3, creator = $4, \
          publisher = $5, date = $6, article_count = $7, index_status = 'indexing', \
-         index_progress = 0.0, updated_at = now() WHERE name = $8",
+         index_progress = 0.0, index_error = NULL, updated_at = now() WHERE name = $8",
         |q| {
             q.bind(title)
                 .bind(language)
@@ -1370,7 +1392,7 @@ async fn finalize_zim(
     // Ready-flip on the same transaction.
     raw::execute(
         &mut *tx,
-        "UPDATE zims SET index_status = 'ready', index_progress = 1.0, \
+        "UPDATE zims SET index_status = 'ready', index_progress = 1.0, index_error = NULL, \
          indexed_entries = $1, indexed_at = now(), updated_at = now() WHERE name = $2",
         |q| q.bind(total as i64).bind(&meta.name),
     )
@@ -1386,6 +1408,19 @@ async fn finalize_zim(
         meta.name,
         total,
         start.elapsed().as_secs_f64()
+    );
+    crate::audit::record_on(
+        pool.clone(),
+        crate::audit::AuditEvent::new(
+            "zim",
+            "zim.indexed",
+            Some(meta.name.clone()),
+            "ok",
+            Some(serde_json::json!({
+                "articles": total,
+                "seconds": start.elapsed().as_secs_f64().round(),
+            })),
+        ),
     );
     Ok(())
 }
@@ -1892,18 +1927,26 @@ mod tests {
             indexed_entries: i64,
             indexed_at: Option<chrono::DateTime<chrono::Utc>>,
             updated_at: chrono::DateTime<chrono::Utc>,
+            index_error: Option<String>,
         }
         async fn fetch_row(pool: &crate::db::pool::Pool, name: &str) -> ZimRow {
-            let (name, index_status, index_progress, indexed_entries, indexed_at, updated_at) =
-                crate::db::raw::fetch_optional(
-                    pool,
-                    "SELECT name, index_status, index_progress, indexed_entries, indexed_at, \
-                     updated_at FROM zims WHERE name = $1",
-                    |q| q.bind(name),
-                )
-                .await
-                .expect("select zims row")
-                .expect("row must exist");
+            let (
+                name,
+                index_status,
+                index_progress,
+                indexed_entries,
+                indexed_at,
+                updated_at,
+                index_error,
+            ) = crate::db::raw::fetch_optional(
+                pool,
+                "SELECT name, index_status, index_progress, indexed_entries, indexed_at, \
+                     updated_at, index_error FROM zims WHERE name = $1",
+                |q| q.bind(name),
+            )
+            .await
+            .expect("select zims row")
+            .expect("row must exist");
             ZimRow {
                 name,
                 index_status,
@@ -1911,6 +1954,7 @@ mod tests {
                 indexed_entries,
                 indexed_at,
                 updated_at,
+                index_error,
             }
         }
         let before_a = fetch_row(&pool, A).await;
@@ -1918,7 +1962,7 @@ mod tests {
 
         // The corrupt ZIM's failure is recorded against its own name only.
         let meta = crate::zim::ZimMeta::stub(A.to_string(), format!("/nonexistent/{A}.zim"), 2048);
-        mark_index_error(&pool, &meta).await;
+        mark_index_error(&pool, &meta, "zim open failed: bad magic").await;
 
         let after_a = fetch_row(&pool, A).await;
         let after_b = fetch_row(&pool, B).await;
@@ -1938,6 +1982,13 @@ mod tests {
         assert_eq!(after_a.index_progress, before_a.index_progress);
         assert_eq!(after_a.indexed_entries, before_a.indexed_entries);
         assert_eq!(after_a.indexed_at, before_a.indexed_at);
+        // 019: the failure reason is persisted with the flip (the UI reads
+        // it from /list).
+        assert_eq!(
+            after_a.index_error.as_deref(),
+            Some("zim open failed: bad magic"),
+            "index_error must carry the reason on the marked row"
+        );
 
         // ...and the other ZIM's row is completely untouched (no cross-ZIM
         // leak: the UPDATE is scoped by `name`, not a blanket status sweep).

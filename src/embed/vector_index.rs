@@ -512,17 +512,52 @@ pub async fn maybe_build_vector_index(
     // a brute-force seq scan is never the fallback.
     let sql = index_build_sql(count, hnsw_threshold);
     tracing::info!("building vector index CONCURRENTLY for {count} vectors");
+    // Audit the START of the multi-hour build — `/health index.building`
+    // is the live signal, the audit row is the durable one (who saw it
+    // begin, and when it ended, survives restarts).
+    crate::audit::record_on(
+        pool.clone(),
+        crate::audit::AuditEvent::new(
+            "task",
+            "task.index-build",
+            Some("idx_articles_embedding".into()),
+            "started",
+            Some(serde_json::json!({ "vectors": count })),
+        ),
+    );
     // CONCURRENTLY must not run inside an explicit transaction; a fresh
     // pooled connection is in autocommit, so this is safe.
     // Raw SQL: `CREATE INDEX CONCURRENTLY` is session-scoped DDL the
     // `db::raw` helper shapes cannot express. Any failure (pool acquire or
     // build error) is tolerated and logged, as before.
     match raw::execute(pool, &sql, |q| q).await {
-        Ok(_) => true,
+        Ok(_) => {
+            crate::audit::record_on(
+                pool.clone(),
+                crate::audit::AuditEvent::new(
+                    "task",
+                    "task.index-built",
+                    Some("idx_articles_embedding".into()),
+                    "ok",
+                    Some(serde_json::json!({ "vectors": count })),
+                ),
+            );
+            true
+        }
         Err(e) => {
             // Tolerated: a concurrent build may already be in progress, or
             // the index appeared between the check and the build.
             tracing::warn!("vector index CONCURRENTLY build failed: {e}");
+            crate::audit::record_on(
+                pool.clone(),
+                crate::audit::AuditEvent::new(
+                    "task",
+                    "task.index-built",
+                    Some("idx_articles_embedding".into()),
+                    "error",
+                    Some(serde_json::json!({ "reason": crate::audit::sanitize(&e.to_string()) })),
+                ),
+            );
             false
         }
     }

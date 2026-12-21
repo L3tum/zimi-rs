@@ -75,6 +75,8 @@ idempotent and advisory-locked), so a fresh database migrates on the first
 |----------|--------|-------------|
 | `/health` | GET | Health check (returns `200` when the DB is reachable, `503` when the DB is down; the body always reports the real `db_connected`/`qbit_connected` probes) |
 | `/diagnostic` | GET | Operator diagnostics (admin token required): pool saturation + checkout waits, vector-index state, per-ZIM content integrity, settings type mismatches |
+| `/db-stats` | GET | Operator database view: `pg_database_size`, per-table row estimates + on-disk size + index count, per-index size + validity, `articles` embedded-row count, ZIM status counts, vector-index state. Admin token in password mode; open in open mode (see [Access control](#access-control)) |
+| `/audit` | GET | The event trail (Activity page): `{ events, max_id, total }`. `category` / `status` / `q` filters (ANDed), `limit` (default 50, max 500) + `offset` page newest-first with a `total` for pager bounds; `min_id` switches to **follow** mode — ids above the cursor, oldest-first, no `total` (a delta read skips the `COUNT(*)`). Admin token in password mode; open in open mode |
 | `/list` | GET | List ZIM archives |
 | `/search?q=...` | GET | Hybrid search (`total` is the returned page length, not a corpus-wide match count) |
 | `/suggest?q=...` | GET | Title autocomplete |
@@ -151,6 +153,7 @@ driver accepts before use, and TLS is applied per `sslmode` (`require` /
 | `/search.html` | Search UI |
 | `/catalog.html` | Catalog browser — the OPDS feed from `torrent.opds_url` as compact rows, each marked Downloaded / Available (from the local library) with a one-click Download button (`POST /downloads`); chunked rendering ("show more") for large feeds |
 | `/settings.html` | Settings management UI |
+| `/activity.html` | Activity viewer: the `/audit` trail as a filterable list (category / status / text), auto-follow for new events via `min_id`, expandable per-row `detail` JSON. Standalone page (no sidebar), also linked from the Library's collapsible "Recent activity" strip |
 
 The Library cards show a `display_title` (metadata title once indexed, a
 prettified filename before) over the raw ZIM name, with a category badge
@@ -209,6 +212,18 @@ the API.
   redacted), but **mutating security-sensitive keys** (auth settings, SSRF policy,
   qBittorrent/embedding endpoints and credentials) is **forbidden with 403 while
   unauthenticated** — those require password mode.
+- **Operator reads** (`/audit`, `/db-stats`) are gated by a different rule
+  than content reads, because they disclose how the deployment is put together
+  (event text, table and index names, sizes): **password mode requires the
+  admin credential; open mode is open.** Open mode is not a hole in that rule —
+  there is no credential to present there and every mutating route is already
+  anonymous, so gating the trail would hide nothing while breaking the Activity
+  page and the Library's DB panel (the rule is pinned by
+  `operator_reads_are_open_in_open_mode`).
+  **`/diagnostic` is the exception** (older rule, still in force): it requires
+  an authenticated admin, so it answers `401` in open mode for everyone — read
+  the startup warnings and the server log there instead. Unifying it with the
+  rule above is an open decision, not an accident.
 - **`access.mode = "password"`**: mutating requests (POST/PUT/PATCH/DELETE) require the
   admin password; reads (GET/HEAD/OPTIONS) are open by default on a **loopback** bind
   but **gated by default on a non-loopback** bind (`access.require_auth_for_reads`
@@ -460,8 +475,14 @@ is reachable by any network peer. Open mode is rejected at startup on a
   counts, and qBittorrent/DB liveness (for monitors) — treat it as not
   confidential.
 - **Single shared password, no per-user accounts** (single-operator
-  design; no per-user audit trail). A legacy plaintext password in the DB
-  is transparently upgraded to a salted hash on first successful auth.
+  design). The event trail in `/audit` records one shared stream, not
+  per-user activity: its `actor` distinguishes `admin` / `read-only` /
+  `anonymous` (plus `system` for background work) and `addr` the client
+  address, which is enough to attribute a change to a credential class, not
+  to a person. A legacy plaintext password in the DB is transparently
+  upgraded to a salted hash on first successful auth, and that upgrade is
+  compare-and-set on the value it verified, so a concurrent rotation is never
+  overwritten.
 
 ### MCP server authentication
 

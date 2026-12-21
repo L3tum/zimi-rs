@@ -40,7 +40,11 @@ hardlink-based file sharing, an OpenAI-compatible embedding pipeline, and an MCP
   (applies `migrations/*.sql`), `raw` (the raw-SQL data-access helpers, see
   Persistence), and domain query modules: `collections.rs`, `downloads.rs`,
   `downloads_lifecycle.rs` (the download status state-machine row helpers),
-  `qid.rs` (Wikidata Q-ID / interlanguage lookups), `random_article.rs`.
+  `qid.rs` (Wikidata Q-ID / interlanguage lookups), `random_article.rs`,
+  `audit_log.rs` (the `GET /audit` page/follow query — the *write* side and the
+  retention prune live in `src/audit.rs`, where the background callers are),
+  `stats.rs` (the `pg_stat_user_tables` / `pg_index` introspection behind
+  `GET /db-stats`, run as one `tokio::join!`).
 
 - **`src/zim/`** — `ZimManager` (`mod.rs`): on-disk discovery, per-file
   (mtime, size) snapshots for resync early-out, an LRU cache of open ZIM
@@ -84,10 +88,17 @@ hardlink-based file sharing, an OpenAI-compatible embedding pipeline, and an MCP
   validation + `X-Forwarded-For` client-IP resolution).
 
 - **`src/serve/`** — the HTTP layer. `mod.rs` builds the axum router (routes +
-  layers); `handlers/` (search, content, downloads, settings, zims, web UI
-  pages); `middleware.rs` (shared-password auth, `access_token` log
-  sanitization, rate-limiting middleware); `openapi.rs` (utoipa-generated
-  OpenAPI 3.1 served at `/openapi.json`).
+  layers); `handlers/` (search, content, downloads, settings, zims, audit,
+  external-connection probes, web UI pages); `middleware.rs` (shared-password
+  auth, `access_token` log sanitization, rate-limiting middleware, and the
+  `AuthContext`/`AuditMeta` extractors that tell a handler who the caller was);
+  `db_stats.rs` (`GET /db-stats`); `openapi.rs` (utoipa-generated OpenAPI 3.1
+  served at `/openapi.json`). **No serve-layer file owns SQL** — boundary lints
+  P2/P4 (`scripts/check-boundaries.sh`) reject a SQL string literal or a
+  `db::raw::*` call anywhere under `src/serve/` (in either spelling), so a
+  handler reaches data through `src/db/` only. `handlers/audit.rs` and
+  `db_stats.rs` exist in that shape deliberately: gating + response shape,
+  zero SQL.
 
 - **`src/settings/`** — Postgres-backed runtime settings: `defs.rs` (setting
   table, seeds, security-sensitive classification), `cache.rs`
@@ -132,8 +143,33 @@ hardlink-based file sharing, an OpenAI-compatible embedding pipeline, and an MCP
   crate-internal deps) so `settings/` and `serve/` can use it without
   inverting the `startup` dependency graph (P5, 2026-10 layering fix).
 
+- **`src/audit.rs`** — the structured event trail (migration 020's
+  `audit_log` table). One `AuditEvent` (category / action / actor / addr /
+  target / status / detail) built by the auth middleware (denials, lockout
+  trips) and by every mutating or background operation that an operator needs
+  to reconstruct: `settings.updated`, `zim.indexed`, `download.*`,
+  `vector_index.*`. Design notes that are cheap to break:
+  **one `INSERT` site** (`insert()`, with the mirror-to-`tracing` in `mirror()`
+  beside it) behind `record` / `record_now` / `record_on` — three copies of the
+  statement have already drifted once, and the retention prune only lives
+  inside `insert()`, so a fourth write path silently un-bounds the table;
+  **bounded retention** (delete past `AUDIT_RETENTION_MAX_ROWS` every
+  `AUDIT_PRUNE_EVERY` inserts, OWASP A09) with the failure kept in-process,
+  because Postgres logs a failed statement's full text — including the bound
+  parameter — into a journald that is itself the disk we are protecting;
+  **best-effort by contract** (a trail that can fail a request is worse than a
+  gap); and `access.denied` throttled process-wide to one row per second so an
+  attack cannot use the trail as storage. Read side: `src/db/audit_log.rs`.
+
 - **`src/util.rs`** — `redact_url`: rewrites `user:pass@` in a URL's authority
   to `***@` so credentials never reach logs (re-exported at the crate root).
+
+  plus `sanitize` (the single control-char-stripping, 512-char-clamping text
+  filter used by every audit field *and* every audit filter value — free text
+  round-trips through a UI cell and a mirrored log line, so it is scrubbed on
+  the way in and the way out) and `escape_like` (LIKE-wildcard escaping,
+  shared by `search::sql` and the audit page query; the two copies had already
+  drifted on empty-input handling).
 
 - **`src/testing.rs`** — `#[doc(hidden)]` internal test support: `dead_pool`,
   `test_state`, the MCP tool seam, and `DbExclusiveGuard` (see Testing).
@@ -333,6 +369,24 @@ bulk insert, and Postgres-specific operators — `websearch_to_tsquery`/tsvector
 pg_trgm `similarity()`, pgvector distance operators, and `$n::vector` /
 `::tsvector` casts. The SQLSTATE/HTTP mapping in `Error` redacts DB details;
 23505 unique-violations are domain duplicates (409), not DB faults (503).
+`scripts/check-boundaries.sh` closes the half this rule cannot see: rules P2
+and P4 reject a SQL *string literal* or a `db::raw::*` call site anywhere
+under `src/serve/` or `src/mcp/` (P4 matches both the `db::raw::fetch_all(`
+and the import-abbreviated `raw::fetch_all(` spelling — the second is how a
+stats module kept four catalog queries in the presentation layer without any
+lint noticing).
+
+**Event trail (`audit_log`, migration 020).** Two properties hold the table
+useful and bounded, and both are easy to undo by accident, so they are stated
+here as well as in `src/audit.rs`: retention is bounded by the write path
+(delete-past-cap every N inserts, OWASP A09) — which means **every** writer
+must go through `audit::insert()`, since the prune lives inside it; and the
+prune's own failure is reported in-process only, because Postgres logs a
+failed statement's text (bound parameters included) into the journald whose
+disk the prune exists to protect. Reads go to the replica like every other
+foreground read (`db_read_or_primary`), and the follow-mode shape (`min_id`,
+no `COUNT(*)`) is what lets the Activity page auto-refresh without turning a
+10k-row cap into a per-poll full-table count.
 
 **Migrations.** Numbered `.sql` files in `migrations/` (005 is a reserved
 void/retired number, never reused — the numbering test in `src/db/migrate.rs`

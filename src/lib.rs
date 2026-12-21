@@ -21,6 +21,8 @@
 /// Access-control policy objects shared across layers (rate limiter, per-IP
 /// auth-failure lockout, trusted-proxy CIDR / `X-Forwarded-For` resolution).
 pub mod access;
+
+pub mod audit;
 /// Process configuration: environment overrides + validation.
 pub mod config;
 /// Shared content service: article text reading, ZIM entry reads, and text chunking.
@@ -63,6 +65,9 @@ pub mod testing;
 pub mod torrent;
 /// URL helpers (re-exported at the crate root).
 pub mod util;
+/// The service's reported version (build-stamped release tag, falling back
+/// to the crate version).
+pub mod version;
 /// ZIM archive manager: on-disk discovery, index state, and DB reconciliation.
 pub mod zim;
 
@@ -70,7 +75,7 @@ pub mod zim;
 // `zimservice::HealthProbes` / `zimservice::redact_url` stable (ARCH-7).
 pub use health::{DegradationTracker, HealthProbes};
 pub use state::AppState;
-pub use util::redact_url;
+pub use util::{redact_url, sanitize};
 
 /// Doc-adjacent tripwires (2026-09 review, Arch Major-1), trimmed by the
 /// M1 follow-up (2026-09 review) to the checks that stay zero-maintenance:

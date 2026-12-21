@@ -7,6 +7,10 @@ const SUGGEST_MIN_QUERY_LENGTH = 2;
 const SUGGEST_LIMIT = 8;
 // Debounce before a search-as-you-type suggestion fetch fires (ms).
 const SUGGEST_DEBOUNCE_MS = 200;
+// Results fetched per page; "Load more" requests the next offset. The
+// server's default_limit is the same size, but pinning it here keeps the
+// paging arithmetic exact if the server default ever changes.
+const SEARCH_PAGE_SIZE = 25;
 
 let zims = [];
 const params = new URLSearchParams(location.search);
@@ -43,7 +47,9 @@ async function loadZims() {
     });
     if (initialQ) doSearch();
   } catch (e) {
-    showState('error', 'Could not load ZIM list: ' + esc(e.message));
+    // showState assigns textContent: pass the raw message (esc'ing here was
+    // a double-escape — "Could not load ZIM list: &amp;#39;…&amp;#39;").
+    showState('error', 'Could not load ZIM list: ' + e.message);
   }
 }
 
@@ -59,37 +65,62 @@ function showState(which, msg) {
 }
 
 let searchSeq = 0;
-async function doSearch() {
+let offset = 0;          // results already on screen (paging cursor)
+let lastCount = 0;       // size of the most recent page
+let searchedOnce = false; // a query ran since load (filters re-run it)
+
+function currentUrl(atOffset) {
   const q = qInput.value.trim();
-  if (!q) return;
-  closeSuggestions();
   const zim = document.getElementById('zim').value;
   const lang = document.getElementById('lang').value;
   const mode = document.getElementById('mode').value;
-  const url = `/search?q=${encodeURIComponent(q)}&highlight=true` +
-    (zim ? '&zim=' + encodeURIComponent(zim) : '') +
-    (lang ? '&language=' + encodeURIComponent(lang) : '') +
-    '&mode=' + encodeURIComponent(mode);
+  return `/search?q=${encodeURIComponent(q)}&highlight=true`
+    + (zim ? '&zim=' + encodeURIComponent(zim) : '')
+    + (lang ? '&language=' + encodeURIComponent(lang) : '')
+    + `&mode=${encodeURIComponent(mode)}`
+    + `&limit=${SEARCH_PAGE_SIZE}&offset=${atOffset}`;
+}
+
+// doSearch(reset=true) replaces the list from offset 0; loadMore() extends
+// it. Filter selects re-run the current query (they used to be inert until
+// the next manual Search click).
+async function doSearch(reset = true) {
+  const q = qInput.value.trim();
+  if (!q) {
+    document.getElementById('stats').textContent = 'Type something to search.';
+    return;
+  }
+  closeSuggestions();
+  if (reset) offset = 0;
+  const url = currentUrl(offset);
   const seq = ++searchSeq;
-  showState('loading');
+  showState(reset ? 'loading' : null);
   const t0 = performance.now();
   try {
     const data = await apiJson(url);
     if (seq !== searchSeq) return; // stale response
     const ms = (performance.now() - t0).toFixed(0);
-    document.getElementById('stats').textContent = `${data.results.length} results in ${ms}ms` +
-      (data.total != null && data.total !== data.results.length ? ` (of ${data.total} total)` : '');
-    renderResults(data.results || []);
+    const results = data.results || [];
+    lastCount = results.length;
+    searchedOnce = true;
+    // The API's `total` is the count in this page (see GET /search docs), so
+    // an "(of X total)" suffix would always repeat the shown count — dropped.
+    document.getElementById('stats').textContent = reset
+      ? `${results.length} results in ${ms}ms`
+      : `${offset + results.length} results shown`;
+    renderResults(results, !reset);
+    history.replaceState(null, '', currentUrl(offset));
   } catch (e) {
     if (seq !== searchSeq) return;
-    showState('error', 'Search failed: ' + esc(e.message));
+    // showState assigns textContent — pass the raw message (esc'd was a
+    // double-escape bug: users saw &amp;#39; in the error line).
+    showState('error', 'Search failed: ' + e.message);
     document.getElementById('stats').textContent = '';
   }
-  history.replaceState(null, '', url);
 }
 
-function renderResults(results) {
-  document.getElementById('results').innerHTML = results.map(res => {
+function renderResults(results, append = false) {
+  const html = results.map(res => {
     const href = `/w/${encodeURIComponent(res.zim_name)}/${encodeURIComponent(res.path)}`;
     const score = Number(res.score).toFixed(3);
     return `
@@ -100,7 +131,13 @@ function renderResults(results) {
     </div>
   `;
   }).join('');
-  showState(results.length ? 'results' : 'empty');
+  const box = document.getElementById('results');
+  if (append) box.insertAdjacentHTML('beforeend', html);
+  else box.innerHTML = html;
+  if (!append) showState(results.length ? 'results' : 'empty');
+  // A full page means "there may be more" (the API pages, it does not
+  // report a grand total); a short page ends the list.
+  document.getElementById('moreWrap').hidden = lastCount < SEARCH_PAGE_SIZE;
 }
 
 // ── Autocomplete (no inline handlers; safe with arbitrary titles) ──────────
@@ -120,7 +157,12 @@ qInput.addEventListener('input', function() {
   if (q.length < SUGGEST_MIN_QUERY_LENGTH) { closeSuggestions(); return; }
   suggestTimer = setTimeout(async () => {
     try {
-      const data = await apiJson(`/suggest?q=${encodeURIComponent(q)}&limit=${SUGGEST_LIMIT}`);
+      // Scope suggestions to the selected ZIM (the endpoint takes ?zim=);
+      // an All-ZIMs suggestion on a ZIM-filtered page was a dead end.
+      const sugZim = document.getElementById('zim').value;
+      const data = await apiJson(`/suggest?q=${encodeURIComponent(q)}`
+        + `&limit=${SUGGEST_LIMIT}`
+        + (sugZim ? '&zim=' + encodeURIComponent(sugZim) : ''));
       if (qInput.value.trim() !== q) return; // user kept typing
       renderSuggestions(data.suggestions || []);
     } catch { /* non-fatal */ }
@@ -174,6 +216,35 @@ qInput.addEventListener('keydown', function(e) {
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.search-box')) closeSuggestions();
 });
-document.getElementById('go').addEventListener('click', doSearch);
+document.getElementById('go').addEventListener('click', () => doSearch());
+
+// Filter/engine changes re-run the current query immediately (P11).
+['zim', 'lang', 'mode'].forEach(id =>
+  document.getElementById(id).addEventListener('change', () => {
+    if (searchedOnce) doSearch();
+  }));
+
+// Paging: a full page keeps "Load more" up (the API reports no grand total).
+document.getElementById('moreBtn').addEventListener('click', () => {
+  offset += lastCount;
+  doSearch(false);
+});
+
+// Random article, scoped to the selected ZIM when one is picked.
+document.getElementById('random').addEventListener('click', async () => {
+  const zim = document.getElementById('zim').value;
+  try {
+    const a = await apiJson('/random' + (zim ? '?zim=' + encodeURIComponent(zim) : ''));
+    location.href = `/w/${encodeURIComponent(a.zim)}/${encodeURIComponent(a.path)}`;
+  } catch (e) {
+    toast('No random article: ' + e.message, false);
+  }
+});
+
+// First paint with a ?q= in the URL happens in loadZims (after the ZIM
+// select is populated, so a ?zim= filter applies to the first search).
+if (!initialQ) {
+  document.getElementById('stats').textContent = 'Type something to search.';
+}
 
 loadZims();

@@ -92,9 +92,9 @@ jobs:
       - run: make web-test
         env:
           ZIMSERVICE_WEB_CHECK_STRICT: "1"
-  # Real JS lint (eslint) of the embedded web UI: web/common.js + the
-  # per-page scripts (web/index.js, web/search.js, web/settings.js,
-  # web/catalog.js). Kept as
+  # Real JS lint (eslint) of the embedded web UI: every web/*.js (common.js
+  # + the page scripts, by GLOB so a new page can never ship unlinted the way
+  # web/activity.js did), web/check-css.mjs, and tests/web/*.mjs. Kept as
   # a separate job (not folded into `lint`) because it needs `npm install`
   # before `make web-lint`; it runs with ZIMSERVICE_WEB_CHECK_STRICT=1, so
   # any lint finding fails this job and therefore the PR — a full blocking

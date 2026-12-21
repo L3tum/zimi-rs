@@ -385,7 +385,7 @@ pub async fn diagnostic_snapshot(state: &AppState) -> DiagnosticResponse {
     let checkout_wait = checkout_wait_snapshot();
 
     DiagnosticResponse {
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::version::version().into(),
         settings_mismatches: state.settings.type_mismatches(),
         pool,
         pool_read,

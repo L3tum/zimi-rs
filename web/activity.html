@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Activity — zimservice</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%2358a6ff'/%3E%3Ctext x='50' y='70' font-size='62' text-anchor='middle' fill='white' font-family='sans-serif'%3EZ%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<style>
+.container { max-width: 1100px; margin: 0 auto; padding: 24px; }
+h1 { font-size: 24px; margin-bottom: 8px; }
+.status-bar { font-size: 13px; color: var(--muted); margin-bottom: 16px; }
+.filters { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+.filters input[type=text] { width: 240px; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: #0d1117; color: var(--fg); font-size: 13px; }
+.filters input:focus { outline: none; border-color: var(--accent); }
+.filters select { padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--card); color: var(--fg); font-size: 13px; }
+.filters .count { font-size: 12px; color: var(--muted); margin-left: auto; }
+table.log { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.log th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); padding: 8px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+table.log td { padding: 8px 12px; border-bottom: 1px solid #21262d; vertical-align: top; }
+table.log tr:last-child td { border-bottom: none; }
+table.log tbody tr:hover { background: rgba(88,166,255,.04); }
+.l-time { color: var(--muted); white-space: nowrap; font-size: 12px; }
+.l-cat { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; background: #21262d; color: var(--muted); }
+.l-actor { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.l-action { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.l-target { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; word-break: break-all; max-width: 260px; }
+.l-detail { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); word-break: break-all; max-width: 320px; cursor: default; }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.pill-ok { background: #1a3a2a; color: var(--green); }
+.pill-error { background: #4d1f1f; color: #f85149; }
+.pill-started { background: #3d2e00; color: var(--yellow); }
+.pill-cancelled, .pill-skipped { background: #21262d; color: var(--muted); }
+.btn { display: inline-block; padding: 5px 12px; border-radius: 6px; font-size: 12px; cursor: pointer; border: 1px solid var(--border); background: var(--card); color: var(--fg); white-space: nowrap; }
+.btn:hover:not(:disabled) { border-color: var(--accent); }
+.btn:disabled { opacity: .4; cursor: not-allowed; }
+.pager { display: flex; gap: 10px; justify-content: center; padding: 14px 0; align-items: center; }
+.pager span { font-size: 12px; color: var(--muted); }
+.empty { color: var(--muted); font-size: 13px; padding: 24px 0; text-align: center; }
+</style>
+</head>
+<body>
+<nav class="nav">
+  <span class="brand">zimservice</span>
+  <a href="/">Library</a>
+  <a href="/search.html">Search</a>
+  <a href="/catalog.html">Catalog</a>
+  <a href="/activity.html" class="active">Activity</a>
+  <a href="/settings.html">Settings</a>
+</nav>
+<div class="container">
+  <h1>Activity</h1>
+  <div class="status-bar" id="statusBar">Loading activity…</div>
+  <div class="filters">
+    <select id="catFilter" aria-label="Filter by event category">
+      <option value="">All categories</option>
+      <option value="system">System</option>
+      <option value="access">Access</option>
+      <option value="settings">Settings</option>
+      <option value="zim">ZIM library</option>
+      <option value="download">Downloads</option>
+      <option value="task">Tasks</option>
+      <option value="catalog">Catalog</option>
+      <option value="collection">Collections</option>
+    </select>
+    <select id="statusFilter" aria-label="Filter by outcome">
+      <option value="">All outcomes</option>
+      <option value="started">Started</option>
+      <option value="ok">Ok</option>
+      <option value="error">Error</option>
+      <option value="cancelled">Cancelled</option>
+    </select>
+    <select id="refresh" aria-label="Auto-refresh interval">
+      <option value="0">No auto-refresh</option>
+      <option value="10" selected>Refresh every 10s</option>
+      <option value="30">Refresh every 30s</option>
+      <option value="120">Refresh every 2min</option>
+    </select>
+    <input type="text" id="q" aria-label="Search activity log"
+           placeholder="Search action or target…" autocomplete="off">
+    <span class="count" id="count"></span>
+  </div>
+  <table class="log" id="logTable" hidden>
+    <thead>
+      <tr>
+        <th>When</th><th>Category</th><th>Action</th><th>Who</th>
+        <th>Target</th><th>Result</th><th>Detail</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div class="empty" id="emptyBox" hidden>No matching events.</div>
+  <div class="pager" id="pager" hidden>
+    <button class="btn" id="newerBtn">&larr; Newer</button>
+    <span id="pageInfo"></span>
+    <button class="btn" id="olderBtn">Older &rarr;</button>
+  </div>
+</div>
+<script src="/common.js"></script>
+<script src="/activity.js"></script>
+</body>
+</html>

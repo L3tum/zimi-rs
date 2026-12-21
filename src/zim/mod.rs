@@ -83,6 +83,7 @@ struct ZimRow {
     content_sha256: Option<String>,
     publisher_sha256: Option<String>,
     digest_drift: bool,
+    index_error: Option<String>,
 }
 
 impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ZimRow {
@@ -109,6 +110,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ZimRow {
             content_sha256: row.try_get("content_sha256")?,
             publisher_sha256: row.try_get("publisher_sha256")?,
             digest_drift: row.try_get("digest_drift")?,
+            index_error: row.try_get("index_error")?,
         })
     }
 }
@@ -197,6 +199,12 @@ pub struct ZimMeta {
     /// /diagnostic for a human judgment call.
     #[serde(default)]
     pub digest_drift: bool,
+    /// Why the last indexing run failed (`Display` text of the error), set
+    /// alongside `index_status = "error"` and cleared when a new run starts
+    /// or one succeeds. `None` unless the row carries a failure reason —
+    /// the UI shows it under the error badge (019 migration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_error: Option<String>,
 }
 
 impl ZimMeta {
@@ -224,6 +232,7 @@ impl ZimMeta {
             content_sha256: None,
             publisher_sha256: None,
             digest_drift: false,
+            index_error: None,
         }
     }
 }
@@ -739,7 +748,7 @@ impl ZimManager {
             "SELECT id, name, display_title, description, language, creator, publisher, date, \
              entry_count, article_count, file_path, file_size, category, index_status, \
              index_progress, indexed_entries, embed_enabled, content_sha256, \
-             publisher_sha256, digest_drift \
+             publisher_sha256, digest_drift, index_error \
              FROM zims ORDER BY name",
             |q| q,
         )
@@ -771,6 +780,7 @@ impl ZimManager {
                 content_sha256: m.content_sha256,
                 publisher_sha256: m.publisher_sha256,
                 digest_drift: m.digest_drift,
+                index_error: m.index_error,
             };
             cache.insert(m.name, meta);
         }
@@ -826,7 +836,7 @@ impl ZimManager {
             "SELECT id, name, display_title, description, language, creator, publisher, date, \
              entry_count, article_count, file_path, file_size, category, index_status, \
              index_progress, indexed_entries, embed_enabled, content_sha256, \
-             publisher_sha256, digest_drift \
+             publisher_sha256, digest_drift, index_error \
              FROM zims WHERE name = ANY($1)",
             |q| q.bind(names),
         )
@@ -860,6 +870,7 @@ impl ZimManager {
             cached.content_sha256 = m.content_sha256;
             cached.publisher_sha256 = m.publisher_sha256;
             cached.digest_drift = m.digest_drift;
+            cached.index_error = m.index_error;
         }
         Ok(())
     }
@@ -1071,6 +1082,10 @@ impl ZimManager {
             })
             .await?;
             tracing::info!("resync: removed ZIM {name}");
+            crate::audit::record_on(
+                self.db.clone(),
+                crate::audit::AuditEvent::new("zim", "zim.removed", Some(name.clone()), "ok", None),
+            );
             report.push(format!("{name} (removed)"));
         }
 
@@ -1095,6 +1110,20 @@ impl ZimManager {
             if let Some(meta) = self.get(name) {
                 self.persist_to_db(&meta).await?;
                 tracing::info!("resync: {kind} ZIM {name}");
+                crate::audit::record_on(
+                    self.db.clone(),
+                    crate::audit::AuditEvent::new(
+                        "zim",
+                        if kind == "added" {
+                            "zim.added"
+                        } else {
+                            "zim.changed"
+                        },
+                        Some(name.clone()),
+                        "ok",
+                        None,
+                    ),
+                );
                 report.push(format!("{name} ({kind})"));
             }
         }

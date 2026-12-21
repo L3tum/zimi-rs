@@ -235,7 +235,7 @@ mod tests {
                 "{KEY_DOWNLOADS_ALLOW_PRIVATE_NETWORKS}: expected a boolean, got a string"
             )])
         );
-        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["version"], crate::version::version());
         // Architecture M1: the pool saturation signal is always present on the
         // authenticated 200 body (additive). The dead test pool is configured
         // with `max_connections(1)` and has never connected, so every counter
@@ -1899,7 +1899,7 @@ mod tests {
         assert!(
             text.contains(&format!(
                 "<script src=\"/common.js?v={}\">",
-                env!("CARGO_PKG_VERSION")
+                crate::version::version()
             )),
             "index page must load common.js"
         );
@@ -1933,7 +1933,7 @@ mod tests {
         assert!(
             text.contains(&format!(
                 "<script src=\"/common.js?v={}\">",
-                env!("CARGO_PKG_VERSION")
+                crate::version::version()
             )),
             "search page must load common.js"
         );
@@ -1967,7 +1967,7 @@ mod tests {
         assert!(
             text.contains(&format!(
                 "<script src=\"/common.js?v={}\">",
-                env!("CARGO_PKG_VERSION")
+                crate::version::version()
             )),
             "settings page must load common.js"
         );
@@ -2001,7 +2001,7 @@ mod tests {
         assert!(
             text.contains(&format!(
                 "<script src=\"/catalog.js?v={}\">",
-                env!("CARGO_PKG_VERSION")
+                crate::version::version()
             )),
             "catalog page must load catalog.js with its version stamp"
         );
@@ -2667,5 +2667,91 @@ mod tests {
             v["zims"][0]["file_path"],
             dir.path().join("demo.zim").display().to_string()
         );
+    }
+
+    // ── Operator reads: /audit and /db-stats ───────────────────────────────
+    //
+    // The whole point of these is to exercise the *route*: `db_stats_snapshot`
+    // and `db::audit_log::query` have direct-call coverage, so a handler that
+    // was never reachable from the router (wrong extractor order, a gate that
+    // 401s every open-mode request) stayed green. A dead pool answers 503, so
+    // 503 vs 401 is the routing/gate signal — and it is the only signal these
+    // tests can produce without a DB (the 200 envelope, ordering and `total`
+    // are covered DB-gated in `tests/integration/audit.rs`).
+
+    /// Password mode, no credential: both operator reads 401 *before* the DB
+    /// is touched (a dead pool would otherwise answer 503 and hide the gate).
+    #[tokio::test]
+    async fn operator_reads_require_admin_token_in_password_mode() {
+        let mut values = crate::settings::default_settings();
+        values.insert(KEY_ACCESS_MODE.into(), serde_json::json!("password"));
+        values.insert(KEY_ACCESS_ADMIN_PASSWORD.into(), serde_json::json!("pw"));
+        for uri in ["/audit", "/db-stats"] {
+            let app = build_router(crate::testing::test_state_with_settings(values.clone()));
+            let resp = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "GET {uri} in password mode must be 401"
+            );
+            let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+            assert!(
+                v["error"].as_str().unwrap_or("").contains("authentication"),
+                "401 body should say why: {v}"
+            );
+        }
+    }
+
+    /// Open mode: no credential exists to present, so both reads pass the
+    /// gate (the 503 from the dead pool is the proof — the handler ran).
+    /// Locks the policy decision recorded in
+    /// `middleware::AuthContext::require_operator_read`: gating these in open
+    /// mode would break `web/activity.html` and the Library panel for
+    /// nothing, since every mutating route is anonymous there.
+    #[tokio::test]
+    async fn operator_reads_are_open_in_open_mode() {
+        for uri in ["/audit", "/db-stats"] {
+            let app = build_router(test_state());
+            let resp = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_ne!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "GET {uri} must not 401 in open mode (got {})",
+                resp.status()
+            );
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "GET {uri} must reach the DB layer (dead pool → 503)"
+            );
+        }
+    }
+
+    /// Password mode *with* the admin credential: the gate passes and the
+    /// request reaches the data layer. Proves the gate keys on the verified
+    /// token, not merely on "password mode".
+    #[tokio::test]
+    async fn operator_reads_accept_admin_token_in_password_mode() {
+        let mut values = crate::settings::default_settings();
+        values.insert(KEY_ACCESS_MODE.into(), serde_json::json!("password"));
+        values.insert(KEY_ACCESS_ADMIN_PASSWORD.into(), serde_json::json!("pw"));
+        for uri in ["/audit?access_token=pw", "/db-stats?access_token=pw"] {
+            let app = build_router(crate::testing::test_state_with_settings(values.clone()));
+            let resp = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "GET {uri}: a valid token must reach the DB layer (dead pool → 503)"
+            );
+        }
     }
 }

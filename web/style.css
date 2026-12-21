@@ -11,12 +11,26 @@
 :root { --bg: #0d1117; --fg: #c9d1d9; --card: #161b22; --border: #30363d; --accent: #58a6ff; --green: #3fb950; --yellow: #d29922; --red: #f85149; --muted: #8b949e; --purple: #a371f7; }
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; background: var(--bg); color: var(--fg); min-height: 100vh; }
-.nav { display: flex; align-items: center; gap: 20px; padding: 12px 24px; border-bottom: 1px solid var(--border); background: var(--card); }
+.nav { display: flex; align-items: center; gap: 12px 20px; padding: 12px 24px; border-bottom: 1px solid var(--border); background: var(--card); flex-wrap: wrap; }
 .nav a { color: var(--accent); text-decoration: none; font-size: 14px; padding: 4px 2px; }
 .nav a:hover { text-decoration: underline; }
 .nav a.active { color: var(--fg); font-weight: 600; border-bottom: 2px solid var(--accent); }
 .nav .brand { font-weight: 700; font-size: 18px; color: var(--fg); margin-right: 8px; }
-.toast { position: fixed; bottom: 24px; right: 24px; padding: 10px 16px; border-radius: 6px; font-size: 13px; display: none; z-index: 100; }
+.toast { position: fixed; bottom: 24px; right: 24px; padding: 10px 16px; border-radius: 6px; font-size: 13px; display: none; z-index: 100; max-width: min(70vw, 480px); }
+.toast.err { cursor: pointer; } /* click-to-dismiss (error toasts linger ~10 s) */
 .toast.show { display: block; }
 .toast.ok { background: #1a3a2a; color: var(--green); border: 1px solid #2ea043; }
 .toast.err { background: #3a1a1a; color: var(--red); border: 1px solid #da3633; }
+/* Keyboard-focus affordance. Pages kill `outline` on their inputs' :focus,
+   so the ring is a box-shadow (nothing of theirs overrides it) — visible
+   only for :focus-visible, so pointer clicks stay clean. */
+input:focus-visible, select:focus-visible, button:focus-visible,
+a:focus-visible, summary:focus-visible, textarea:focus-visible,
+.toggle input:focus-visible + .slider { box-shadow: 0 0 0 2px rgba(88, 166, 255, .55); border-radius: 4px; }
+/* Shared breakpoint: the pages' own <style> blocks add their specific
+   stacks (forms, grids, field rows); container/nav padding is shared. */
+@media (max-width: 640px) {
+  .nav { padding: 10px 14px; }
+  .container { padding: 14px; }
+  .toast { left: 14px; right: 14px; bottom: 14px; max-width: none; }
+}

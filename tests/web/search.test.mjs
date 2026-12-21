@@ -45,6 +45,9 @@ const HTML = `<!doctype html>
   <div id="error"></div>
   <div id="empty"></div>
   <div id="results"></div>
+  <div id="moreWrap" hidden><button id="moreBtn">Load more</button></div>
+  <button id="random">Random article</button>
+  <div class="toast" id="toast"></div>
   <p id="outside">outside the search box</p>
 </body></html>`;
 
@@ -191,7 +194,9 @@ test('loadZims: failure → error state with escaped message', async (t) => {
   t.after(close);
   await tick();
   assert.equal(doc.getElementById('error').style.display, 'block');
-  assert.equal(doc.getElementById('error').textContent, 'Could not load ZIM list: nope &lt;x&gt;');
+  // showState assigns textContent — the message must arrive RAW (the old
+  // esc() in the caller double-escaped it: users saw &amp;lt;).
+  assert.equal(doc.getElementById('error').textContent, 'Could not load ZIM list: nope <x>');
 });
 
 // ── doSearch ────────────────────────────────────────────────────────────
@@ -228,18 +233,20 @@ test('doSearch: builds URL with all filters and renders results', async (t) => {
   const url = calls.find((c) => c.url.startsWith('/search')).url;
   assert.equal(
     url,
-    '/search?q=test&highlight=true&zim=wiki_en&language=eng&mode=hybrid',
+    '/search?q=test&highlight=true&zim=wiki_en&language=eng&mode=hybrid&limit=25&offset=0',
   );
   const html = doc.getElementById('results').innerHTML;
   assert.ok(html.includes('<mark>match</mark>'), '<b> highlights rendered as <mark>');
   assert.ok(html.includes('href="/w/wiki_en/a%2Fb"'), 'article link encodes path');
   assert.ok(html.includes('T &amp; &lt;x&gt;'), 'title escaped');
   assert.ok(html.includes('wiki_en · eng · score 0.123'), 'meta line with 3-decimal score');
-  // Fixed clock: performance.now() is 0 at both measurements.
-  assert.equal(doc.getElementById('stats').textContent, '1 results in 0ms (of 42 total)');
+  // Fixed clock: performance.now() is 0 at both measurements. The server's
+  // `total` is the page count (GET /search docs) — the UI ignores it, so the
+  // mock's differing 42 must NOT surface as an "(of N total)" suffix.
+  assert.equal(doc.getElementById('stats').textContent, '1 results in 0ms');
 });
 
-test('doSearch: total equal to results length → no "(of N total)" suffix', async (t) => {
+test('doSearch: no "(of N total)" suffix (total is the page count by contract)', async (t) => {
   const { fetchStub } = routingFetch([
     listRoute,
     { path: '/search', body: { results: RESULTS, total: 1 } },
@@ -275,7 +282,7 @@ test('doSearch: failure → error state, stats cleared', async (t) => {
   doc.getElementById('q').value = 'test';
   await window.doSearch();
   assert.equal(doc.getElementById('error').style.display, 'block');
-  assert.equal(doc.getElementById('error').textContent, 'Search failed: boom &lt;x&gt;');
+  assert.equal(doc.getElementById('error').textContent, 'Search failed: boom <x>');
   assert.equal(doc.getElementById('stats').textContent, '');
 });
 
@@ -499,4 +506,156 @@ test('"go" button click triggers doSearch', async (t) => {
   doc.getElementById('go').click();
   await tick();
   assert.ok(calls.some((c) => c.url.includes('q=goquery')));
+});
+
+// ── Paging: limit/offset + "Load more" (UI review P1) ───────────────────
+
+function pageResults(n, tag) {
+  return Array.from({ length: n }, (_, i) => ({
+    zim_name: 'wiki_en', path: `p/${tag}${i}`, title: `${tag} ${i}`,
+    snippet: 'snip', language: 'eng', score: 0.5,
+  }));
+}
+
+test('paging: a full page keeps "Load more"; clicking it appends at the next offset', async (t) => {
+  const p1 = pageResults(25, 'a');
+  const p2 = pageResults(3, 'b');
+  const { fetchStub, calls } = routingFetch([
+    listRoute,
+    {
+      path: '/search',
+      // (this file's routingFetch calls body() with no args — read the URL
+      // from the recorded calls instead)
+      body: () => {
+        const url = String(calls[calls.length - 1].url);
+        return url.includes('offset=25')
+          ? { results: p2, total: p2.length }
+          : { results: p1, total: p1.length };
+      },
+    },
+  ]);
+  const { window, doc, close } = loadSearch({ fetch: fetchStub });
+  t.after(close);
+  doc.getElementById('q').value = 'alpha';
+  await window.doSearch();
+  assert.equal(doc.querySelectorAll('#results .result').length, 25);
+  assert.equal(doc.getElementById('moreWrap').hidden, false, 'full page → more available');
+  doc.getElementById('moreBtn').click();
+  await tick();
+  const second = calls.filter((c) => c.url.startsWith('/search'))[1];
+  assert.ok(second.url.includes('offset=25'), 'second page requests offset 25');
+  assert.equal(doc.querySelectorAll('#results .result').length, 28, 'page 2 appended');
+  assert.equal(doc.getElementById('stats').textContent, '28 results shown');
+  assert.equal(doc.getElementById('moreWrap').hidden, true, 'short page ends the list');
+});
+
+test('paging: a short first page never offers "Load more"', async (t) => {
+  const { fetchStub } = routingFetch([
+    listRoute,
+    { path: '/search', body: { results: pageResults(2, 'x'), total: 2 } },
+  ]);
+  const { window, doc, close } = loadSearch({ fetch: fetchStub });
+  t.after(close);
+  doc.getElementById('q').value = 'alpha';
+  await window.doSearch();
+  assert.equal(doc.getElementById('moreWrap').hidden, true);
+});
+
+// ── Filter selects re-run the query (UI review P11) ─────────────────────
+
+test('filter change re-runs the current query without a manual Search', async (t) => {
+  const { window, doc, calls, close } = searchSetup();
+  t.after(close);
+  await window.doSearch();
+  const before = calls.filter((c) => c.url.startsWith('/search')).length;
+  const mode = doc.getElementById('mode');
+  mode.value = 'fts';
+  mode.dispatchEvent(new window.Event('change'));
+  await tick();
+  const after = calls.filter((c) => c.url.startsWith('/search')).length;
+  assert.equal(after, before + 1, 'engine change refires the search');
+  assert.ok(calls[calls.length - 1].url.includes('mode=fts'), 'with the new mode');
+});
+
+test('filter change before the first search stays inert', async (t) => {
+  const { window, doc, calls, close } = searchSetup();
+  t.after(close);
+  const lang = doc.getElementById('lang');
+  lang.dispatchEvent(new window.Event('change'));
+  await tick();
+  assert.equal(calls.filter((c) => c.url.startsWith('/search')).length, 0);
+});
+
+// ── Suggestions scoped to the selected ZIM ──────────────────────────────
+
+test('suggest: scoped to the selected ZIM via &zim=', async (t) => {
+  const { fetchStub, calls } = routingFetch([
+    listRoute,
+    { path: '/suggest', body: { suggestions: ['Alpha'] } },
+  ]);
+  const { window, doc, timers, close } = loadSearch({ fetch: fetchStub });
+  t.after(close);
+  const o = doc.createElement('option');
+  o.value = 'wiki_en';
+  doc.getElementById('zim').appendChild(o);
+  doc.getElementById('zim').value = 'wiki_en';
+  const q = doc.getElementById('q');
+  q.value = 'alpha';
+  q.dispatchEvent(new window.Event('input'));
+  await timers.flush(300);
+  const call = calls.find((c) => c.url.startsWith('/suggest'));
+  assert.ok(call.url.includes('&zim=wiki_en'), 'suggestions follow the ZIM filter');
+});
+
+// ── Empty-query hint + Random article ───────────────────────────────────
+
+test('doSearch: empty query shows the hint instead of doing nothing silently', async (t) => {
+  const { fetchStub, calls } = routingFetch([listRoute]);
+  const { window, doc, close } = loadSearch({ fetch: fetchStub });
+  t.after(close);
+  await window.doSearch();
+  assert.equal(doc.getElementById('stats').textContent, 'Type something to search.');
+  assert.equal(calls.filter((c) => c.url.startsWith('/search')).length, 0, 'no fetch');
+});
+
+test('random: failure → error toast (no navigation)', async (t) => {
+  const { fetchStub } = routingFetch([
+    listRoute,
+    {
+      path: '/random',
+      body: { status: 404, ok: false, json: async () => ({ error: 'no articles indexed' }) },
+    },
+  ]);
+  const { doc, close } = loadSearch({ fetch: fetchStub });
+  t.after(close);
+  doc.getElementById('random').click();
+  await tick();
+  const toastEl = doc.getElementById('toast');
+  assert.ok(toastEl.className.includes('err'), 'error toast');
+  assert.ok(toastEl.textContent.includes('no articles indexed'), 'server reason shown');
+});
+
+// ── URL replaceState only after a successful search ─────────────────────
+
+test('doSearch: failed search leaves the URL alone (replaceState only on success)', async (t) => {
+  let fail = true;
+  const { fetchStub } = routingFetch([
+    listRoute,
+    {
+      path: '/search',
+      body: () => {
+        if (fail) { fail = false; throw new Error('boom'); }
+        return { results: pageResults(1, 'ok'), total: 1 };
+      },
+    },
+  ]);
+  const { window, doc, historyCalls, close } = loadSearch({ fetch: fetchStub });
+  t.after(close);
+  doc.getElementById('q').value = 'alpha';
+  await window.doSearch(); // fails
+  assert.equal(historyCalls.length, 0, 'failed search does not rewrite the URL');
+  await window.doSearch(); // succeeds
+  assert.equal(historyCalls.length, 1, 'success records limit/offset URL');
+  assert.ok(historyCalls[0].includes('offset=0'));
+  void doc;
 });

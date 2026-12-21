@@ -215,7 +215,7 @@ pub async fn claim_direct(pool: &Pool, id: i32, part: &str) -> Result<u64> {
 /// Best-effort: a pool blip is logged and swallowed (the row is retried next
 /// tick / stays in its current state).
 pub async fn mark_error(pool: &Pool, id: i32, msg: &str) {
-    let _ = raw::execute(
+    let updated = raw::execute(
         pool,
         "UPDATE downloads SET status = $1, error = $2, updated_at = now() \
          WHERE id = $3 AND status NOT IN ($4, $5, $6, $7)",
@@ -229,7 +229,25 @@ pub async fn mark_error(pool: &Pool, id: i32, msg: &str) {
                 .bind(DownloadStatus::Error.as_str())
         },
     )
-    .await;
+    .await
+    .unwrap_or(0);
+    // Audit every transition INTO the terminal error state — this is the
+    // single choke point for download failures (poller enqueue rejections,
+    // direct-fetch failures, verify/install failures, qB faults all land
+    // here). `updated == 0` means a terminal state (cancel/complete) already
+    // won the race, and a failure the guard swallowed is not an event.
+    if updated > 0 {
+        crate::audit::record_on(
+            pool.clone(),
+            crate::audit::AuditEvent::new(
+                "download",
+                "download.failed",
+                Some(id.to_string()),
+                "error",
+                Some(serde_json::json!({ "reason": crate::audit::sanitize(msg) })),
+            ),
+        );
+    }
 }
 
 /// `queued | downloading → error` (fatal torrent state / torrent vanished

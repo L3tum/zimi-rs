@@ -4,8 +4,15 @@
 //! Thin axum handlers over `AppState`; each submodule carries its own
 //! `#[utoipa::path]` OpenAPI docs, re-exported here so `serve::openapi`
 //! resolves `crate::serve::handlers::*` paths.
+/// Audit-trail read handler: `GET /audit` (the Activity tab's event page).
+/// The write path and the SQL are elsewhere by design — see `crate::audit`
+/// and `crate::db::audit_log`.
+pub mod audit;
 /// Catalog browser handler: `GET /catalog` (OPDS feed with downloaded marking).
 pub mod catalog;
+/// External-connection probes: embedding models/test, qBittorrent test,
+/// OPDS feed test (`POST /settings/.../test`).
+pub mod connections;
 /// Content handlers: article reading, RAG chunks, and raw content.
 pub mod content;
 /// Download-queue handlers: list, enqueue (SSRF guard, URL dedup), and cancel.
@@ -24,6 +31,7 @@ pub mod web;
 pub mod zims;
 
 pub use catalog::*;
+pub use connections::*;
 pub use content::*;
 pub use downloads::*;
 pub use indexing::*;

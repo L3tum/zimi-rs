@@ -40,12 +40,10 @@ pub(super) fn branch_fetch_limit(limit: usize, offset: usize) -> i32 {
 }
 
 /// Escape LIKE wildcards so a user-supplied query matches literally (pair with
-/// `ESCAPE '\'` in the SQL).
-pub(super) fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
+/// `ESCAPE '\'` in the SQL). The implementation is shared with the audit page
+/// query — see [`crate::util::escape_like`]; re-exported here because this
+/// module's arm builders and its table test both name it locally.
+pub(crate) use crate::util::escape_like;
 
 /// Build the three trigram arms for a search (PERF-2). `run` gates all three
 /// on the search mode (fts/vector/semantic skip trigrams entirely); the

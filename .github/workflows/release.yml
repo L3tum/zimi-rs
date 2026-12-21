@@ -52,7 +52,10 @@ jobs:
           POSTGRES_DB: zimservice
     steps:
       - uses: actions/checkout@v7
-      - run: docker build -t zimservice:release .
+      # `VERSION` build-arg → build.rs stamps ZIMSERVICE_VERSION → /health
+      # reports the release tag (empty on non-release triggers → the
+      # Cargo.toml version fallback).
+      - run: docker build --build-arg VERSION="${{ github.event.release.tag_name }}" -t zimservice:release .
       # e2e: postgres is the runner-managed `services:` entry on this job's
       # per-job network (note at top — no host port anywhere). The app
       # container is docker-run onto that SAME network (discovered by
@@ -174,6 +177,9 @@ jobs:
     uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@main
     with:
       PUSH: ${{ needs.should-push.outputs.should_push }}
+      # Stamp the binary with the release tag (this job only runs on a
+      # published release, so ref_name IS the tag).
+      BUILD_ARGS_JSON: '{"VERSION": "${{ github.ref_name }}"}'
     secrets:
       PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
 
@@ -186,3 +192,4 @@ jobs:
     uses: l3tum/reusable-workflows/.github/workflows/publish-gchr.yml@main
     with:
       PUSH: ${{ needs.should-push.outputs.should_push }}
+      BUILD_ARGS_JSON: '{"VERSION": "${{ github.ref_name }}"}'

@@ -110,7 +110,7 @@ pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRe
         code,
         Json(HealthResponse {
             status: status.into(),
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::version::version().into(),
             zims_count,
             articles_count: total_articles,
             db_connected,

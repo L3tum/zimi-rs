@@ -17,6 +17,9 @@
 /// Explicit-ID lookups of a single article's indexed metadata (the non-random half
 /// of article fetching, split from `random_article`).
 pub mod articles;
+/// `audit_log` read side: the `GET /audit` page/follow query (the write side
+/// and retention prune live in `crate::audit`).
+pub mod audit_log;
 /// User-collection data access (ARCH M1 repository extraction).
 pub mod collections;
 /// Download-queue data access (ARCH M1 repository extraction).
@@ -36,6 +39,9 @@ pub mod pool;
 pub mod qid;
 /// O(1) random article selection via index seek.
 pub mod random_article;
+/// Database introspection for `GET /db-stats` (sizes, row estimates,
+/// index validity) — the SQL behind `crate::serve::db_stats`.
+pub mod stats;
 /// `zims`-table writes owned by `POST /catalog/match` (the presentation
 /// layer's one UPDATE, extracted per the raw-SQL boundary rule).
 pub mod zims;

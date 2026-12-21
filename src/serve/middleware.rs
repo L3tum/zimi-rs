@@ -15,6 +15,7 @@
 //! per-IP auth-failure lockout, and the trusted-proxy CIDR / `X-Forwarded-For`
 //! client-IP resolution — live in `crate::access` (M-B); this module only
 //! *applies* them as HTTP middleware and request gates.
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{FromRequestParts, State};
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::Next;
@@ -26,6 +27,103 @@ use crate::settings::{
     KEY_ACCESS_ADMIN_PASSWORD, KEY_ACCESS_READ_ONLY_TOKEN, KEY_GENERAL_TRUSTED_PROXY_CIDRS,
 };
 use crate::AppState;
+
+/// At most one `access.denied` audit row per second, process-wide: failed
+/// auth is exactly the event OWASP says must always be logged, and exactly
+/// the event an attacker can manufacture at wire speed. One row/second
+/// preserves the signal (any real attack paints the log solid); the
+/// `access.lockout` trip event bypasses this throttle. `access.lockout`
+/// itself is naturally rate-limited by the lockout (one trip per IP per
+/// lockout period).
+static LAST_DENIED_AUDIT_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// True when this denied-auth event must NOT be recorded (another was
+/// recorded within the last second).
+fn denied_audit_throttled() -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = LAST_DENIED_AUDIT_SECS.swap(now, std::sync::atomic::Ordering::Relaxed);
+    now == prev
+}
+
+/// Who a request was attributed to, decided by [`auth_middleware`] and
+/// stashed in the request extensions; read back by [`AuditMeta`]. Values
+/// are labels only — never credential material (OWASP: no secrets in logs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditActorLabel {
+    /// Passed the admin credential check.
+    Admin,
+    /// Passed the read-only token check (scope-denied attempts on other
+    /// endpoints are recorded as `access.scope-denied`).
+    ReadOnly,
+    /// No credential was required (open mode / exempt read) — anonymous.
+    Anonymous,
+}
+
+impl AuditActorLabel {
+    /// The stable string stored in the `actor` column for this label.
+    pub fn label(self) -> &'static str {
+        match self {
+            AuditActorLabel::Admin => "admin",
+            AuditActorLabel::ReadOnly => "read-only",
+            AuditActorLabel::Anonymous => "anonymous",
+        }
+    }
+}
+
+/// The client address the auth middleware keyed its decisions on, stashed
+/// for downstream extractors. Worth its own type because it is **not** always
+/// `ConnectInfo`: under `general.trusted_proxy_cidrs` the middleware resolves
+/// the real client from `X-Forwarded-For` (WI-14) for the lockout key, and the
+/// audit trail must attribute an event to the same address the lockout
+/// punished — otherwise a behind-a-proxy deployment records the proxy in
+/// handler-side rows while `access.denied`/`access.lockout` rows carry the
+/// client.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientIp(pub std::net::IpAddr);
+
+// The audit event's actor/address carrier is core event data and lives in
+// [`crate::audit`] (the audit write path must not depend on this layer);
+// only the extractor below lives here, because it reads the label this
+// middleware decided. Re-exported so handler signatures keep naming
+// `crate::serve::middleware::AuditMeta`.
+pub use crate::audit::AuditMeta;
+
+/// Fill an [`AuditMeta`] from a live request. Infallible: an absent
+/// extension (router under test without the middleware, or the health
+/// bypass) reads as `anonymous`, and no address at all (oneshot router tests
+/// carry neither `ClientIp` nor `ConnectInfo`) reads as `None` — the event is
+/// still recorded.
+impl<S: Send + Sync> FromRequestParts<S> for AuditMeta {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let actor = parts
+            .extensions
+            .get::<AuditActorLabel>()
+            .map(|l| l.label().to_string())
+            .unwrap_or_else(|| AuditActorLabel::Anonymous.label().to_string());
+        // The middleware's resolved address when it ran (XFF-aware behind a
+        // trusted proxy); the bare peer otherwise, so a router under test
+        // without the middleware still records an address.
+        let addr = parts
+            .extensions
+            .get::<ClientIp>()
+            .map(|c| c.0.to_string())
+            .or_else(|| {
+                parts
+                    .extensions
+                    .get::<ConnectInfo<std::net::SocketAddr>>()
+                    .map(|ci| ci.0.ip().to_string())
+            });
+        Ok(Self { actor, addr })
+    }
+}
 
 /// Simple shared-password auth.
 ///
@@ -39,7 +137,7 @@ use crate::AppState;
 /// section of the settings UI).
 pub async fn auth_middleware(
     State(state): State<AppState>,
-    request: Request<axum::body::Body>,
+    mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Result<Response, Response> {
     let mode = state.settings.access_mode();
@@ -53,8 +151,11 @@ pub async fn auth_middleware(
     // probe exists to report (mirrors the rate-limit exemption in
     // `rate_limit` below, via the shared `is_health_path`). Every other
     // route keeps today's behavior exactly.
-    let path = request.uri().path();
-    let is_health = is_health_path(path);
+    // Owned because the resolved client IP is published into the request
+    // extensions further down (see `ClientIp`), which needs `request`
+    // mutably while this is still live.
+    let path = request.uri().path().to_string();
+    let is_health = is_health_path(&path);
 
     if !is_health && mode == crate::settings::ACCESS_MODE_PASSWORD && password.is_empty() {
         // Password mode requested but none configured — fail CLOSED. (The
@@ -89,6 +190,7 @@ pub async fn auth_middleware(
             state.settings.require_auth_for_reads(),
         )
     {
+        request.extensions_mut().insert(AuditActorLabel::Anonymous);
         return Ok(next.run(request).await);
     }
 
@@ -131,6 +233,11 @@ pub async fn auth_middleware(
             None => ip,
         }
     });
+    // Publish the resolved address so [`AuditMeta`] (and anything else
+    // downstream) attributes to the same IP the lockout decided on.
+    if let Some(ip) = ip {
+        request.extensions_mut().insert(ClientIp(ip));
+    }
     let locked_remaining = ip.and_then(|ip| state.auth_lockout.lockout_remaining(&ip));
     if let Some(rem) = locked_remaining {
         let secs = rem.as_secs_f64().ceil().clamp(1.0, f64::MAX) as u64;
@@ -202,8 +309,11 @@ pub async fn auth_middleware(
             // re-verified as plaintext after the upgrade.)
             if crate::settings::is_legacy_password(&password) {
                 let hashed = crate::settings::hash_admin_password(&password);
-                state.settings.auth().upgrade(hashed).await;
+                // `&password` is the plaintext that just verified: it guards
+                // the write against a rotation that landed during the KDF.
+                state.settings.auth().upgrade(&password, hashed).await;
             }
+            request.extensions_mut().insert(AuditActorLabel::Admin);
             return Ok(next.run(request).await);
         }
         AuthOutcome::ReadOnly => {
@@ -223,12 +333,37 @@ pub async fn auth_middleware(
             // loop, and `upgrade_read_only` invalidates both token caches.
             if crate::settings::is_legacy_password(&read_only_password) {
                 let hashed = crate::settings::hash_admin_password(&read_only_password);
-                state.settings.auth().upgrade_read_only(hashed).await;
+                state
+                    .settings
+                    .auth()
+                    .upgrade_read_only(&read_only_password, hashed)
+                    .await;
             }
-            if read_only_allowed(request.method().as_str(), path) {
+            if read_only_allowed(request.method().as_str(), &path) {
+                request.extensions_mut().insert(AuditActorLabel::ReadOnly);
                 return Ok(next.run(request).await);
             }
             // 403 (not 401): the credential is valid, the scope is not.
+            // Authorization failures are audited like auth failures
+            // (same throttle — a scoped-token flood looks identical).
+            if !denied_audit_throttled() {
+                crate::audit::record(
+                    &state,
+                    crate::audit::AuditEvent {
+                        category: "access",
+                        action: "access.scope-denied",
+                        actor: AuditActorLabel::ReadOnly.label().to_string(),
+                        addr: ip.map(|i| i.to_string()),
+                        target: Some(crate::audit::sanitize(&format!(
+                            "{} {}",
+                            request.method().as_str(),
+                            path
+                        ))),
+                        status: "error",
+                        detail: None,
+                    },
+                );
+            }
             return Err((
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
@@ -240,8 +375,62 @@ pub async fn auth_middleware(
                 .into_response());
         }
         AuthOutcome::None => {
+            // Audit the authentication failure (OWASP: always log failed
+            // auth — brute-force/credential-stuffing's earliest signal),
+            // throttled process-wide to one row per second so an attack
+            // cannot use the audit path to deplete the table. The IP is
+            // the interesting subject, so the lockout *trip* — the moment
+            // the brute-force window fills — is always recorded.
+            let was_locked = ip
+                .and_then(|addr| state.auth_lockout.lockout_remaining(&addr))
+                .is_some();
             if let Some(ip) = &ip {
                 state.auth_lockout.record_failure(ip);
+            }
+            let now_locked = ip
+                .and_then(|addr| state.auth_lockout.lockout_remaining(&addr))
+                .is_some();
+            let addr = ip.map(|i| i.to_string());
+            if now_locked && !was_locked {
+                crate::audit::record(
+                    &state,
+                    crate::audit::AuditEvent::new(
+                        "access",
+                        "access.lockout",
+                        Some(crate::audit::sanitize(&format!(
+                            "{} {}",
+                            request.method().as_str(),
+                            path
+                        ))),
+                        "error",
+                        // `sanitize`, not the raw URI: `path` is caller-controlled
+                        // and this is the *unauthenticated* path, so an
+                        // attacker picks its length — and unlike `target` it
+                        // would otherwise bypass the clamp into both the
+                        // jsonb row and the mirrored log line.
+                        Some(serde_json::json!({
+                            "addr": addr,
+                            "path": crate::audit::sanitize(&path),
+                        })),
+                    ),
+                );
+            } else if !denied_audit_throttled() {
+                crate::audit::record(
+                    &state,
+                    crate::audit::AuditEvent {
+                        category: "access",
+                        action: "access.denied",
+                        actor: AuditActorLabel::Anonymous.label().to_string(),
+                        addr,
+                        target: Some(crate::audit::sanitize(&format!(
+                            "{} {}",
+                            request.method().as_str(),
+                            path
+                        ))),
+                        status: "error",
+                        detail: None,
+                    },
+                );
             }
         }
     }
@@ -514,6 +703,45 @@ pub struct AuthContext {
     /// True when the request presents a token that verifies against the
     /// stored admin password (always false in open mode).
     pub authenticated: bool,
+    /// True when the service runs in `access.mode == "password"`. Needed
+    /// because `authenticated` is false in **both** open mode and
+    /// unauthenticated-in-password-mode; an endpoint that wants to "require
+    /// the admin credential *when there is one to require*" cannot tell
+    /// those apart from `authenticated` alone (this was the reason
+    /// `/db-stats` carried a dead `if false` gate).
+    pub password_mode: bool,
+}
+
+impl AuthContext {
+    /// Gate for the operator-facing read endpoints (`/audit`, `/db-stats`):
+    /// `Ok` when the caller presented a valid admin token **or** the service
+    /// is in open mode; `Err(Unauthorized)` (401) otherwise.
+    ///
+    /// Why open mode passes (decision 2026-12): in open mode there is no
+    /// credential to hold and every mutating endpoint is already writable
+    /// by the same anonymous caller, so the audit trail and DB internals
+    /// disclose nothing the caller cannot already change — a 401 would be
+    /// ceremony, and it would break the standalone `web/activity.html` viewer
+    /// and the Library's recent-activity / DB panels that make open mode
+    /// usable. In password mode the same reads are operator data (names, keys,
+    /// sizes, failures) and are gated, as `require_auth_for_reads` gates the
+    /// topology reads.
+    ///
+    /// Note the deliberate asymmetry with `/diagnostic`, which predates this
+    /// helper and gates on `!auth.authenticated` — so it 401s in open mode for
+    /// everyone (its own docs point a loopback operator at the startup warn).
+    /// Aligning the two is an owner decision, not an oversight to fix silently.
+    pub fn require_operator_read(&self) -> crate::error::Result<()> {
+        if self.authenticated || !self.password_mode {
+            return Ok(());
+        }
+        // Body is `{"error": <this>}`, so it carries both the what and the
+        // how — the middleware's own 401 uses a separate `hint` field, but
+        // `Error`'s envelope has one message slot.
+        Err(crate::error::Error::Unauthorized(
+            "authentication required — send Authorization: Bearer <admin-password>".into(),
+        ))
+    }
 }
 
 impl FromRequestParts<AppState> for AuthContext {
@@ -534,7 +762,12 @@ impl FromRequestParts<AppState> for AuthContext {
             parts.uri.query(),
         )
         .await;
-        Ok(AuthContext { authenticated })
+        Ok(AuthContext {
+            authenticated,
+            // Cache read (no DB round-trip), same one the middleware gate
+            // does per request.
+            password_mode: state.settings.access_mode() == crate::settings::ACCESS_MODE_PASSWORD,
+        })
     }
 }
 
@@ -542,6 +775,57 @@ impl FromRequestParts<AppState> for AuthContext {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    // ── AuditMeta extraction ─────────────────────────────────────────────
+
+    /// The trail must attribute an event to the address the auth decision was
+    /// keyed on. Behind `general.trusted_proxy_cidrs` that is the
+    /// X-Forwarded-For client, not the proxy socket — the same value the
+    /// lockout punished — so a `ClientIp` extension wins over `ConnectInfo`.
+    #[tokio::test]
+    async fn audit_meta_prefers_the_resolved_client_ip() {
+        use axum::extract::FromRequestParts;
+
+        let mut parts = axum::http::Request::new(axum::body::Body::empty())
+            .into_parts()
+            .0;
+        // No extension at all: no address (and still no rejection).
+        let meta = AuditMeta::from_request_parts(&mut parts, &())
+            .await
+            .unwrap();
+        assert_eq!(meta.actor, AuditActorLabel::Anonymous.label());
+        assert_eq!(meta.addr, None, "oneshot tests carry no address");
+
+        parts.extensions.insert(ConnectInfo(
+            "10.0.0.9:5000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let meta = AuditMeta::from_request_parts(&mut parts, &())
+            .await
+            .unwrap();
+        assert_eq!(
+            meta.addr.as_deref(),
+            Some("10.0.0.9"),
+            "socket peer fallback"
+        );
+
+        parts
+            .extensions
+            .insert(ClientIp("203.0.113.7".parse::<std::net::IpAddr>().unwrap()));
+        let meta = AuditMeta::from_request_parts(&mut parts, &())
+            .await
+            .unwrap();
+        assert_eq!(
+            meta.addr.as_deref(),
+            Some("203.0.113.7"),
+            "the resolved client must win, or handler-side rows blame the proxy"
+        );
+
+        parts.extensions.insert(AuditActorLabel::ReadOnly);
+        let meta = AuditMeta::from_request_parts(&mut parts, &())
+            .await
+            .unwrap();
+        assert_eq!(meta.actor, "read-only");
+    }
 
     // ── sanitize_uri_for_logs ────────────────────────────────────────────
 
@@ -695,8 +979,15 @@ mod tests {
 
     #[test]
     fn read_only_denies_operator_and_ui_routes() {
+        // The read-only token is a content credential for API clients: the
+        // operator surfaces (`/diagnostic`, `/audit`, `/db-stats` — topology,
+        // the event trail, DB internals) and the operator UI are all denied,
+        // by the fallback-deny rule pinned here so a future allow-list edit
+        // cannot quietly open them.
         for path in [
             "/diagnostic",
+            "/audit",
+            "/db-stats",
             "/settings",
             "/settings/zim/x",
             "/downloads",
@@ -705,6 +996,9 @@ mod tests {
             "/collections/1",
             "/",
             "/search.html",
+            "/search.js",
+            "/activity.html",
+            "/activity.js",
             "/settings.html",
             "/index.js",
             "/style.css",

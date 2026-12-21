@@ -575,3 +575,75 @@ test('sections click: delegated .show-pass toggles the sibling input', async (t)
   plain.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
   assert.equal(inp.type, 'text', 'unchanged');
 });
+
+// ── Partial-save reconciliation + dirty-state polish (UI review P8/P12) ──
+
+test('saveAll: partial success reconciles accepted fields, keeps rejected edits', async (t) => {
+  const { fetchStub } = routingFetch([
+    {
+      path: '/settings',
+      body: ({ opts }) => {
+        if (opts && opts.method === 'PUT') {
+          // Server: default_limit=25 APPLIED (echoed in `settings`),
+          // fts_weight REJECTED. Pre-partial-ack days every field reverted
+          // and the user's rejected edit was lost on re-render.
+          return {
+            status: 200, ok: true,
+            json: async () => ({
+              updated: 1,
+              errors: ['search.fts_weight: must be <= 0.95'],
+              settings: SETTINGS_SAVED,
+            }),
+          };
+        }
+        return { status: 200, ok: true, json: async () => SETTINGS };
+      },
+    },
+  ]);
+  const { window, doc, close } = loadSettings({ fetch: fetchStub });
+  t.after(close);
+  await tick();
+  const dl = doc.querySelector('[data-key="search.default_limit"]');
+  const fw = doc.querySelector('[data-key="search.fts_weight"]');
+  dl.value = '25';
+  dl.dispatchEvent(new window.Event('input', { bubbles: true }));
+  fw.value = '0.9';
+  fw.dispatchEvent(new window.Event('input', { bubbles: true }));
+  await window.saveAll();
+  assert.equal(doc.getElementById('msg').className, 'msg error');
+  assert.ok(
+    doc.getElementById('msg').textContent.includes('search.fts_weight'),
+    'the rejection is still reported',
+  );
+  // Accepted key: server value is now the original — no stale chip.
+  // (saveAll re-renders the page; the pre-save nodes are detached — re-query.)
+  const dl2 = doc.querySelector('[data-key="search.default_limit"]');
+  const dlField = dl2.closest('.field');
+  assert.equal(dlField.className.includes('changed'), false, 'applied key is clean');
+  assert.equal(dl2.value, '25', 'shows the APPLIED value');
+  // Rejected key: the typed value survives with its chip, Save stays live.
+  const fw2 = doc.querySelector('[data-key="search.fts_weight"]');
+  const fwField = fw2.closest('.field');
+  assert.ok(fwField.className.includes('changed'), 'rejected key stays dirty');
+  assert.equal(fw2.value, '0.9', 'rejected edit is NOT reverted');
+  assert.equal(doc.getElementById('save').disabled, false, 'one change remains to retry');
+  assert.ok(doc.getElementById('save').textContent.includes('1 change'));
+});
+
+test('typing back to the original value clears the Changed chip and Save count', async (t) => {
+  const { fetchStub } = routingFetch(settingsRoutes());
+  const { window, doc, close } = loadSettings({ fetch: fetchStub });
+  t.after(close);
+  await tick();
+  const f = doc.querySelector('[data-key="search.default_limit"]');
+  const field = f.closest('.field');
+  f.value = '25';
+  f.dispatchEvent(new window.Event('input', { bubbles: true }));
+  assert.ok(field.className.includes('changed'), 'dirty after typing');
+  assert.equal(doc.getElementById('save').textContent, 'Save 1 change');
+  f.value = '20'; // back to the server value
+  f.dispatchEvent(new window.Event('input', { bubbles: true }));
+  assert.equal(field.className.includes('changed'), false, 'chip gone on revert');
+  assert.equal(doc.getElementById('save').disabled, true, 'nothing to save');
+  assert.equal(doc.getElementById('save').textContent, 'Save');
+});

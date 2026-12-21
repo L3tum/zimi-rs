@@ -42,6 +42,15 @@ h1 { font-size: 22px; margin-bottom: 6px; }
 .save-btn:disabled { opacity: .5; cursor: not-allowed; }
 .msg { font-size: 13px; white-space: pre-line; max-width: 600px; }
 .msg.success { color: var(--green); } .msg.error { color: var(--red); }
+/* Small screens: label above control, inputs shrink (260px fixed rows
+   pushed the control off-page on a phone). */
+@media (max-width: 640px) {
+  .field { flex-direction: column; align-items: stretch; }
+  .field .fcontrol { flex-wrap: wrap; }
+  .field input[type=text], .field input[type=password], .field input[type=number], .field select {
+    width: 100%;
+  }
+}
 </style>
 </head>
 <body>
@@ -50,11 +59,12 @@ h1 { font-size: 22px; margin-bottom: 6px; }
   <a href="/">Library</a>
   <a href="/search.html">Search</a>
   <a href="/catalog.html">Catalog</a>
+  <a href="/activity.html">Activity</a>
   <a href="/settings.html" class="active">Settings</a>
 </nav>
 <div class="container">
   <h1>Settings</h1>
-  <div class="sub">Changes apply immediately (runtime). 🔒 fields are fixed by environment (set the env var and restart zimservice). Per-ZIM settings (embedding, category) live on the <a href="/">Library</a> cards.</div>
+  <div class="sub">Changes apply immediately (runtime). 🔒 fields are fixed by environment (set the env var and restart zimservice). Endpoint URLs are hidden from unauthenticated views — use <em>Unlock</em>, or just <em>Test</em> (it runs against the stored value). Per-ZIM embedding lives on the <a href="/">Library</a> cards.</div>
   <div id="sections"><div class="sub">Loading…</div></div>
 
   <div class="save-bar">
@@ -62,7 +72,7 @@ h1 { font-size: 22px; margin-bottom: 6px; }
     <div class="msg" id="msg"></div>
   </div>
 </div>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="/common.js"></script>
 <script src="/settings.js"></script>
 </body>

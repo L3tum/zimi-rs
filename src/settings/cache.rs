@@ -130,6 +130,16 @@ impl SettingsInner {
         value.clone()
     }
 
+    /// True when a write of `key` is encrypted at rest (a KEK is configured
+    /// **and** `key` is an at-rest target). Needed by callers that must
+    /// express "the stored row still holds X" as a SQL byte comparison: with
+    /// encryption active the stored bytes are randomized ciphertext, so the
+    /// plaintext JSON never matches and the guard would always miss (see
+    /// `SettingsAuth::write_hash_upgrade`).
+    pub(crate) fn encrypts_at_rest(&self, key: &str) -> bool {
+        self.kek.is_some() && super::encrypt::is_encrypted_at_rest_key(key)
+    }
+
     /// Bump the generation counter (call after a cache mutation).
     pub(crate) fn bump_generation(&self) {
         self.generation
@@ -2080,7 +2090,7 @@ mod tests {
         // upgrade_password (dead pool → DB write skipped, cache updated) must
         // drop the cached verify so the old token can't ride the TTL.
         let hashed = crate::settings::hash_admin_password("newpw");
-        cache.auth().upgrade(hashed).await;
+        cache.auth().upgrade("newpw", hashed).await;
         {
             let guard = cache
                 .inner

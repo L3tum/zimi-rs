@@ -84,6 +84,14 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         "018_torrent_enabled_opt_in.sql",
         include_str!("../../migrations/018_torrent_enabled_opt_in.sql"),
     ),
+    (
+        "019_zim_index_error.sql",
+        include_str!("../../migrations/019_zim_index_error.sql"),
+    ),
+    (
+        "020_audit_log.sql",
+        include_str!("../../migrations/020_audit_log.sql"),
+    ),
 ];
 
 /// Number of embedded migrations. The integration suite

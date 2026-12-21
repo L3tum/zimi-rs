@@ -464,3 +464,64 @@ test('stubTitle: title-cases the head, parenthesizes the rest, drops trailing da
   assert.equal(w.stubTitle('wikipedia'), 'Wikipedia');
   assert.equal(w.stubTitle(''), '', 'empty input stays empty');
 });
+
+// ── fmtDate ──────────────────────────────────────────────────────────────
+
+test('fmtDate: medium local date for parseable stamps; raw passthrough otherwise', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  const want = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' })
+    .format(new Date('2026-01-02T03:04:05Z'));
+  assert.equal(w.fmtDate('2026-01-02T03:04:05Z'), want);
+  assert.equal(w.fmtDate('last tuesday'), 'last tuesday', 'unparseable stays visible');
+  assert.equal(w.fmtDate(null), '', 'null/undefined renders nothing');
+});
+
+// ── startPoll: failure backoff + stop ───────────────────────────────────
+
+function loadCommonTimers() {
+  const { window, errors, timers } = bootScripts(HTML, ['common.js'], {
+    fetchHandler: NO_FETCH, timers: true,
+  });
+  assert.deepEqual(errors, [], errors.map((e) => e.message).join('; '));
+  return { window, timers, close: () => window.close() };
+}
+
+test('startPoll: ticks at cadence, stops on false, backs off on failure', async (t) => {
+  const { window, timers, close } = loadCommonTimers();
+  t.after(close);
+  const seen = [];
+  let failOnce = true;
+  let done = 0;
+  window.startPoll({
+    intervalMs: 100,
+    maxIntervalMs: 400,
+    tick: async () => {
+      if (failOnce) { failOnce = false; throw new Error('boom'); }
+      seen.push(timers.pending.size);
+      return seen.length >= 2 ? false : true;
+    },
+    onDone: () => { done++; },
+  });
+  // First tick fails → the re-schedule waits 200 (doubled), not 100.
+  await timers.flush(100);
+  const armed = [...timers.pending.values()].map((x) => x.ms);
+  assert.deepEqual(armed, [200], 'one failure doubles the cadence');
+  // Success resets the cadence back to 100.
+  await timers.flush(200);
+  assert.deepEqual([...timers.pending.values()].map((x) => x.ms), [100], 'reset after success');
+  // Final tick returns false → onDone, nothing re-armed.
+  await timers.flush(100);
+  assert.equal(done, 1, 'onDone fired once');
+  assert.equal(timers.pending.size, 0, 'poll stopped');
+});
+
+test('startPoll: stop() clears the pending timer', async (t) => {
+  const { window, timers, close } = loadCommonTimers();
+  t.after(close);
+  let ticks = 0;
+  const stop = window.startPoll({ intervalMs: 50, tick: async () => { ticks++; return true; } });
+  stop();
+  await timers.flush(1000);
+  assert.equal(ticks, 0, 'no tick ran after stop');
+});

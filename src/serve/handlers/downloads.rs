@@ -159,6 +159,7 @@ pub struct AddDownloadBody {
 )]
 pub async fn add_download(
     State(state): State<AppState>,
+    meta: crate::serve::middleware::AuditMeta,
     Json(body): Json<AddDownloadBody>,
 ) -> Result<Json<DownloadQueuedResponse>, crate::error::Error> {
     let url = body.url.trim().to_string();
@@ -261,10 +262,28 @@ pub async fn add_download(
     )
     .await?
     {
-        crate::db::downloads::InsertOutcome::Inserted(id) => Ok(Json(DownloadQueuedResponse {
-            id,
-            status: "queued".into(),
-        })),
+        crate::db::downloads::InsertOutcome::Inserted(id) => {
+            // The queue event is the audit anchor for "what did the service
+            // start downloading for me"; the URL is recorded userinfo-
+            // stripped (OWASP: no credentials in logs) and only the row
+            // name + id land in `target`.
+            crate::audit::request(
+                &state,
+                &meta,
+                "download",
+                "download.queued",
+                Some(name.clone()),
+                "started",
+                Some(serde_json::json!({
+                    "id": id,
+                    "url": crate::util::redact_url(&final_url),
+                })),
+            );
+            Ok(Json(DownloadQueuedResponse {
+                id,
+                status: "queued".into(),
+            }))
+        }
         crate::db::downloads::InsertOutcome::Duplicate => Err(crate::error::Error::Conflict(
             "a download for this URL or name is already in progress".into(),
         )),
@@ -325,10 +344,20 @@ pub(crate) fn default_download_name(url: &str) -> String {
 )]
 pub async fn cancel_download(
     State(state): State<AppState>,
+    meta: crate::serve::middleware::AuditMeta,
     AxumPath(id): AxumPath<i32>,
 ) -> Result<Json<OkIdResponse>, crate::error::Error> {
     match crate::db::downloads::cancel_download(&state.db, id).await? {
         crate::db::downloads::CancelOutcome::Cancelled(id) => {
+            crate::audit::request(
+                &state,
+                &meta,
+                "download",
+                "download.cancelled",
+                Some(id.to_string()),
+                "ok",
+                None,
+            );
             Ok(Json(OkIdResponse { ok: true, id }))
         }
         // BUG-16c: distinguish "row exists but is not cancellable" (a
@@ -539,9 +568,13 @@ mod tests {
             url: format!("{}/x.zim.meta4", server.uri()),
             name: None,
         };
-        let err = super::add_download(axum::extract::State(state), axum::extract::Json(body))
-            .await
-            .expect_err("loopback metalink URL must be rejected");
+        let err = super::add_download(
+            axum::extract::State(state),
+            crate::serve::middleware::AuditMeta::synthetic("unit"),
+            axum::extract::Json(body),
+        )
+        .await
+        .expect_err("loopback metalink URL must be rejected");
         match err {
             crate::error::Error::InvalidInput(msg) => assert_eq!(
                 msg, "the metalink could not be resolved to a ZIM download",
@@ -580,9 +613,13 @@ mod tests {
             url: "http://metalink-nope.invalid/x.zim.meta4".into(),
             name: None,
         };
-        let err = super::add_download(axum::extract::State(state), axum::extract::Json(body))
-            .await
-            .expect_err("an unresolvable host must fail");
+        let err = super::add_download(
+            axum::extract::State(state),
+            crate::serve::middleware::AuditMeta::synthetic("unit"),
+            axum::extract::Json(body),
+        )
+        .await
+        .expect_err("an unresolvable host must fail");
         match err {
             crate::error::Error::InvalidInput(msg) => assert_eq!(
                 msg, "the metalink could not be resolved to a ZIM download",
