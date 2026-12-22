@@ -22,9 +22,11 @@ use crate::config::Config;
 use crate::db;
 use crate::search::SearchEngine;
 use crate::settings::{
-    SettingsCache, KEY_ACCESS_ADMIN_PASSWORD, KEY_TORRENT_ALLOW_PRIVATE_NETWORKS, KEY_TORRENT_URL,
+    SettingsCache, KEY_ACCESS_ADMIN_PASSWORD, KEY_TORRENT_ALLOW_PRIVATE_NETWORKS,
 };
-use crate::torrent::{connect_qbit, qbit_fingerprint, resolve_qbit_inputs, QbitClientCache};
+use crate::torrent::{
+    connect_qbit, effective_qbit_inputs, qbit_fingerprint, QbitClientCache, QbitEnv, QbitTable,
+};
 use crate::zim::ZimManager;
 use crate::AppState;
 
@@ -356,16 +358,17 @@ pub async fn build_state(
     // #3): it never touches the client, so the login round-trip would be
     // pure startup latency.
     let torrent = QbitClientCache::new();
+    // Env half of the qBittorrent inputs: snapshot once (env is stable for the
+    // process), used for the initial connect below, stored on `AppState` for
+    // the Settings probe, and handed to the poller by `cmd_serve`.
+    let qbit_env = QbitEnv::from_config(config);
     if connect_torrent && settings.torrent_enabled() {
         // Single resolution site shared with the poller's per-tick
-        // `resolve_torrent` (ARCH-10): config override beats the runtime
-        // `torrent.url` setting; empty/whitespace disables. Warnings stay here.
-        let inputs = resolve_qbit_inputs(
-            settings.get_typed::<String>(KEY_TORRENT_URL).as_deref(),
-            &config.torrent_url,
-            &config.torrent_user,
-            &config.torrent_pass,
-        );
+        // `resolve_torrent` and the Settings connection probe
+        // (`effective_qbit_inputs`, 2026-01 review H1): env beats the
+        // `torrent.*` settings rows per field; empty/whitespace URL disables.
+        // Warnings stay here.
+        let inputs = effective_qbit_inputs(&qbit_env, &QbitTable::from_settings(&settings));
         if inputs.is_none() {
             tracing::warn!("torrent integration disabled: no torrent.url");
         }
@@ -373,7 +376,8 @@ pub async fn build_state(
             if user.is_empty() || pass.is_empty() {
                 tracing::warn!(
                     "qBittorrent URL configured without credentials; login will fail \
-                     if the Web API requires auth — set QBITTORRENT_USER/QBITTORRENT_PASS"
+                     if the Web API requires auth — set QBITTORRENT_USER/QBITTORRENT_PASS \
+                     or the torrent.username/torrent.password settings"
                 );
             }
             // SEC M-1: the private-network opt-in gates whether a private
@@ -523,6 +527,7 @@ pub async fn build_state(
         zims,
         search,
         torrent,
+        qbit_env,
         rate_limiter: Arc::new(access::ratelimit::RateLimiterHandle::new()),
         probes: crate::HealthProbes::default(),
         auth_lockout: Arc::new(Default::default()),

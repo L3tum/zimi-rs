@@ -307,6 +307,20 @@ mod tests {
         // Mutating endpoints carry the bearer security requirement.
         let mut_req = &json["paths"]["/collections"]["post"]["security"][0]["bearer_auth"];
         assert!(mut_req.is_array());
+        // The connection probes too: they are POSTs that can put a stored
+        // credential on the wire, so the published spec must not describe
+        // them as anonymous (2026-01 review, Security H1/H3).
+        for path in [
+            "/settings/embedding/test",
+            "/settings/embedding/models",
+            "/settings/torrent/test",
+            "/settings/opds/test",
+        ] {
+            assert!(
+                json["paths"][path]["post"]["security"][0]["bearer_auth"].is_array(),
+                "{path} must document the bearer requirement"
+            );
+        }
     }
 
     /// Cross-surface pin, HTTP side (the MCP side is

@@ -121,25 +121,32 @@ structure to fix this class: the 2026-11 review verified the race-free paths
 above, and further test-only hardening would paper over a failure mode that
 does not exist in the code.
 
-## Flake note: `cmd_serve`'s SIGTERM branch has no wiring test
+## Gate: `cmd_serve`'s SIGTERM branch is wired by a CI step, not by a test
 
 `cmd_serve`'s graceful-shutdown `tokio::select!` (src/main.rs) includes
 `_ = terminated() => {}` — the branch that makes `docker stop` /
 `kill -TERM` run the graceful-shutdown path and release
-`.zimservice.lock` cleanly (guard drop unlinks it). The only coverage is
-the unit test `terminated_resolves_on_sigterm` (src/main.rs), which
-proves the signal future resolves on SIGTERM but **not** that the
+`.zimservice.lock` cleanly (guard drop unlinks it). The only in-suite
+coverage is the unit test `terminated_resolves_on_sigterm` (src/main.rs),
+which proves the signal future resolves on SIGTERM but **not** that the
 `select!` actually contains the branch — a refactor that dropped it would
-keep every test green while `docker stop` regresses to default-kill
-(stale lockfile left behind; the next start either refuses with the
-"another instance holds the lock" message or self-heals via the
-stale-lock logic). A wiring test would require spawning the real binary
-against a real database (DB-gated, binary-build-dependent), which is why
-this stays untested.
+keep every test green while `docker stop` regressed to default-kill (stale
+lockfile left behind; the next start either refuses with the "another
+instance holds the lock" message or self-heals via the stale-lock logic).
 
-**Failure signature if it regresses.** `docker stop` / SIGTERM leaves
-`.zimservice.lock` behind and the next start's startup logs show the lock
-contention.
+**This is now gated in CI** (2026-01 review, Architecture M2): the `test` job's
+last step starts `target/debug/zimservice serve` against the job's Postgres,
+waits for `/health`, asserts `<zim_dir>/.zimservice.lock` exists, sends
+SIGTERM, and requires (a) exit status 0 via `wait`, (b) the "SIGTERM received"
+log line, (c) the lock file gone, and (d) a second `serve` starting on the same
+DSN + `ZIM_DIR`. It is a shell step, not a Rust test, because wiring the real
+binary needs a built binary plus a real database; that also means it is
+invisible to `cargo test` and to `make test*` — if you restructure shutdown,
+change the step, not just the unit test.
+
+**Failure signature if it regresses.** The CI step fails on (b)/(c)/(d); in the
+field, `docker stop` / SIGTERM leaves `.zimservice.lock` behind and the next
+start's startup logs show the lock contention.
 
 **Registration barrier in the unit test (scheduling margin closed).**
 `terminated_resolves_on_sigterm` no longer sleeps 200 ms after spawning
@@ -279,6 +286,43 @@ The event trail is `audit_log` (migration 020), written through
   `raw::*` call site under `src/serve/` (P4), so a new endpoint takes its data
   through a named `src/db/<domain>.rs` helper — `handlers/audit.rs` +
   `db/audit_log.rs` and `db_stats.rs` + `db/stats.rs` are the pairs to copy.
+
+## Convention: a stored credential may only travel to the destination it is stored for
+
+The Settings connection probes (`src/serve/handlers/connections.rs`) exist to
+test *unsaved edits*, so a body field overrides a stored setting. That is right
+for a destination and dangerous for a secret: if the override also drags the
+stored credential along, the endpoint becomes a primitive for sending the
+qBittorrent login / embedding `Bearer` key to any host the caller names —
+defeating the reason secret settings are redacted in every response
+(`settings/defs.rs`: a secret never leaves over HTTP, **even to admins**), and
+in open mode the caller is any local process.
+
+So, for every probe (`embedding_models`, `embedding_test`, `torrent_test`):
+
+- **A destination override that is not the stored origin never gets a stored
+  credential** (`same_destination` compares URL *origins*, so a trailing slash
+  or a different path is not a new destination — the credential already
+  travels there on normal traffic). A body-supplied credential goes wherever
+  the caller asks; the caller demonstrably has it.
+- **The probe is refused with an explanatory `ok:false`** rather than sent
+  unauthenticated: an upstream 401 tells the operator nothing.
+- **The stored half of a probe's inputs comes from the same resolver the
+  runtime uses** — `torrent::effective_qbit_inputs(&state.qbit_env,
+  &QbitTable::from_settings(...))` for qBittorrent, never the table alone.
+  Reading the table directly was the 2026-01 review's H1: an env-supplied
+  deployment (empty rows + `QBITTORRENT_*`) tested "broken" while working.
+  Anything that must agree with "what the poller will actually do" has to call
+  the resolver, and adding a second precedence ladder anywhere else re-opens
+  the drift.
+- **Every probe writes one `audit_log` row** (`audit_probe`), sent, refused,
+  passed or failed, with the destination reduced to its origin by
+  `probe_target` (no path, query, or userinfo) and a `credential` field of
+  `body`/`stored`/`withheld`/`none` — the value never appears.
+
+**Failure signature if it regresses:** a Settings "Test" click against a
+third-party host produces an outbound request carrying a stored secret; the
+audit row's `credential` is the field to check first.
 
 ## Gates: what must be green before pushing
 

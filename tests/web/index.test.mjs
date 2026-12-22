@@ -969,6 +969,43 @@ test('renderDownloads: error download renders escaped error detail', (t) => {
   assert.ok(dlHtml.includes('<span class="err">404 &lt;gone&gt;</span>'));
 });
 
+// Regression (2026-01 review, Bugs L2): the date cell is an innerHTML sink and
+// `fmtDate` returns its input verbatim when it cannot parse it
+// (`isNaN(d) ? String(s)`), so an unparseable `created_at` used to land in the
+// DOM unescaped while every neighbouring field went through `esc`.
+test('renderDownloads: an unparseable created_at is escaped, not injected', (t) => {
+  const { window, doc, close } = loadIndex();
+  t.after(close);
+  const hostile = '<img src=x onerror=alert(1)>';
+  window.renderDownloads([
+    { id: 9, name: 'e.zim', url: 'u', status: 'complete', created_at: hostile },
+  ]);
+  const dlList = doc.getElementById('dlList');
+  assert.ok(
+    dlList.innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'),
+    `the value must be shown escaped, got: ${dlList.innerHTML}`,
+  );
+  assert.equal(
+    dlList.querySelectorAll('img').length,
+    0,
+    'no element may be created from a date string',
+  );
+  const cell = dlList.querySelector('.dl-date');
+  assert.equal(
+    cell.textContent,
+    hostile,
+    'fmtDate echoes an unparseable value, so it must arrive as text',
+  );
+  // A real timestamp still renders as a formatted date (the fix must not
+  // break the normal path).
+  window.renderDownloads([
+    { id: 10, name: 'f.zim', url: 'u', status: 'complete', created_at: '2026-01-02T03:04:05Z' },
+  ]);
+  const date = doc.getElementById('dlList').querySelector('.dl-date');
+  assert.ok(date.textContent.length > 0, 'formatted date still shown');
+  assert.ok(!/[<>]/.test(date.textContent), 'and it is plain text');
+});
+
 // ── addDownload ─────────────────────────────────────────────────────────
 
 test('addDownload: empty URL → error toast, no request', async (t) => {

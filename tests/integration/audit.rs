@@ -164,3 +164,189 @@ async fn audit_endpoint_serves_paging_and_follow_envelopes() {
         "status filter must exclude the seeded `ok` rows"
     );
 }
+
+/// DB-gated (2026-01 review, Security H3): a connection probe writes a real
+/// `audit_log` row, and that row carries the destination **origin** and the
+/// credential's provenance — never a credential, a path, or a query.
+///
+/// Why this needs the database: the router-level tests in
+/// `src/serve/handlers_test.rs` prove the handler calls `audit::request` (they
+/// count the detached task), but only a live insert proves the row shape that
+/// the Activity tab reads — and the whole point of the row is that an operator
+/// can see *which host a stored credential was offered to* after the fact.
+#[tokio::test]
+async fn connection_probe_records_the_destination_and_credential_provenance() {
+    let Some((pool, _gate)) = pool_or_skip().await else {
+        return;
+    };
+    // A unique host per run: rows stay in the shared dev database, so the
+    // assertion matches only this run's row (the marker IS the target host).
+    let marker = format!(
+        "probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let stored_host = format!("{marker}-stored.invalid");
+    let foreign_host = format!("{marker}-foreign.invalid");
+
+    let mut map = zimservice::settings::default_settings();
+    map.insert(
+        "torrent.url".to_string(),
+        serde_json::json!(format!("http://{stored_host}:8080")),
+    );
+    map.insert("torrent.username".to_string(), serde_json::json!("admin"));
+    map.insert(
+        "torrent.password".to_string(),
+        serde_json::json!("s3cr3t-probe-value"),
+    );
+    let settings = SettingsCache::new_with_map(pool.clone(), map, HashMap::new());
+    let zims = ZimManager::new(std::path::PathBuf::from("/nonexistent-probe"), pool.clone());
+    let search = SearchEngine::new(
+        pool.clone(),
+        settings.clone(),
+        zimservice::health::DegradationTracker::default(),
+    );
+    let state = assemble_state(pool.clone(), settings, zims, search);
+
+    async fn post(
+        state: zimservice::AppState,
+        uri: &'static str,
+        body: String,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = zimservice::serve::build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    // (1) A foreign destination + stored credentials ⇒ REFUSED before any
+    // request, and the refusal is what the row records.
+    let (status, refused) = post(
+        state.clone(),
+        "/settings/torrent/test",
+        format!(r#"{{"url":"http://{foreign_host}:9090"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        refused["ok"], false,
+        "a withheld probe must report ok:false: {refused}"
+    );
+
+    // (2) The stored destination with no body override ⇒ the probe RUNS with
+    // the stored credential (and fails to resolve `.invalid`, which is still
+    // an audited outcome with `credential: stored`).
+    let (status, ran) = post(state.clone(), "/settings/torrent/test", "{}".to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        ran["ok"], false,
+        "the stored host cannot resolve, so this run must also report failure: {ran}"
+    );
+
+    // Audit writes are detached fire-and-forget; poll briefly.
+    type Row = (serde_json::Value, serde_json::Value, serde_json::Value);
+    let rows: Option<Row> = {
+        let mut found = None;
+        for _ in 0..50 {
+            let got: Option<Row> = zimservice::db::raw::fetch_optional(
+                &pool,
+                // COALESCE, not bare jsonb_agg: with zero matching rows the
+                // aggregate is SQL NULL, which fails to decode into a
+                // non-nullable `Value` (the polling loop needs the "not yet
+                // written" read to succeed, not to error).
+                "SELECT coalesce(jsonb_agg(detail), '[]'::jsonb) AS details, \
+                        coalesce(jsonb_agg(target), '[]'::jsonb) AS targets, \
+                        coalesce(jsonb_agg(status), '[]'::jsonb) AS statuses \
+                 FROM audit_log \
+                 WHERE action = 'torrent.test' AND target LIKE '%' || $1 || '%'",
+                |q| q.bind(&marker),
+            )
+            .await
+            .unwrap();
+            let n = got
+                .as_ref()
+                .map(|(_, _, statuses)| statuses.as_array().map(|a| a.len()).unwrap_or(0))
+                .unwrap_or(0);
+            if n >= 2 {
+                found = got;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        found
+    };
+    let (details, targets, statuses) = rows.expect("both probe rows must reach audit_log");
+    let details = details.as_array().unwrap().clone();
+    let targets = targets.as_array().unwrap().clone();
+    let statuses = statuses.as_array().unwrap().clone();
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| s.as_str() == Some("error"))
+            .count(),
+        2,
+        "both outcomes are recorded as `error`: {statuses:?}"
+    );
+
+    // The credential decision is in the row (`audit_probe` nests the
+    // probe-specific fields under `detail`, alongside `target`/`ok`/
+    // `latency_ms`), and no secret is.
+    let withheld = details
+        .iter()
+        .find(|d| d["detail"]["credential"].as_str() == Some("withheld"))
+        .unwrap_or_else(|| panic!("a withheld probe row is required: {details:?}"));
+    assert_eq!(
+        withheld["ok"], false,
+        "a refused probe is an error outcome, not a silent success: {withheld}"
+    );
+    assert_eq!(
+        withheld["detail"]["username_supplied"], false,
+        "the foreign probe must have gone out with nothing attached: {withheld}"
+    );
+    let ran = details
+        .iter()
+        .find(|d| d["detail"]["credential"].as_str() == Some("stored"))
+        .unwrap_or_else(|| panic!("the stored-destination run must be audited: {details:?}"));
+    assert_eq!(
+        ran["detail"]["username_supplied"], true,
+        "probing the stored URL does use the stored login: {ran}"
+    );
+    let dumped = format!("{details:?}{targets:?}");
+    assert!(
+        !dumped.contains("s3cr3t-probe-value"),
+        "a credential must never reach audit_log: {dumped}"
+    );
+    assert!(!dumped.contains("admin"), "not even the username: {dumped}");
+    // Targets are origins: a path or query never appears.
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.as_str() == Some(&format!("http://{foreign_host}:9090"))),
+        "the refused host must be identifiable by origin: {targets:?}"
+    );
+    // Origins keep `scheme://host:port` and nothing else: no path, no query.
+    for t in targets.iter() {
+        let t = t.as_str().unwrap();
+        let rest = t.split_once("://").map(|r| r.1).unwrap_or(t);
+        assert!(
+            !rest.contains('/') && !rest.contains('?'),
+            "a target is an origin, never a path or query: {t}"
+        );
+    }
+}

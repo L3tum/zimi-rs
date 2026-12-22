@@ -433,9 +433,11 @@ mod tests {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            None,
-            String::new(),
-            String::new(),
+            crate::torrent::QbitEnv {
+                url: None,
+                username: String::new(),
+                password: String::new(),
+            },
             super::super::tests::test_dsn(),
         );
         poller
@@ -534,9 +536,11 @@ mod tests {
             zims,
             feed_cache,
             crate::torrent::QbitClientCache::new(),
-            None,
-            String::new(),
-            String::new(),
+            crate::torrent::QbitEnv {
+                url: None,
+                username: String::new(),
+                password: String::new(),
+            },
             super::super::tests::test_dsn(),
         );
 

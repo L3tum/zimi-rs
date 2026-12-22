@@ -258,6 +258,8 @@ pub async fn build_state(pool: &Pool, settings: &SettingsCache) -> Result<AppSta
         zims,
         search,
         torrent: QbitClientCache::new(),
+        // Benches never deploy with `QBITTORRENT_*` set (env half empty).
+        qbit_env: zimservice::torrent::QbitEnv::default(),
         rate_limiter: std::sync::Arc::new(RateLimiterHandle::new()),
         probes: HealthProbes::default(),
         auth_lockout: std::sync::Arc::new(LockoutTracker::default()),

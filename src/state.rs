@@ -5,21 +5,23 @@
 //! uses only 1–3 of the fields.
 //!
 //! Regrouping the fields into sub-states (e.g. `core` / `downloads` /
-//! `settings`) was evaluated and rejected: the fields belong to 8
-//! distinct top-level modules (`db` ×4, `settings`, `zim`, `search`,
-//! `torrent` ×2 — the qBittorrent client cache + the OPDS feed cache
-//! (`torrent::opds::FeedCache`, domain-layer per R5), `health` ×2,
-//! `access` ×2, and the three `embed` build-state fields
-//! `build_probe` / `index_building` / `vector_index_snapshot`) and every
+//! `settings`) was evaluated and rejected: the fields span several top-level
+//! modules (`db`, `settings`, `zim`, `search`, `torrent`, `health`, `access`,
+//! `embed` — see the field declarations for which is which) and every
 //! handler group would still span more than one sub-state, so sub-states
 //! would add indirection without narrowing any handler's surface.
 //! Per-handler extractor narrowing is deferred for the same reason: each
 //! handler reads only 1–3 fields, so
 //! extractors would duplicate the struct's doc comments rather than remove
 //! coupling. Re-evaluate the same question whenever a field is added to or
-//! removed from `AppState` (update the field/module counts stated above);
+//! removed from `AppState`;
 //! a handler that ever needs ≥4 fields is a sign it is doing two jobs —
 //! split it.
+//!
+//! Field counts are deliberately NOT stated here: per the `lib.rs`
+//! `docs_freshness` note, pinning machine-checkable counts in doc prose is
+//! what forced 4-5 coordinated edits per new field, and drift is already
+//! caught at compile time by every exhaustive struct-literal site.
 use std::sync::Arc;
 
 use crate::{
@@ -68,6 +70,15 @@ pub struct AppState {
     /// fingerprint changes, ARCH M3); `current()` returns the connected
     /// client or `None`.
     pub torrent: torrent::QbitClientCache,
+    /// Env half of the qBittorrent inputs (`QBITTORRENT_URL`/`_USER`/`_PASS`),
+    /// snapshotted from `Config` at startup. Held here so the Settings
+    /// connection probe resolves credentials through the SAME
+    /// `torrent::effective_qbit_inputs` as startup and the poller — the
+    /// 2026-01 review H1 split (probe read the settings table, runtime read
+    /// env) is only closable if every consumer can see both halves.
+    /// `Default` (all-empty) in tests: env-set qBittorrent is a
+    /// deployment-only concern.
+    pub qbit_env: torrent::QbitEnv,
     /// Global HTTP rate limiter (live-reloads from settings)
     pub rate_limiter: Arc<access::ratelimit::RateLimiterHandle>,
     /// Memoized liveness probes for `/health`

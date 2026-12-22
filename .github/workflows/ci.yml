@@ -344,6 +344,72 @@ jobs:
           ZIMSERVICE_REQUIRE_DB=1 \
           DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \
           cargo test --lib --bins --test wiremock --test integration
+      # ── Shutdown wiring: the one behaviour AGENTS.md flags as untested ───
+      # SIGTERM is what `docker stop` sends, and the container-restart fix
+      # (startup/guards.rs H1) depends on the graceful path unlinking
+      # `<zim_dir>/.zimservice.lock` through the guard drop — otherwise a
+      # restarted container leans on the stale-lock self-heal forever.
+      # Nothing else in CI starts a real `serve`, so until this step the
+      # SIGTERM arm, its exit status, and the lock release were unverified
+      # (Architecture M2 / Tests M3, 2026-01 review).
+      - name: SIGTERM shuts down gracefully and releases the instance lock
+        run: |
+          set -euo pipefail
+          zim_dir=$(mktemp -d)
+          log=$(mktemp)
+          # Never leave a server behind if an assertion below fails.
+          trap '[ -n "${SERVER_PID:-}" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$zim_dir" "$log" "$log.re"; true' EXIT
+          ZIM_DIR="$zim_dir" \
+          DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \
+          ZIMSERVICE_REQUIRE_DB=1 \
+          HOST=127.0.0.1 \
+          PORT=8878 \
+          ACCESS_MODE=open \
+          target/debug/zimservice serve >"$log" 2>&1 &
+          SERVER_PID=$!
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8878/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8878/health >/dev/null \
+            || { echo "serve never became healthy"; cat "$log"; exit 1; }
+          test -e "$zim_dir/.zimservice.lock" \
+            || { echo "startup did not claim $zim_dir/.zimservice.lock"; cat "$log"; exit 1; }
+          kill -TERM "$SERVER_PID"
+          # `wait` yields the server's own exit status, so `set -e` fails the
+          # job if graceful shutdown exits non-zero — the bug class here is a
+          # shutdown path that aborts (or hangs) instead of running the guard
+          # drop and returning.
+          wait "$SERVER_PID"
+          grep -q "SIGTERM received" "$log" \
+            || { echo "no graceful-shutdown log line"; cat "$log"; exit 1; }
+          test ! -e "$zim_dir/.zimservice.lock" \
+            || { echo "SIGTERM left $zim_dir/.zimservice.lock behind"; cat "$log"; exit 1; }
+          # Re-acquire on the same DSN + zim_dir: proves the lock was really
+          # released (not merely unlinked while a holder lives) and that a
+          # `docker stop` + restart cycle works — the whole point of the
+          # PID-lock design.
+          ZIM_DIR="$zim_dir" \
+          DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \
+          ZIMSERVICE_REQUIRE_DB=1 \
+          HOST=127.0.0.1 \
+          PORT=8879 \
+          ACCESS_MODE=open \
+          target/debug/zimservice serve >"$log.re" 2>&1 &
+          SERVER_PID=$!
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8879/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8879/health >/dev/null \
+            || { echo "restart on the same lock path failed"; cat "$log.re"; exit 1; }
+          kill -TERM "$SERVER_PID"
+          wait "$SERVER_PID"
+          echo "SIGTERM graceful shutdown + lock release verified"
   coverage:
     runs-on: ubuntu-latest
     services:

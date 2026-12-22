@@ -2748,3 +2748,172 @@ mod tests {
         }
     }
 }
+
+/// Connection-probe routes (`POST /settings/{embedding,torrent,opds}/…`).
+///
+/// These four paths had **no** router-level test before the 2026-01 review
+/// (Tests Major: the suite covered `/settings` auth and the probe's pure
+/// helpers, but never a request through the gating or the credential rule).
+/// Everything here is hermetic: the refused-probe case answers before any
+/// socket is opened, and the other cases are input-rejected or auth-rejected,
+/// so no test reaches the network.
+#[cfg(test)]
+mod connection_probes {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use crate::serve::build_router;
+    use crate::AppState;
+
+    async fn body_text(resp: axum::response::Response) -> String {
+        let (_, body) = resp.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    use crate::settings::{
+        KEY_ACCESS_ADMIN_PASSWORD, KEY_ACCESS_MODE, KEY_EMBEDDING_API_KEY, KEY_EMBEDDING_ENDPOINT,
+        KEY_TORRENT_PASSWORD, KEY_TORRENT_URL, KEY_TORRENT_USERNAME,
+    };
+
+    fn state_with(pairs: &[(&'static str, serde_json::Value)]) -> AppState {
+        let mut values = crate::settings::default_settings();
+        for (k, v) in pairs {
+            values.insert((*k).to_string(), v.clone());
+        }
+        crate::testing::test_state_with_settings(values)
+    }
+
+    fn post(uri: &'static str, body: serde_json::Value, token: Option<&str>) -> Request<Body> {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header("Authorization", format!("Bearer {t}"));
+        }
+        b.body(Body::from(serde_json::to_string(&body).unwrap()))
+            .unwrap()
+    }
+
+    /// The four probe paths are POST, so password mode gates them behind the
+    /// admin token (open mode deliberately leaves them anonymous — the router
+    /// binds loopback there).
+    #[tokio::test]
+    async fn probes_require_admin_token_in_password_mode() {
+        for uri in [
+            "/settings/embedding/test",
+            "/settings/embedding/models",
+            "/settings/torrent/test",
+            "/settings/opds/test",
+        ] {
+            let app = build_router(state_with(&[
+                (KEY_ACCESS_MODE, serde_json::json!("password")),
+                (KEY_ACCESS_ADMIN_PASSWORD, serde_json::json!("pw")),
+            ]));
+            let resp = app
+                .oneshot(post(uri, serde_json::json!({}), None))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{uri} without a token"
+            );
+        }
+    }
+
+    /// With the token they are no longer 401: each route reaches its handler,
+    /// where a probe with nothing to point at is the pre-existing 400 input
+    /// rejection (`torrent`/`opds`, whose defaults are empty) or a 200
+    /// `ok:false` probe failure against the seeded default endpoint
+    /// (`embedding`, loopback Ollama — nothing is listening in CI). Either
+    /// way, no request leaves: the defaults are loopback.
+    #[tokio::test]
+    async fn probes_with_token_reach_the_handler() {
+        for uri in [
+            "/settings/embedding/test",
+            "/settings/embedding/models",
+            "/settings/torrent/test",
+            "/settings/opds/test",
+        ] {
+            let app = build_router(state_with(&[
+                (KEY_ACCESS_MODE, serde_json::json!("password")),
+                (KEY_ACCESS_ADMIN_PASSWORD, serde_json::json!("pw")),
+            ]));
+            let resp = app
+                .oneshot(post(uri, serde_json::json!({}), Some("pw")))
+                .await
+                .unwrap();
+            assert_ne!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{uri} with a token must pass the auth gate"
+            );
+            assert!(
+                matches!(resp.status(), StatusCode::BAD_REQUEST | StatusCode::OK),
+                "{uri}: got {}",
+                resp.status()
+            );
+        }
+    }
+
+    /// The SEC H1 fix, end-to-end through the router: a stored qBittorrent
+    /// login must not be forwarded to a caller-chosen URL. The refusal is
+    /// answered before `connect_qbit` runs, so this asserts the security
+    /// property with no listener on the "attacker" host to prove it.
+    #[tokio::test]
+    async fn torrent_probe_does_not_forward_the_stored_login() {
+        let app = build_router(state_with(&[
+            (KEY_TORRENT_URL, serde_json::json!("http://127.0.0.1:9")),
+            (KEY_TORRENT_USERNAME, serde_json::json!("admin")),
+            (KEY_TORRENT_PASSWORD, serde_json::json!("hunter2")),
+        ]));
+        let resp = app
+            .oneshot(post(
+                "/settings/torrent/test",
+                serde_json::json!({ "url": "http://127.0.0.1:19" }),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("withheld"),
+            "the probe must say the credential was withheld: {v}"
+        );
+    }
+
+    /// Same rule for the embedding probes, which are the public-host case.
+    #[tokio::test]
+    async fn embedding_probe_does_not_forward_the_stored_key() {
+        for uri in ["/settings/embedding/test", "/settings/embedding/models"] {
+            let app = build_router(state_with(&[
+                (
+                    KEY_EMBEDDING_ENDPOINT,
+                    serde_json::json!("http://127.0.0.1:9/v1"),
+                ),
+                (KEY_EMBEDDING_API_KEY, serde_json::json!("sk-stored")),
+            ]));
+            let resp = app
+                .oneshot(post(
+                    uri,
+                    serde_json::json!({ "endpoint": "http://127.0.0.1:19/v1" }),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+            assert_eq!(v["ok"], false, "{uri}: {v}");
+            assert!(
+                v["error"].as_str().unwrap_or("").contains("withheld"),
+                "{uri} must say the credential was withheld: {v}"
+            );
+        }
+    }
+}

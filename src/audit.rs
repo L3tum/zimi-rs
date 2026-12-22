@@ -1,19 +1,22 @@
-//! Task & access audit log (`docs/ui_task_activity_log_plan.md`) — the
+//! Task & access audit log (`docs/ARCHITECTURE.md`) — the
 //! **write side**: event shape, the single INSERT site, bounded retention.
 //!
 //! Events cover what an operator acts on (indexing / vector-index / download
 //! transitions, admin mutations, settings changes, access failures, server
-//! start/stop) and are surfaced in the UI's Activity tab. Deliberately NOT
-//! an access log of every request: OWASP's Logging Cheat Sheet warns a blind
-//! checklist becomes "alarm fog"; every call site here records an event an
-//! operator would act on.
+//! start/stop, and any request that **puts a stored credential on the wire**
+//! — the Settings connection probes) and are surfaced in the UI's Activity
+//! tab. Deliberately NOT an access log of every request: OWASP's Logging
+//! Cheat Sheet warns a blind checklist becomes "alarm fog"; every call site
+//! here records an event an operator would act on.
 //!
 //! Contract for every recorded event (see `migrations/020_audit_log.sql`
 //! for the wire shape):
 //! - `category` — coarse UI grouping: `system`, `task`, `zim`, `download`,
 //!   `catalog`, `settings`, `collection`, `access`.
 //! - `action` — dotted, stable identifier (`server.started`,
-//!   `index.completed`, `settings.updated`, `access.denied`, …).
+//!   `index.completed`, `settings.updated`, `access.denied`,
+//!   `embedding.test`, `torrent.test`, `opds.test` for the Settings probes —
+//!   the action string is stored verbatim, the category is a separate column).
 //! - `actor` — `system` for background/lifecycle events, `admin` for a
 //!   request that passed auth, `read-only` for a scoped token, `anonymous`
 //!   for open-mode requests. Never any token material.

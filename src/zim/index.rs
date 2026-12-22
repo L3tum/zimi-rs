@@ -1473,10 +1473,32 @@ fn parse_zim_date(s: &str) -> Option<NaiveDate> {
 /// created by `save_checkpoint` on the blocking pool instead, so this
 /// stays safe to call from an async worker.
 fn checkpoint_file_path(zim_name: &str) -> PathBuf {
-    let dir = std::env::temp_dir()
-        .join("zimservice")
-        .join(format!("pid-{}", std::process::id()));
+    let dir = std::env::temp_dir().join("zimservice").join(format!(
+        "pid-{}.{}",
+        std::process::id(),
+        run_nonce()
+    ));
     dir.join(format!("{zim_name}.index-checkpoint.json"))
+}
+
+/// Per-process nonce for the checkpoint directory.
+///
+/// PID alone is not an identity: `docker stop && docker start` (or an
+/// on-restart supervisor) reuses the same PID space, and a checkpoint left by
+/// a previous incarnation of the same PID would then be loaded by the new
+/// process — resuming a build at an offset into a file that may have changed
+/// underneath it. A nanosecond tie-break makes a collision effectively
+/// impossible while keeping the path stable for the life of the process
+/// (`OnceLock`, computed on first use).
+static RUN_NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn run_nonce() -> &'static str {
+    RUN_NONCE.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| format!("{:x}{:x}", d.as_secs(), d.subsec_nanos()))
+            .unwrap_or_else(|_| "0".to_string())
+    })
 }
 
 async fn load_checkpoint(path: &Path) -> Option<Checkpoint> {
@@ -1521,13 +1543,42 @@ fn file_mtime_u64(path: &Path) -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        checkpoint_resumable, escape_copy_text_into, extract_qid, extract_qid_windowed,
-        find_article_namespace, first_entry_content_key, generate_snippet, is_wikipedia,
-        mark_index_error, open_zim_blocking, parse_zim_date, run_index, strip_head,
-        truncate_at_sentence, Checkpoint, PREVIEW_CHARS, QID_SCAN_BYTES, STRIP_HEAD_BYTES,
+        checkpoint_file_path, checkpoint_resumable, escape_copy_text_into, extract_qid,
+        extract_qid_windowed, find_article_namespace, first_entry_content_key, generate_snippet,
+        is_wikipedia, mark_index_error, open_zim_blocking, parse_zim_date, run_index, run_nonce,
+        strip_head, truncate_at_sentence, Checkpoint, PREVIEW_CHARS, QID_SCAN_BYTES,
+        STRIP_HEAD_BYTES,
     };
     use crate::error::Error;
     use chrono::NaiveDate;
+
+    // ── checkpoint path identity (2026-01 review L1) ────────────────────
+
+    /// The checkpoint dir must be unique **per process run**, not per PID:
+    /// `docker stop && docker start` reuses PID space, and a checkpoint left
+    /// by a previous incarnation would otherwise resume a build into a file
+    /// that may have changed underneath it. Within one process it must be
+    /// stable, or resume could never find its own checkpoint.
+    #[test]
+    fn checkpoint_path_is_run_scoped_and_stable() {
+        let a = checkpoint_file_path("wiki");
+        let b = checkpoint_file_path("wiki");
+        assert_eq!(a, b, "same process must resolve the same checkpoint file");
+        let dir = a.parent().expect("checkpoint dir");
+        let leaf = dir.file_name().and_then(|n| n.to_str()).expect("dir name");
+        assert!(
+            leaf.starts_with(&format!("pid-{}.", std::process::id())),
+            "checkpoint dir must be pid-<pid>.<nonce>, got {leaf}"
+        );
+        assert!(!run_nonce().is_empty(), "the nonce must not be empty");
+        // A different process id would yield a different directory; assert the
+        // shape rather than spawning a process.
+        assert_ne!(
+            leaf,
+            format!("pid-{}", std::process::id()),
+            "PID alone must not be the whole directory name"
+        );
+    }
 
     // ── is_wikipedia (WP3.4) ───────────────────────────────────────────────
 

@@ -128,8 +128,8 @@ UI renders them locked (see [CORS](#cors)).
 | `READ_ONLY_TOKEN` | (none) | Optional **read-only** API token; locks `access.read_only_token`. When set, it authenticates a restricted caller that can hit only the RAG-read allowlist (`/search`, `/suggest`, `/read`, `/snippet`, `/random`, `/chunks`, `/interlanguage`, `/w/…`, `/list`, `/health`, `/openapi.json`) — settings, diagnostics, collections, downloads, the web UI, and every mutating verb are 403 for it. See [Read-only API token](#read-only-api-token) |
 | `ACCESS_MODE` | (none) | Sets `access.mode` (`open` or `password`) |
 | `REQUIRE_AUTH_FOR_READS` | (none) | Sets `access.require_auth_for_reads`. Without it, the startup default is bind-based: `true` on a non-loopback `HOST` (reads gated), `false` on loopback (reads open) |
-| `QBITTORRENT_URL` | (disabled) | qBittorrent WebUI URL; its presence enables torrent support. The poller additionally requires the `torrent.enabled` setting, which defaults to `false` (opt-in) — set it `true` to actually acquire |
-| `QBITTORRENT_USER` | (none) | qBittorrent username (optional; some installs run without auth) |
+| `QBITTORRENT_URL` | (disabled) | qBittorrent WebUI URL; its presence enables torrent support. The poller additionally requires the `torrent.enabled` setting, which defaults to `false` (opt-in) — set it `true` to actually acquire. When set it wins over the `torrent.url` row and locks it (see [Credential precedence](#credential-precedence)) |
+| `QBITTORRENT_USER` | (none) | qBittorrent username (optional; some installs run without auth). Wins over `torrent.username` while set |
 | `QBITTORRENT_PASS` | (none) | qBittorrent password (optional; some installs run without auth) |
 | `EMBEDDING_ENDPOINT` | (none) | OpenAI-compatible `/v1` URL; seeds `embedding.endpoint` |
 | `EMBEDDING_API_KEY` | (none) | Seeds `embedding.api_key` |
@@ -139,6 +139,30 @@ UI renders them locked (see [CORS](#cors)).
 
 `AUTH_PASSWORD`, `READ_ONLY_TOKEN`, `ACCESS_MODE`, `REQUIRE_AUTH_FOR_READS`, and the `EMBEDDING_*` vars seed the
 corresponding settings at startup (the env value wins) and lock them in the UI.
+
+#### Credential precedence
+
+Every runtime credential follows **one** rule, and the part that is easy to
+get wrong is that it is only visible on a database that already has rows:
+
+> **An env var that is set wins**: it seeds its settings row at startup, locks
+> that row in the UI (and against `PUT /settings`), and wins again on every
+> restart. **An env var that is unset (or blank) leaves the row alone**, and
+> the value an operator saved in the UI is what runs.
+
+| Credential | Env var | Settings row | Resolution |
+|---|---|---|---|
+| qBittorrent URL | `QBITTORRENT_URL` | `torrent.url` | [`effective_qbit_inputs`](src/torrent/mod.rs) — env if non-blank, else the row; no URL from either ⇒ torrent support off |
+| qBittorrent login | `QBITTORRENT_USER` / `QBITTORRENT_PASS` | `torrent.username` / `torrent.password` | same resolver: env if non-empty, else the row. A password containing leading/trailing spaces is that password — credentials are matched on emptiness, never trimmed |
+| Embedding endpoint / model / key / dimension | `EMBEDDING_ENDPOINT` / `EMBEDDING_MODEL` / `EMBEDDING_API_KEY` / `EMBEDDING_DIM` | `embedding.*` | seed + lock at startup, so env wins while set (`EmbedConfig::from_settings` then reads the effective row) |
+| Admin password / read-only token | `AUTH_PASSWORD` / `READ_ONLY_TOKEN` | `access.admin_password` / `access.read_only_token` | seed + lock; the read-only token is API-immutable (env only) |
+
+Before the 2026-01 review the qBittorrent **credentials** ignored the settings
+rows entirely in the runtime (env only) while the Settings "Test" button read
+only the rows — so UI-saved credentials passed the test and then failed to
+authenticate forever, and env-saved ones made the test report a working
+deployment as broken. Both sides now resolve through `effective_qbit_inputs`,
+so a passing probe means the poller works.
 
 `DATABASE_URL` accepts `postgres+tls://` / `postgresql+tls://` and the `sslmode`
 parameter for readability; the `+tls` scheme is rewritten to the plain form the
@@ -399,6 +423,18 @@ is reachable by any network peer. Open mode is rejected at startup on a
   that pinned IP, closing the DNS-rebinding class on the outbound path.
   Residual: redirect hops are re-resolved and re-validated per hop, leaving
   a documented sub-second rebinding window per hop.
+- **Connection-test probes never carry a stored secret to a caller-chosen
+  host.** The Settings page's Test buttons let a body field override a stored
+  endpoint/URL so an operator can test unsaved edits. A destination override
+  that is **not** the stored origin may bring its own credential but never
+  takes the stored one, and the probe is refused with an explanatory
+  `ok:false` instead of firing the request — otherwise `POST
+  /settings/torrent/test` and `POST /settings/embedding/{test,models}` would
+  be a way to send the qBittorrent login / embedding `Bearer` key to any host
+  an admin (or, in open mode, any local process) names, which is precisely
+  what the redaction invariant exists to prevent. Every probe — sent or
+  refused — is one `audit_log` row with the destination reduced to its
+  origin (no path, query, or userinfo).
 - **`?access_token=` query string** — accepted **only on read-only requests
   (GET/HEAD/OPTIONS)**; mutating requests must use `Authorization: Bearer`.
   Tokens in query strings can leak via server-side logs, proxies, and
@@ -699,9 +735,9 @@ rule (100 cols, eslint v9 flat config in `eslint.config.mjs`) on
 `migrations/` SQL is exempt.
 
 **JS lint.** eslint v9 (flat config in `eslint.config.mjs`) lints the web
-UI's JavaScript: `make web-lint` covers `web/common.js`, the four page
+UI's JavaScript: `make web-lint` covers `web/common.js`, the five page
 scripts (`web/index.js`, `web/search.js`, `web/settings.js`,
-`web/catalog.js`), `web/check-css.mjs`, and `tests/web/*.mjs`. `make
+`web/catalog.js`, `web/activity.js`), `web/check-css.mjs`, and `tests/web/*.mjs`. `make
 web-lint` is part of `make all`, and CI runs it as a dedicated blocking
 `web-lint` job under `ZIMSERVICE_WEB_CHECK_STRICT=1` (a missing node or
 eslint fails the job instead of skipping). The behavioral side is

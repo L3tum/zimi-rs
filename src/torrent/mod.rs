@@ -423,20 +423,154 @@ pub fn qbit_fingerprint(url: &str, username: &str, password: &str, allow_private
     crate::settings::auth::hex_encode(digest.as_slice())
 }
 
-/// Merge the config override and runtime settings into the effective
+/// The **env** half of the qBittorrent connection inputs — the three
+/// `Config` fields (`QBITTORRENT_URL`/`_USER`/`_PASS`) as one value.
+///
+/// Carried as a single struct rather than three loose `String`s so a caller
+/// cannot transpose username and password at a call site (Arch M2, 2026-01
+/// review), and so every consumer of qBittorrent credentials resolves them
+/// through [`effective_qbit_inputs`] instead of picking one source by hand.
+#[derive(Clone, Default)]
+pub struct QbitEnv {
+    /// `QBITTORRENT_URL` — its presence is what enables torrent support.
+    pub url: Option<String>,
+    /// `QBITTORRENT_USER` (empty when unset).
+    pub username: String,
+    /// `QBITTORRENT_PASS` (empty when unset).
+    pub password: String,
+}
+
+impl QbitEnv {
+    /// Snapshot the env half from process config (called once at startup and
+    /// stored; env is stable for the process).
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            url: config.torrent_url.clone(),
+            username: config.torrent_user.clone(),
+            password: config.torrent_pass.clone(),
+        }
+    }
+}
+
+/// The **settings-table** half of the qBittorrent connection inputs (the
+/// keys an operator edits in the UI: `torrent.url` / `torrent.username` /
+/// `torrent.password`). Blank rows normalize to `None` so "unset" and "set
+/// to empty" resolve identically.
+#[derive(Clone, Default)]
+pub struct QbitTable {
+    /// `torrent.url`.
+    pub url: Option<String>,
+    /// `torrent.username`.
+    pub username: Option<String>,
+    /// `torrent.password`.
+    pub password: Option<String>,
+}
+
+// Manual `Debug` (same rule as `config::Config`, SEC-L3): the derived impl
+// would print `torrent.password` to any `{:?}` / `tracing::debug!` site. An
+// empty password renders as the empty string (nothing to leak).
+impl std::fmt::Debug for QbitTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QbitTable")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field(
+                "password",
+                &if self.password.as_deref().unwrap_or("").is_empty() {
+                    ""
+                } else {
+                    "***"
+                },
+            )
+            .finish()
+    }
+}
+
+/// A non-blank typed string setting, normalized to `None` when absent or
+/// blank.
+fn table_str(settings: &crate::settings::SettingsCache, key: &str) -> Option<String> {
+    settings
+        .get_typed::<String>(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+impl QbitTable {
+    /// Read all three keys from the runtime settings cache (the startup and
+    /// Settings-probe view).
+    pub fn from_settings(settings: &crate::settings::SettingsCache) -> Self {
+        use crate::settings::{KEY_TORRENT_PASSWORD, KEY_TORRENT_URL, KEY_TORRENT_USERNAME};
+        Self {
+            url: table_str(settings, KEY_TORRENT_URL),
+            username: table_str(settings, KEY_TORRENT_USERNAME),
+            password: table_str(settings, KEY_TORRENT_PASSWORD),
+        }
+    }
+
+    /// `url` from a caller-supplied source, credentials from `settings`: the
+    /// poller's per-tick form, where the URL comes from its
+    /// [`crate::settings::PollerParams`] snapshot (one consistent read per
+    /// tick) and only the two credential keys are read separately.
+    pub fn creds_from_settings(
+        url: Option<String>,
+        settings: &crate::settings::SettingsCache,
+    ) -> Self {
+        use crate::settings::{KEY_TORRENT_PASSWORD, KEY_TORRENT_USERNAME};
+        Self {
+            url: url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            username: table_str(settings, KEY_TORRENT_USERNAME),
+            password: table_str(settings, KEY_TORRENT_PASSWORD),
+        }
+    }
+}
+
+/// The single source of truth for qBittorrent's effective
 /// (url, user, pass), or `None` when qBittorrent is effectively disabled (no
-/// URL). `url` may come from the `torrent.url` setting (runtime-changeable);
-/// `user`/`pass` come from config (env) and are stable for the process.
-pub fn resolve_qbit_inputs(
-    torrent_url: Option<&str>,
-    url_override: &Option<String>,
-    username: &str,
-    password: &str,
-) -> Option<(String, String, String)> {
-    let url = url_override
+/// non-blank URL from either source — a blank one means "disabled", the same
+/// rule the connect path applies).
+///
+/// Precedence, per field: **a set env value beats the settings table**, and
+/// a blank/whitespace env value counts as unset (matching
+/// `Config::locked_env_settings`, which only locks a row whose env var is
+/// non-empty — the common `QBITTORRENT_URL=` in a compose file must not
+/// silently disable a UI-configured URL). That is the only rule consistent
+/// with the env-locking model: a key whose env var is set is locked against
+/// `PUT /settings`, so a table value can only ever exist where env is silent,
+/// and env already wins for `torrent.url` ("its presence enables torrent
+/// support", README).
+///
+/// Every consumer — startup's initial connect, the poller's per-tick
+/// resolve, the `qbit_fingerprint` cache key, and the Settings connection
+/// probe — goes through this function. Before the 2026-01 review it did not:
+/// the runtime took the credentials from env only while the probe took them
+/// from the table, so UI-set credentials passed the probe while the poller
+/// authenticated with empty creds forever, and env-set credentials made the
+/// probe report a working deployment as broken. Both directions are now the
+/// same value by construction.
+pub fn effective_qbit_inputs(env: &QbitEnv, table: &QbitTable) -> Option<(String, String, String)> {
+    let url = env
+        .url
         .clone()
-        .or_else(|| torrent_url.map(str::to_string))?;
-    (!url.trim().is_empty()).then(|| (url, username.to_string(), password.to_string()))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| table.url.clone())?;
+    if url.trim().is_empty() {
+        return None;
+    }
+    // Credentials are matched on EMPTYNESS, not blankness: a password that
+    // happens to contain a leading/trailing space is that password, and
+    // trimming a secret would turn a working deployment into a silent auth
+    // failure. (The table half normalizes blanks because a UI row can be
+    // *saved* as whitespace; an env var is either set or it is not.)
+    let pick = |env_val: &str, table_val: Option<String>| -> String {
+        if env_val.is_empty() {
+            table_val.unwrap_or_default()
+        } else {
+            env_val.to_string()
+        }
+    };
+    let username = pick(&env.username, table.username.clone());
+    let password = pick(&env.password, table.password.clone());
+    Some((url, username, password))
 }
 
 /// Build an authenticated qBittorrent client for (url, user, pass), or
@@ -576,8 +710,8 @@ impl Default for QbitClientCache {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        is_auth_failure, is_direct_zim_url, qbit_fingerprint, resolve_qbit_inputs, QbitClient,
-        QbitClientCache, TorrentInfo,
+        effective_qbit_inputs, is_auth_failure, is_direct_zim_url, qbit_fingerprint, QbitClient,
+        QbitClientCache, QbitEnv, QbitTable, TorrentInfo,
     };
 
     fn info(state: &str, progress: f64) -> TorrentInfo {
@@ -845,48 +979,202 @@ mod tests {
     }
 
     #[test]
-    fn resolve_qbit_inputs_override_beats_setting() {
+    fn effective_qbit_inputs_env_beats_table() {
+        let env = QbitEnv {
+            url: Some("http://from-env".into()),
+            username: "env-user".into(),
+            password: "env-pass".into(),
+        };
+        let table = QbitTable {
+            url: Some("http://from-table".into()),
+            username: Some("table-user".into()),
+            password: Some("table-pass".into()),
+        };
         assert_eq!(
-            resolve_qbit_inputs(
-                Some("http://from-setting"),
-                &Some("http://override".into()),
-                "u",
-                "p",
+            effective_qbit_inputs(&env, &table),
+            Some((
+                "http://from-env".into(),
+                "env-user".into(),
+                "env-pass".into()
+            ))
+        );
+    }
+
+    /// The 2026-01 review H1 regression, both directions, in one test: a
+    /// deployment that configures qBittorrent **only in the UI** must resolve
+    /// the UI credentials (the old env-only runtime sent empty creds while the
+    /// probe reported success), and one that configures **only by env** must
+    /// resolve the env credentials (the old table-only probe reported a
+    /// working deployment as broken).
+    #[test]
+    fn effective_qbit_inputs_single_source_of_truth() {
+        // UI-set only: env silent → table creds are the effective creds.
+        let table_only = QbitTable {
+            url: Some("http://qb:8080".into()),
+            username: Some("ui-user".into()),
+            password: Some("ui-pass".into()),
+        };
+        assert_eq!(
+            effective_qbit_inputs(&QbitEnv::default(), &table_only),
+            Some(("http://qb:8080".into(), "ui-user".into(), "ui-pass".into()))
+        );
+        // Env-set only: table rows empty/absent → env creds are effective.
+        let env_only = QbitEnv {
+            url: Some("http://qb:8080".into()),
+            username: "env-user".into(),
+            password: "env-pass".into(),
+        };
+        assert_eq!(
+            effective_qbit_inputs(&env_only, &QbitTable::default()),
+            Some((
+                "http://qb:8080".into(),
+                "env-user".into(),
+                "env-pass".into()
+            ))
+        );
+        // Mixed per field: env URL + table password.
+        let mixed = QbitEnv {
+            url: Some("http://qb:8080".into()),
+            username: String::new(),
+            password: String::new(),
+        };
+        assert_eq!(
+            effective_qbit_inputs(
+                &mixed,
+                &QbitTable {
+                    url: None,
+                    username: None,
+                    password: Some("table-pass".into()),
+                }
             ),
-            Some(("http://override".into(), "u".into(), "p".into()))
+            Some(("http://qb:8080".into(), String::new(), "table-pass".into()))
         );
     }
 
     #[test]
-    fn resolve_qbit_inputs_setting_when_no_override() {
+    fn effective_qbit_inputs_missing_url_disables() {
+        // (a) No URL anywhere → None.
         assert_eq!(
-            resolve_qbit_inputs(Some("http://from-setting"), &None, "u", "p"),
-            Some(("http://from-setting".into(), "u".into(), "p".into()))
+            effective_qbit_inputs(&QbitEnv::default(), &QbitTable::default()),
+            None
         );
-    }
-
-    #[test]
-    fn resolve_qbit_inputs_empty_or_whitespace_disables() {
-        // (a) No URL → None.
-        assert_eq!(resolve_qbit_inputs(None, &None, "u", "p"), None);
-        // (b) Empty URL → None.
-        assert_eq!(resolve_qbit_inputs(Some(""), &None, "u", "p"), None);
-        // (c) A whitespace override still *selects* the override, then
-        // disables — pins the exact `or_else` semantics that `build_state`
-        // previously re-implemented inline.
+        // (b) Table URL empty (a hand-built `QbitTable`, i.e. a caller that
+        // did not normalize) → None.
         assert_eq!(
-            resolve_qbit_inputs(Some("http://from-setting"), &Some("   ".into()), "u", "p"),
+            effective_qbit_inputs(
+                &QbitEnv::default(),
+                &QbitTable {
+                    url: Some(String::new()),
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+        // (c) Junk creds never re-enable a disabled URL.
+        assert_eq!(
+            effective_qbit_inputs(
+                &QbitEnv {
+                    url: None,
+                    username: "junk-user".into(),
+                    password: "junk-pass".into(),
+                },
+                &QbitTable::default()
+            ),
             None
         );
     }
 
+    /// A present-but-empty env var is **unset** (the same rule
+    /// `Config::locked_env_settings` uses, which only locks a settings row
+    /// whose env var is non-empty): the usual `QBITTORRENT_URL=` line in a
+    /// compose file must not disable a UI-configured URL. A whitespace URL is
+    /// still "disabled once selected" for the value that actually wins.
     #[test]
-    fn resolve_qbit_inputs_ignores_creds_for_disable() {
-        // Empty URL + junk creds → None: creds never re-enable a disabled URL.
+    fn effective_qbit_inputs_empty_env_url_falls_back_to_table() {
+        let table = QbitTable {
+            url: Some("http://from-table".into()),
+            username: Some("ui-user".into()),
+            password: None,
+        };
         assert_eq!(
-            resolve_qbit_inputs(None, &None, "junk-user", "junk-pass"),
+            effective_qbit_inputs(
+                &QbitEnv {
+                    url: Some(String::new()),
+                    username: String::new(),
+                    password: String::new(),
+                },
+                &table
+            ),
+            Some(("http://from-table".into(), "ui-user".into(), String::new()))
+        );
+        // Whitespace env URL is likewise unset → the table URL wins.
+        assert_eq!(
+            effective_qbit_inputs(
+                &QbitEnv {
+                    url: Some("   ".into()),
+                    ..Default::default()
+                },
+                &table
+            ),
+            Some(("http://from-table".into(), "ui-user".into(), String::new()))
+        );
+        // Whitespace *table* URL (normalized by no caller) still disables.
+        assert_eq!(
+            effective_qbit_inputs(
+                &QbitEnv::default(),
+                &QbitTable {
+                    url: Some("   ".into()),
+                    ..Default::default()
+                }
+            ),
             None
         );
+    }
+
+    /// Credentials are matched on emptiness, never trimmed: a secret with
+    /// surrounding spaces is that secret.
+    #[test]
+    fn effective_qbit_inputs_never_trims_credentials() {
+        let got = effective_qbit_inputs(
+            &QbitEnv {
+                url: Some("http://qb:8080".into()),
+                username: "  spaced user  ".into(),
+                password: "spaced pass ".into(),
+            },
+            &QbitTable {
+                username: Some("table-user".into()),
+                password: Some("table-pass".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            got,
+            Some((
+                "http://qb:8080".into(),
+                "  spaced user  ".into(),
+                "spaced pass ".into()
+            ))
+        );
+    }
+
+    /// `QbitTable`'s manual `Debug` (SEC-L3, same rule as `Config`): the
+    /// password must never reach a `{:?}`.
+    #[test]
+    fn qbit_table_debug_redacts_password() {
+        let t = QbitTable {
+            url: Some("http://qb:8080".into()),
+            username: Some("admin".into()),
+            password: Some("hunter2".into()),
+        };
+        let rendered = format!("{t:?}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(rendered.contains("***"), "{rendered}");
+        // An empty password renders as empty (nothing to leak).
+        let empty = QbitTable {
+            password: Some(String::new()),
+            ..t
+        };
+        assert!(format!("{empty:?}").contains(r#"password: """#));
     }
 
     #[test]

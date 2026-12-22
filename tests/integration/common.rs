@@ -261,6 +261,9 @@ pub fn assemble_state_with_bg(
         zims,
         search,
         torrent: zimservice::torrent::QbitClientCache::new(),
+        // Integration tests never deploy with `QBITTORRENT_*` set: the
+        // effective qBittorrent inputs come from the settings rows alone.
+        qbit_env: zimservice::torrent::QbitEnv::default(),
         rate_limiter: Arc::new(RateLimiterHandle::new()),
         probes: HealthProbes::default(),
         auth_lockout: Arc::new(Default::default()),

@@ -219,6 +219,43 @@ intentionally deferred to a future pass:
    Deferred because the I/O-bound COPY is the bottleneck and Postgres itself
    serialises concurrent COPY to the same table; gains would be marginal for
    the typical < 20 ZIM deployment.
+5. **ZIM index build cost at archive scale (2026-01 review, Perf M1)** – The
+   review reported the article path as superlinear (a per-article lookup where
+   a single traversal would do). The reviewer's own numbers were synthetic
+   (11 articles), and the extraction loop here is rayon-parallel over entries
+   with the COPY as the declared bottleneck (`IndexBundle`, `src/zim/index.rs`),
+   so the claim is plausible but **not reproduced**. Deferred behind
+   measurement: profile the largest real archive in use before restructuring
+   entry iteration — the order and the `urlencoded`/`title` keys the COPY
+   depends on are load-bearing, so a speculative rewrite risks correctness for
+   an unmeasured gain.
+6. **Search total-count CTE → estimate (2026-01 review, Perf m6)** – Every
+   search runs an exact `COUNT(*)` over the matched set in addition to the
+   page. `EXPLAIN` row estimates would remove it, but the total is a
+   user-visible pagination number (the UI prints "N results") and an estimate
+   would make the page count lie — and any client that paginates to the end
+   would then hit a short page. Deferred deliberately: if it is ever done,
+   the estimate must be flagged in the response, not silently substituted.
+7. **`mark_index_error` round trips (2026-01 review, Perf m4)** – Three
+   sequential statements (update row, read row, insert audit). Collapsing them
+   into one CTE would save two round trips on a path that runs when indexing
+   has *already failed*, at a rare moment, at the cost of a much harder-to-read
+   statement. Not worth it.
+8. **`apply_env_snapshot` per-key queries (2026-01 review, Perf m5)** – One
+   `UPDATE … WHERE locked = false` per env-backed setting at startup (≤14
+   statements, once per process). Batchable into one `UPDATE … WHERE key = ANY`,
+   but per-key statements keep the failure attribution precise (the log names
+   the exact key that refused to apply because an operator had unlocked it),
+   which is worth more than 13 startup round trips.
+9. **Index checkpoint location (revisit trigger)** – Checkpoints live under
+   `$TMPDIR/zimservice/pid-<pid>.<run-nonce>/` (the nonce closes the PID-reuse
+   case: a `docker stop && docker start` cycle reuses PID space and would
+   otherwise resume a build at an offset into a possibly-changed file). Because
+   the path is per-process by design, a restart never resumes — that is the
+   intent, not a bug. **Revisit if `ZIM_DIR` (and therefore `TMPDIR`) moves to
+   NFS**: the per-article rewrite is small but the file is rewritten on every
+   checkpoint interval, and NFS's close-to-open consistency makes each rewrite
+   a round trip rather than a page cache write.
 
 ---
 

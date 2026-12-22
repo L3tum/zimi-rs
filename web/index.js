@@ -756,9 +756,12 @@ function dlRow(d) {
         title="Cancel this download (frees its .part space)">Cancel</button>`
     : '';
   // created_at is ISO-precise; the row shows a short local date (raw value
-  // stays in the tooltip).
+  // stays in the tooltip). `fmtDate` echoes its input verbatim when it is not
+  // a parseable date (common.js: `isNaN(d) ? String(s)`), and this is an
+  // innerHTML sink, so the result needs `esc` like every other interpolation
+  // here — `activity.js`/`catalog.js` already wrap it the same way.
   const when = d.created_at
-    ? `<span class="dl-date" title="${esc(d.created_at)}">${fmtDate(d.created_at)}</span>`
+    ? `<span class="dl-date" title="${esc(d.created_at)}">${esc(fmtDate(d.created_at))}</span>`
     : '';
   return `
     <div class="dl-item">

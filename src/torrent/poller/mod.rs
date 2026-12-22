@@ -40,7 +40,7 @@ use crate::settings::SettingsCache;
 use crate::torrent::client::{build_download_client, ClientProfile};
 use crate::torrent::files::{install_zim, locate_torrent_zim, validate_download_name, verify_zim};
 use crate::torrent::{
-    connect_qbit, qbit_fingerprint, resolve_qbit_inputs, QbitClient, QbitClientCache,
+    connect_qbit, effective_qbit_inputs, qbit_fingerprint, QbitClient, QbitClientCache,
 };
 
 mod complete;
@@ -119,12 +119,12 @@ pub struct DownloadPoller {
     /// Runtime qBittorrent client cache (ARCH M3) — rebuilds when the
     /// effective `torrent.url` changes.
     torrent: QbitClientCache,
-    /// Config (env) qBittorrent URL override; when `Some` it wins over the
-    /// runtime `torrent.url` setting. User/pass are config-level (env) and
-    /// stable for the process.
-    torrent_url_override: Option<String>,
-    torrent_username: String,
-    torrent_password: String,
+    /// Env (process-config) half of the qBittorrent inputs —
+    /// `QBITTORRENT_URL`/`_USER`/`_PASS`, stable for the process. Merged with
+    /// the `torrent.*` settings rows by
+    /// [`crate::torrent::effective_qbit_inputs`] (the single source of truth
+    /// shared with startup and the Settings probe).
+    qbit_env: crate::torrent::QbitEnv,
     /// DSN for the dedicated non-pooled connection the auto-index
     /// run-scoped advisory lock needs (2026-12 review High 1) — see
     /// `index::index_zims`.
@@ -157,7 +157,9 @@ pub struct DownloadPoller {
 impl DownloadPoller {
     /// Create a new poller wired to the given DB pools (foreground +
     /// background — see the `db_bg` field), settings, and ZIM manager.
-    // one parameter per externally-wired poller field (db/db_bg/settings/zims/feed_cache/qb×4/database_url)
+    // One parameter per externally-wired poller field
+    // (db / db_bg / settings / zims / feed_cache / torrent+qbit_env /
+    // database_url / http is built here).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Pool,
@@ -166,9 +168,7 @@ impl DownloadPoller {
         zims: Arc<ZimManager>,
         feed_cache: std::sync::Arc<crate::torrent::opds::FeedCache>,
         torrent: QbitClientCache,
-        torrent_url_override: Option<String>,
-        torrent_username: String,
-        torrent_password: String,
+        qbit_env: crate::torrent::QbitEnv,
         database_url: String,
     ) -> Self {
         // Transfer profile: this shared client streams `.zim` bodies when the
@@ -195,9 +195,7 @@ impl DownloadPoller {
             zims,
             feed_cache,
             torrent,
-            torrent_url_override,
-            torrent_username,
-            torrent_password,
+            qbit_env,
             database_url,
             http,
             last_error: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -206,21 +204,19 @@ impl DownloadPoller {
     }
 
     /// Resolve the effective qBittorrent client for this cycle (ARCH M3).
-    /// Merges the config URL override with the runtime `torrent.url` setting,
-    /// and rebuilds the cached client only when the connection fingerprint
-    /// changed (e.g. after a `PUT /settings`). Connect + auth run outside the
-    /// cache's short lock. Returns `None` when qBittorrent is effectively
-    /// disabled (no URL) or the current connect failed — the cache stores
-    /// nothing on a failed connect, so `None` is NOT by itself "not
-    /// configured": callers needing the split use
-    /// [`Self::qbit_configured`].
+    /// Merges the env half ([`qbit_env`](Self::qbit_env)) with the runtime
+    /// `torrent.*` settings rows through
+    /// [`crate::torrent::effective_qbit_inputs`], and rebuilds the cached
+    /// client only when the connection fingerprint changed (e.g. after a
+    /// `PUT /settings`). Connect + auth run outside the cache's short lock.
+    /// Returns `None` when qBittorrent is effectively disabled (no URL) or the
+    /// current connect failed — the cache stores nothing on a failed connect,
+    /// so `None` is NOT by itself "not configured": callers needing the split
+    /// use [`Self::qbit_configured`].
     async fn resolve_torrent(&self, p: &crate::settings::PollerParams) -> Option<Arc<QbitClient>> {
-        let inputs = resolve_qbit_inputs(
-            p.qbit_url.as_deref(),
-            &self.torrent_url_override,
-            &self.torrent_username,
-            &self.torrent_password,
-        )?;
+        let table =
+            crate::torrent::QbitTable::creds_from_settings(p.qbit_url.clone(), &self.settings);
+        let inputs = effective_qbit_inputs(&self.qbit_env, &table)?;
         // SEC M-1: the private-network opt-in is part of the fingerprint, so a
         // runtime flip of `torrent.allow_private_networks` rebuilds the client
         // with the correct netguard policy (like a `torrent.url` change).
@@ -243,13 +239,9 @@ impl DownloadPoller {
     /// rows and drains cancelled hash bindings; "down" is not — those rows
     /// stay put and the next tick retries once qB recovers.
     fn qbit_configured(&self, p: &crate::settings::PollerParams) -> bool {
-        resolve_qbit_inputs(
-            p.qbit_url.as_deref(),
-            &self.torrent_url_override,
-            &self.torrent_username,
-            &self.torrent_password,
-        )
-        .is_some()
+        let table =
+            crate::torrent::QbitTable::creds_from_settings(p.qbit_url.clone(), &self.settings);
+        effective_qbit_inputs(&self.qbit_env, &table).is_some()
     }
 
     /// Atomically check whether this row is still `downloading`; if the

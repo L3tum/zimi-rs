@@ -269,9 +269,10 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
             state.zims.clone(),
             state.feed_cache.clone(),
             state.torrent.clone(),
-            config.torrent_url.clone(),
-            config.torrent_user.clone(),
-            config.torrent_pass.clone(),
+            // Env half of the qBittorrent inputs; merged with the `torrent.*`
+            // settings rows per field by `effective_qbit_inputs` (the same
+            // resolution startup and the Settings probe use).
+            torrent::QbitEnv::from_config(&config),
             config.database_url.clone(),
         )
         .run(),

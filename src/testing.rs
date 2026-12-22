@@ -293,6 +293,10 @@ pub fn state_from_parts(
         zims,
         search,
         torrent: crate::torrent::QbitClientCache::new(),
+        // Empty env half: tests never deploy with `QBITTORRENT_*` set, so the
+        // effective qBittorrent inputs come from the seed settings map alone
+        // (a test that needs env-set creds builds `QbitEnv` itself).
+        qbit_env: crate::torrent::QbitEnv::default(),
         rate_limiter: std::sync::Arc::new(crate::access::ratelimit::RateLimiterHandle::new()),
         probes: crate::HealthProbes::default(),
         auth_lockout: std::sync::Arc::new(Default::default()),

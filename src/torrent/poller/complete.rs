@@ -528,9 +528,11 @@ mod tests {
             zims.clone(),
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            None,
-            String::new(),
-            String::new(),
+            crate::torrent::QbitEnv {
+                url: None,
+                username: String::new(),
+                password: String::new(),
+            },
             super::super::tests::test_dsn(),
         );
         let p = poller.settings.poller_params_snapshot();
@@ -724,9 +726,11 @@ mod tests {
             zims.clone(),
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            None,
-            String::new(),
-            String::new(),
+            crate::torrent::QbitEnv {
+                url: None,
+                username: String::new(),
+                password: String::new(),
+            },
             super::super::tests::test_dsn(),
         );
         let p = poller.settings.poller_params_snapshot();
@@ -867,9 +871,11 @@ mod tests {
             zims.clone(),
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            None,
-            String::new(),
-            String::new(),
+            crate::torrent::QbitEnv {
+                url: None,
+                username: String::new(),
+                password: String::new(),
+            },
             super::super::tests::test_dsn(),
         );
         let p = poller.settings.poller_params_snapshot();

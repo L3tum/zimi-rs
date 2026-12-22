@@ -215,9 +215,11 @@ mod qbit_configured {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            override_url,
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: override_url,
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         )
     }
@@ -240,8 +242,9 @@ mod qbit_configured {
 
     #[test]
     fn blank_override_is_not_configured() {
-        // Whitespace URL: `resolve_qbit_inputs` selects the override
-        // then disables on blank (same rule as the connect path).
+        // Whitespace env URL is treated as unset (see
+        // `effective_qbit_inputs_empty_env_url_falls_back_to_table`), and the
+        // test settings seed `torrent.url` empty too, so nothing is left.
         let p = poller_with_override(Some("   ".into()));
         let snap = p.settings.poller_params_snapshot();
         assert!(!p.qbit_configured(&snap));
@@ -401,9 +404,11 @@ pub(crate) mod download {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            Some(server.uri()),
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: Some(server.uri()),
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         );
 
@@ -591,9 +596,11 @@ pub(crate) mod download {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            None,
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: None,
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         );
 
@@ -848,9 +855,11 @@ pub(crate) mod download {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            Some("http://127.0.0.1:9/qb".into()),
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: Some("http://127.0.0.1:9/qb".into()),
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         );
         let qbit = std::sync::Arc::new(
@@ -1666,9 +1675,11 @@ pub(crate) mod download {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            Some("http://127.0.0.1:9/qb".into()),
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: Some("http://127.0.0.1:9/qb".into()),
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         );
         let qbit = std::sync::Arc::new(
@@ -1803,9 +1814,11 @@ pub(crate) mod download {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            Some(server.uri()),
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: Some(server.uri()),
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         );
 
@@ -1930,9 +1943,11 @@ pub(crate) mod download {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            Some(server.uri()),
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: Some(server.uri()),
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         );
         // Seed the guard as if `guarded` and `auth` already failed twice
@@ -2111,9 +2126,11 @@ pub(crate) mod download {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            Some(server.uri()),
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: Some(server.uri()),
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         );
 
@@ -2237,9 +2254,11 @@ pub(crate) mod download {
             zims.clone(),
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            Some("http://127.0.0.1:9/qb".into()),
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: Some("http://127.0.0.1:9/qb".into()),
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         );
         // The qB client the tick would have resolved (dead port: the
@@ -2519,9 +2538,11 @@ mod reconcile {
             zims,
             std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
             crate::torrent::QbitClientCache::new(),
-            Some(server.uri()),
-            "user".into(),
-            "pass".into(),
+            crate::torrent::QbitEnv {
+                url: Some(server.uri()),
+                username: "user".into(),
+                password: "pass".into(),
+            },
             super::test_dsn(),
         )
     }
