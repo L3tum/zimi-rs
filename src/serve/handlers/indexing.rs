@@ -281,14 +281,48 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Serializes every test that touches the process-global [`IN_FLIGHT`] guard.
+///
+/// `IN_FLIGHT` is one process-wide static and `cargo test` runs tests in
+/// parallel threads, so guard state written by one test used to be able to
+/// land in the middle of another test's request. That is what made
+/// [`in_flight_guard_refcounts_same_name`] fail only on a loaded machine: a
+/// `POST /index` test's `in_flight_reset()` (these seams clear the WHOLE map)
+/// dropped the name the refcount test had just covered, and its
+/// `guard_snapshot` came back empty. Holding a lock for the whole test —
+/// rather than resetting at the start — is what makes the two suites able to
+/// run concurrently.
+///
+/// The seams below refuse to run while the lock is unheld, so this is a
+/// mechanical rule, not a comment to remember.
+#[cfg(test)]
+pub(crate) static IN_FLIGHT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Take [`IN_FLIGHT_TEST_LOCK`] and start from a clean guard. Keep the
+/// returned guard alive for the whole test:
+/// `let _g = in_flight_locked().await;`.
+///
+/// The lock is taken FIRST and the reset happens under it — resetting before
+/// acquiring would race a still-running task spawned by the previous holder
+/// (its `InFlightGuard::drop` removes its own entry whenever its run fails).
+#[cfg(test)]
+pub(crate) async fn in_flight_locked() -> tokio::sync::MutexGuard<'static, ()> {
+    let g = IN_FLIGHT_TEST_LOCK.lock().await;
+    in_flight_reset();
+    g
+}
+
 /// Test seam: force the guard to exactly `names` so a request can be put
 /// into the "already in flight" state deterministically (pass
 /// [`BULK_SENTINEL`] to simulate a running bulk). Preseeded entries get a
 /// reference count of 1 — the "one run in flight" state.
+///
+/// Panics unless [`IN_FLIGHT_TEST_LOCK`] is held (see there).
 #[cfg(test)]
 // LINT-3 (2026-09 sweep): intentional panic-on-poisoned-lock idiom — grandfathered expect_used.
 #[allow(clippy::expect_used)]
 pub(crate) fn in_flight_preseed(names: &[&str]) {
+    assert_in_flight_locked("preseed");
     let mut g = IN_FLIGHT
         .lock()
         .expect("in-flight index guard lock poisoned");
@@ -299,14 +333,32 @@ pub(crate) fn in_flight_preseed(names: &[&str]) {
 }
 
 /// Test seam: clear the in-flight guard (tests start from a known state).
+///
+/// Clears EVERY name, which is exactly why it needs the lock: another test's
+/// in-flight name must not be wiped out from under it.
+/// Panics unless [`IN_FLIGHT_TEST_LOCK`] is held (see there).
 #[cfg(test)]
 // LINT-3 (2026-09 sweep): intentional panic-on-poisoned-lock idiom — grandfathered expect_used.
 #[allow(clippy::expect_used)]
 pub(crate) fn in_flight_reset() {
+    assert_in_flight_locked("reset");
     IN_FLIGHT
         .lock()
         .expect("in-flight index guard lock poisoned")
         .clear();
+}
+
+/// The guard for [`IN_FLIGHT_TEST_LOCK`]: `try_lock().is_err()` proves
+/// *someone* holds it, which is all the seams can check (each test acquires
+/// before it touches the map, so a holder is by construction the test in
+/// progress).
+#[cfg(test)]
+fn assert_in_flight_locked(what: &str) {
+    assert!(
+        IN_FLIGHT_TEST_LOCK.try_lock().is_err(),
+        "IN_FLIGHT is process-global: {what} must run while in_flight_locked() is held, \
+         otherwise a concurrent test's guard state is clobbered"
+    );
 }
 
 // ── Handler ──────────────────────────────────────────────────────────────
@@ -667,9 +719,14 @@ mod tests {
     /// same-name tokens keep the name covered until BOTH drop — the first
     /// drop must not release the entry while the second run is still in
     /// flight (the old `HashSet` removed it on the first `Drop`).
-    #[test]
-    fn in_flight_guard_refcounts_same_name() {
-        in_flight_reset();
+    #[tokio::test]
+    async fn in_flight_guard_refcounts_same_name() {
+        // The lock is what makes this test deterministic: the `POST /index`
+        // tests in handlers_test reset the SAME process-global map, and an
+        // unserialized reset could land between our insert and our snapshot
+        // (it did — this failed only on a loaded machine, where the guard
+        // came back empty and the second token looked uncovered).
+        let _guard = in_flight_locked().await;
         let g1 = InFlightGuard::insert("demo");
         let g2 = InFlightGuard::insert("demo");
         drop(g1);
@@ -687,13 +744,23 @@ mod tests {
     /// Defensive path: releasing a name with no entry (impossible through
     /// the `insert`/`Drop` pairing — one token drops exactly once per
     /// increment) must neither panic nor disturb other entries.
-    #[test]
-    fn in_flight_guard_remove_unknown_name_is_noop() {
-        in_flight_reset();
+    #[tokio::test]
+    async fn in_flight_guard_remove_unknown_name_is_noop() {
+        let _guard = in_flight_locked().await;
         let g = InFlightGuard::insert("known");
         guard_remove("unknown");
         drop(g);
         assert!(!name_in_flight(&guard_snapshot(), "known"));
         assert!(!name_in_flight(&guard_snapshot(), "unknown"));
+    }
+
+    /// The serialization is only as good as its enforcement: a seam used
+    /// while no test holds [`IN_FLIGHT_TEST_LOCK`] must panic. Without this,
+    /// a future test could quietly reintroduce the cross-test clobber that
+    /// made `in_flight_guard_refcounts_same_name` fail only under load.
+    #[test]
+    #[should_panic(expected = "must run while in_flight_locked() is held")]
+    fn seam_refuses_to_reset_without_the_lock() {
+        in_flight_reset();
     }
 }

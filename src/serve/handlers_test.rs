@@ -29,24 +29,17 @@ mod tests {
         String::from_utf8_lossy(&bytes).to_string()
     }
 
-    /// Serializes every test that touches the process-global `POST /index`
-    /// in-flight guard (`indexing::IN_FLIGHT` is a process-wide static and
-    /// `cargo test` runs these in parallel threads): a pre-seeded guard
-    /// from one test must not leak into another test's request mid-flight
-    /// (it would flip a `started: true` assertion to `false`). Each test
-    /// holding the lock also resets the guard at start, so a task spawned
-    /// by an earlier test (which removes its own guard entry only after its
-    /// dead-pool run fails) can never decide the outcome here.
-    static INDEX_GUARD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    /// Take the guard-serialization lock and start from a clean guard
-    /// (see [`INDEX_GUARD_TEST_LOCK`]). The lock is taken FIRST and the
-    /// reset happens under it: resetting before acquiring would race a
-    /// still-running task spawned by the lock holder.
+    /// Take the guard-serialization lock and start from a clean guard.
+    ///
+    /// The lock lives with the guard it protects
+    /// (`indexing::IN_FLIGHT_TEST_LOCK`) so that every test in the crate
+    /// which touches `IN_FLIGHT` — here and in `indexing`'s own unit tests —
+    /// queues on the SAME mutex. (Two separate locks, each correct on its
+    /// own, were exactly how `in_flight_guard_refcounts_same_name` came to
+    /// fail only on a loaded CI machine: this suite's `in_flight_reset()`
+    /// wiped the map out from under a test it never shared a lock with.)
     async fn index_guard_clean() -> tokio::sync::MutexGuard<'static, ()> {
-        let g = INDEX_GUARD_TEST_LOCK.lock().await;
-        crate::serve::handlers::indexing::in_flight_reset();
-        g
+        crate::serve::handlers::indexing::in_flight_locked().await
     }
 
     // ── Health & info ────────────────────────────────────────────────────────

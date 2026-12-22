@@ -329,7 +329,16 @@ function render() {
   }).join('');
   bindChanges();
   updateSaveBtn();
-  maybeAutoLoadModels();
+  // NOTE: rendering must not fire a connection probe. It used to call
+  // maybeAutoLoadModels() here — one POST /settings/embedding/models per
+  // page view — which broke two things at once: merely OPENING Settings
+  // issued an outbound request to a third-party endpoint (held open for up
+  // to the server's 20 s PROBE_TIMEOUT when that endpoint is dead), and a
+  // page with such a request in flight can never go network-idle — which is
+  // what blew the 30 s budget of
+  // `page.reload({waitUntil: 'networkidle'})` in
+  // tests/web/password-auth-flow.spec.mjs. Loading models is an explicit
+  // act: the "Load models" button beside the field.
 }
 
 // ── Connection probes (Test / Load models buttons) ───────────────────
@@ -390,7 +399,9 @@ async function runProbe(btn) {
   btn.disabled = false;
 }
 
-async function loadModels(btn, silent) {
+// Explicit only (see the note at the end of render()): the operator clicks
+// "Load models", so every outcome is announced — no silent variant any more.
+async function loadModels(btn) {
   btn.disabled = true;
   try {
     const r = await apiJson('/settings/embedding/models', {
@@ -403,31 +414,19 @@ async function loadModels(btn, silent) {
     if (dl) {
       dl.innerHTML = models.map(m => `<option value="${esc(m)}"></option>`).join('');
     }
-    if (!silent || models.length) {
-      toast(models.length
-        ? `Endpoint serves ${models.length} model${models.length > 1 ? 's' : ''}: `
-          + `${models.slice(0, 3).join(', ')}${models.length > 3 ? ' …' : ''}`
-          + ' — pick one (or type it)'
-        : 'Endpoint answered but listed no models', models.length > 0);
-    }
+    toast(models.length
+      ? `Endpoint serves ${models.length} model${models.length > 1 ? 's' : ''}: `
+        + `${models.slice(0, 3).join(', ')}${models.length > 3 ? ' …' : ''}`
+        + ' — pick one (or type it)'
+      : 'Endpoint answered but listed no models', models.length > 0);
   } catch (e) {
-    if (!silent) toast('Load models failed: ' + e.message, false);
+    toast('Load models failed: ' + e.message, false);
   }
   btn.disabled = false;
 }
 
-// "Load the models if the URL is given": on first render, when the endpoint
-// is visible and non-empty, fire the models probe once, quietly.
-let modelsAutoTried = false;
-function maybeAutoLoadModels() {
-  if (modelsAutoTried) return;
-  const info = (settings.embedding || {})['endpoint'];
-  if (!info || info.redacted || !String(info.value || '').trim()) return;
-  const btn = document.querySelector('[data-models]');
-  if (!btn) return;
-  modelsAutoTried = true;
-  loadModels(btn, true);
-}
+// (There deliberately is NO automatic model fetch on page load — see the
+// note at the end of render(): a page view must not issue a probe.)
 
 // Reveal hidden topology: store an admin token and reload (the server
 // reveals endpoint URLs only to authenticated reads; in open mode nothing
@@ -526,6 +525,14 @@ async function saveAll() {
   if (!Object.keys(updates).length) return;
   const btn = document.getElementById('save');
   const msg = document.getElementById('msg');
+  // Drop the previous verdict before starting. Leaving the old "Saved 1
+  // setting." (or an old error) on screen while this save is in flight makes
+  // the bar lie about a save that has not happened yet — and it let a
+  // follow-up assertion match the PREVIOUS save's message, so the browser
+  // test believed the third save had finished while the page was still dirty
+  // (its beforeunload guard then cancelled the reload).
+  msg.className = 'msg';
+  msg.textContent = '';
   btn.dataset.saving = '1';
   btn.disabled = true;
   try {
@@ -558,9 +565,15 @@ async function saveAll() {
       }
       updateSaveBtn();
     } else {
+      // Refresh the baseline BEFORE announcing success. Announcing first
+      // published a window in which the page said "Saved 1 setting." while
+      // it was still mid-refresh: `data-saving` kept the Save button
+      // disabled through it, and its re-render overwrote anything typed in
+      // it (a follow-up edit vanished). Consumers — including the browser
+      // tests — may now read the message as "the page has settled".
+      await load();
       msg.className = 'msg success';
       msg.textContent = `Saved ${body.updated} setting${body.updated === 1 ? '' : 's'}.`;
-      await load();
     }
   } catch (e) {
     msg.className = 'msg error';
@@ -590,7 +603,7 @@ document.getElementById('sections').addEventListener('click', (e) => {
   const probe = e.target.closest('[data-probe]');
   if (probe) { runProbe(probe); return; }
   const models = e.target.closest('[data-models]');
-  if (models) { loadModels(models, false); return; }
+  if (models) { loadModels(models); return; }
   const btn = e.target.closest('.show-pass');
   if (btn) togglePass(btn);
 });

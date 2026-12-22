@@ -630,6 +630,126 @@ test('saveAll: partial success reconciles accepted fields, keeps rejected edits'
   assert.ok(doc.getElementById('save').textContent.includes('1 change'));
 });
 
+// ── A page view is quiet; a save message means "settled" (2026-12 review) ──
+
+test('rendering the page fires no connection probe (only /settings is fetched)', async (t) => {
+  // Opening Settings must not talk to a third-party endpoint. render() used
+  // to auto-fire `POST /settings/embedding/models` whenever a non-empty
+  // embedding.endpoint was on screen. Two harms: a page view sent a request
+  // to a service the operator never asked it to contact, and — because a
+  // dead endpoint is held open for up to the server's 20 s PROBE_TIMEOUT —
+  // the page could never go network-idle, which is what blew the 30 s budget
+  // of `page.reload({ waitUntil: 'networkidle' })` in
+  // tests/web/password-auth-flow.spec.mjs. Loading models stays an explicit
+  // click, so the button must still be rendered.
+  const WITH_ENDPOINT = {
+    ...SETTINGS,
+    embedding: {
+      endpoint: { value: 'http://models.test:11434/v1' },
+      model: { value: 'nomic-embed-text' },
+      api_key: { value: '' },
+    },
+  };
+  const { fetchStub, calls } = routingFetch([
+    { path: '/settings', body: WITH_ENDPOINT },
+    { path: '/settings/embedding/models', body: { ok: true, models: ['nomic-embed-text'] } },
+    { path: '/settings/embedding/test', body: { ok: true, dim: 768 } },
+  ]);
+  const { doc, close } = loadSettings({ fetch: fetchStub });
+  t.after(close);
+  await tick();
+
+  assert.ok(doc.querySelector('[data-models]'), 'the Load models button is still rendered');
+  const extras = calls.filter((c) => c.url.split('?')[0] !== '/settings').map((c) => c.url);
+  assert.deepEqual(extras, [], 'a page view fetches /settings and nothing else');
+});
+
+test('the "Saved" message waits for the post-save refresh to settle', async (t) => {
+  // The success message used to be written BEFORE `await load()`. Anything
+  // watching the message (the browser tests, and users who type fast) then
+  // saw "Saved 1 setting." while the page was still mid-refresh: `data-saving`
+  // held the Save button disabled through that window, and the re-render
+  // overwrote whatever was typed in it — an edit lost with no trace.
+  const ok = (body) => ({ status: 200, ok: true, json: async () => body });
+  let releaseRefresh;
+  const gate = new Promise((resolve) => { releaseRefresh = resolve; });
+  let gets = 0;
+  const fetchStub = async (url, opts) => {
+    if (opts && opts.method === 'PUT') return ok({ updated: 1, errors: [] });
+    gets += 1;
+    if (gets > 1) await gate; // the post-save reload blocks until released
+    return ok(gets > 1 ? SETTINGS_SAVED : SETTINGS);
+  };
+  const { window, doc, close } = loadSettings({ fetch: fetchStub });
+  t.after(close);
+  await tick();
+  assert.equal(gets, 1, 'boot fetched /settings once');
+
+  doc.querySelector('[data-key="search.default_limit"]').value = '25';
+  // jsdom suppresses .click() on disabled buttons; a real interaction enables it.
+  doc.getElementById('save').disabled = false;
+  doc.getElementById('save').dispatchEvent(new window.Event('click'));
+  for (let i = 0; i < 5; i++) await tick();
+
+  const msg = doc.getElementById('msg');
+  assert.equal(msg.textContent, '', 'no success message while the refresh is still in flight');
+
+  releaseRefresh();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(msg.textContent, 'Saved 1 setting.', 'announced once the baseline is fresh');
+  assert.equal(doc.getElementById('save').dataset.saving, undefined, 'saving flag cleared');
+  assert.equal(doc.querySelector('[data-key="search.default_limit"]').value, '25');
+  assert.equal(doc.getElementById('save').textContent, 'Save', 'nothing pending after the save');
+
+  // The regression that broke the browser spec: an edit made right after the
+  // message must survive (nothing re-renders over it any more).
+  const f = doc.querySelector('[data-key="search.default_limit"]');
+  f.value = '20';
+  f.dispatchEvent(new window.Event('input', { bubbles: true }));
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(doc.getElementById('save').textContent, 'Save 1 change');
+  assert.equal(doc.getElementById('save').disabled, false, 'editable immediately after a save');
+});
+
+test('starting a save clears the previous verdict from the save bar', async (t) => {
+  // The bar must never describe a save that has not finished. A lingering
+  // "Saved 1 setting." is what let the password-mode browser spec match the
+  // PREVIOUS save's message, then reload while the page still counted an
+  // unsaved field (whose beforeunload confirm cancelled the navigation).
+  const ok = (body) => ({ status: 200, ok: true, json: async () => body });
+  let releasePut;
+  const gate = new Promise((resolve) => { releasePut = resolve; });
+  let puts = 0;
+  const fetchStub = async (url, opts) => {
+    if (opts && opts.method === 'PUT') {
+      puts += 1;
+      if (puts > 1) await gate; // hold the second save in flight
+      return ok({ updated: 1, errors: [] });
+    }
+    return ok(puts ? SETTINGS_SAVED : SETTINGS);
+  };
+  const { window, doc, close } = loadSettings({ fetch: fetchStub });
+  t.after(close);
+  await tick();
+
+  doc.querySelector('[data-key="search.default_limit"]').value = '25';
+  doc.getElementById('save').disabled = false;
+  doc.getElementById('save').dispatchEvent(new window.Event('click'));
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(doc.getElementById('msg').textContent, 'Saved 1 setting.', 'first save announced');
+
+  doc.querySelector('[data-key="search.fts_weight"]').value = '0.5';
+  doc.getElementById('save').disabled = false;
+  doc.getElementById('save').dispatchEvent(new window.Event('click'));
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(doc.getElementById('msg').textContent, '', 'previous verdict cleared while saving');
+
+  releasePut();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(doc.getElementById('msg').textContent, 'Saved 1 setting.', 'second save announced');
+  assert.equal(doc.getElementById('save').dataset.saving, undefined, 'saving flag cleared');
+});
+
 test('typing back to the original value clears the Changed chip and Save count', async (t) => {
   const { fetchStub } = routingFetch(settingsRoutes());
   const { window, doc, close } = loadSettings({ fetch: fetchStub });

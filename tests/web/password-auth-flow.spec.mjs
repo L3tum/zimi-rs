@@ -136,6 +136,18 @@ test('password mode: 401 prompts, wrong password errors, correct password saves'
   const answers = [PW_WRONG, PW_PASSWORD];
   page.on('dialog', (dialog) => {
     dialogs.push({ type: dialog.type(), message: dialog.message() });
+    // A beforeunload confirm ("unsaved changes") must never be dismissed:
+    // dismissing CANCELS the navigation, so the reload below would sit there
+    // until the 30 s test budget expired (that is exactly how this spec
+    // failed: it asserted the PREVIOUS save's message, reloaded while the
+    // page still counted an unsaved field, and hung on the confirm).
+    // Accepting means "leave" — what the test wants — and the push above
+    // still records it, so the check after the reload fails loudly if the
+    // page ever believes it holds unsaved work after a settled save.
+    if (dialog.type() === 'beforeunload') {
+      dialog.accept().catch(() => {});
+      return;
+    }
     const answer = answers.shift();
     if (answer === undefined) {
       dialog.dismiss().catch(() => {});
@@ -186,9 +198,21 @@ test('password mode: 401 prompts, wrong password errors, correct password saves'
   await save.click();
   await expect(page.locator('#msg')).toHaveClass(/success/);
   await expect(page.locator('#msg')).toHaveText('Saved 1 setting.');
-  expect(dialogs, 'no auth prompt after the token was stored').toHaveLength(2);
+  expect(
+    dialogs.filter((d) => d.type === 'prompt'),
+    'no auth prompt after the token was stored',
+  ).toHaveLength(2);
   await page.reload({ waitUntil: 'networkidle' });
   await expect(input).toHaveValue(original);
+
+  // Leaving the page must not need a confirm here: a save that announced
+  // itself has also finished refreshing the page's baseline, so nothing is
+  // pending. A beforeunload at this point means the page still counted an
+  // unsaved field after reporting "Saved".
+  expect(
+    dialogs.filter((d) => d.type === 'beforeunload'),
+    'a settled save leaves nothing unsaved',
+  ).toEqual([]);
 
   expect(errors, `uncaught page errors: ${errors.join('; ')}`).toEqual([]);
 });
