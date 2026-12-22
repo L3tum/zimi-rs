@@ -1,0 +1,50 @@
+# Repo-local composite action — wait for the runner-managed `postgres`
+# service. Every DB-backed job in ci.yml / release.yml / bench.yml declares
+# postgres as a `services:` entry on its own private per-job network (the
+# runner config `container.network: ""` puts services on the job network —
+# full history in the ci.yml header note and AGENTS.md) and reaches it by
+# the name `postgres`. This action is ONLY the readiness poll that used to
+# be copy-pasted per job (30 x 1s /dev/tcp probe + labeled hard failure);
+# the `services:` stanzas stay in each workflow because the per-job network/
+# port history is job-specific and must stay visible there — do not try to
+# fold a service into a composite action, it cannot own one.
+#
+# Usage:
+#   - uses: ./.github/actions/pg-ready
+#     with: { label: "test" }   # label = the prefix of the failure message
+#
+# Behavior notes (parity with the inlined polls it replaced):
+# - The `(exec 3<>/dev/tcp/host/port)` probe is bash-specific (it is the
+#   pattern every call site used); hence `shell: bash` below.
+# - Exits non-zero with "<label>: postgres:5432 never opened" if the port
+#   never opens within 30s, exactly like the inlined version — a step
+#   failure fails the job, so "no vacuous green" holds.
+# - Like every repo-local action it resolves from the checked-out repo, so
+#   the runner's action mirror (data.forgejo.org, actions/* only) is never
+#   consulted.
+name: "Wait for the postgres service"
+description: "Poll /dev/tcp/postgres/5432 (30x1s); fail the job with a labeled message if it never opens"
+inputs:
+  label:
+    description: "Job label used in the failure message (e.g. test, coverage, e2e)"
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: "Wait for postgres:5432"
+      shell: bash
+      # env-indirection: the label enters the shell as a variable, never as
+      # expression text substituted into the script body (inputs here are
+      # repo-pinned literals today, but the rule is zero `${{ }}` inside
+      # `run:` — same reason as the release.yml release-tag guard).
+      env:
+        LABEL: ${{ inputs.label }}
+      run: |
+        for i in $(seq 1 30); do
+          if (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null; then
+            break
+          fi
+          sleep 1
+        done
+        (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null \
+          || { echo "${LABEL}: postgres:5432 never opened" >&2; exit 1; }

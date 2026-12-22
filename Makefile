@@ -62,7 +62,7 @@ $(if $2,&& { if [ ! -x node_modules/.bin/eslint ]; then \
 && $4 && echo "$1: OK"
 endef
 
-.PHONY: all help check fmt fmt-check clippy raw-sql-lint boundary-lint test test-fast test-integration test-strict test-strict-ci bench bench-baseline bench-compare build release install uninstall doc run clean web-check web-fmt web-test web-lint
+.PHONY: all help check fmt fmt-check clippy raw-sql-lint boundary-lint test test-fast test-integration test-strict test-strict-ci bench bench-baseline bench-compare build release install uninstall doc run clean web-check web-fmt web-test web-browser-test web-lint
 
 # Quick pre-commit checks
 check:
@@ -75,7 +75,7 @@ fmt-check:
 	$(CARGO) fmt --all -- --check
 
 clippy:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets --all-features -- -D warnings
 
 # M2: raw-SQL boundary lint — two rules: (1) flags sqlx::query* call sites
 # outside src/db/ (the module owning the sanctioned db::raw escape hatch)
@@ -296,12 +296,33 @@ web-test:
 # Real lint (eslint) of the embedded web UI: every web/*.js (common.js + the
 # page scripts) — by GLOB, so page #7 cannot repeat web/activity.js shipping
 # unlinted — plus web/check-css.mjs (its own argument: it is a node CLI, not a
-# browser script) and the web-UI test suite (tests/web/*.mjs). Requires `npm install` first (populates
+# browser script) and the web-UI test suite. tests/web is passed as a
+# DIRECTORY, not a tests/web/*.mjs glob: the eslint flat config's contract is
+# tests/web/**/*.mjs, and a shell glob of one level would silently let a
+# nested test directory escape the gate (eslint lints a directory argument
+# recursively). Requires `npm install` first (populates
 # node_modules). Skips with a warning when eslint isn't installed; strict
 # mode (CI) fails instead.
 web-lint:
 	$(call WEB_WRAP,web-lint,yes,JS lint,\
-	./node_modules/.bin/eslint web/*.js web/check-css.mjs tests/web/*.mjs)
+	./node_modules/.bin/eslint web/*.js web/check-css.mjs tests/web)
+
+# Real-browser (Playwright, headless Chromium) tests for the web UI
+# (tests/web/*.spec.mjs) against a LIVE zimservice process. This target
+# mirrors CI's web-browser-smoke invocation (ci.yml calls it from that job)
+# but starts NOTHING itself: boot the server first and point
+# ZIMSERVICE_BASE_URL at it (default in the playwright config is
+# http://127.0.0.1:8877); the password-mode auth spec additionally needs
+# ZIMSERVICE_PW_DATABASE_URL (a fresh disposable DB) and skips itself
+# without it — CI guards that skip so the job cannot go green vacuously
+# (see the web-browser-smoke step). Prereqs like WEB_WRAP's other web
+# targets: node + `npm install` (@playwright/test lands in node_modules;
+# the eslint-binary guard is its proxy) plus the browser binaries once via
+# `npx playwright install chromium`. Skips with a warning when node/eslint
+# are absent; strict mode (CI) fails instead.
+web-browser-test:
+	$(call WEB_WRAP,web-browser-test,yes,real-browser tests,\
+	./node_modules/.bin/playwright test --config tests/web/playwright.config.mjs)
 
 # eslint --fix for the embedded web UI (the JS half of `make fmt`): auto-fixes
 # fixable rules in every web/*.js plus web/check-css.mjs — all real files, so
@@ -340,6 +361,7 @@ help:
 	@echo "  make bench-compare    Run benches and report per-benchmark change vs the tracked 'week0' baseline (criterion/)"
 	@echo "  make web-check    JS syntax + CSS syntax check of the embedded web UI (needs node; skips if absent)"
 	@echo "  make web-test     Behavioral unit tests for web UI helpers + page scripts (node --test, jsdom real-DOM harness)"
+	@echo "  make web-browser-test  Real-browser Playwright tests vs a LIVE server (boot it + ZIMSERVICE_BASE_URL first; see the target comment)"
 	@echo "  make web-fmt      eslint --fix for the web UI (JS half of make fmt; needs npm install; skips if absent)"
 	@echo "  make web-lint     JS lint of web UI + tests/web via eslint (needs npm install; skips if absent)"
 	@echo "  make doc          Build docs (--all-features, mirroring the CI docs gate)"

@@ -10,6 +10,12 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "src/torrent/opds.rs"
+      # Metalink XML (src/torrent/metalink.rs) is the same class of
+      # untrusted parse input as the OPDS feed and .zim archives (2026-12
+      # review): edits to it must trigger this gate even before a dedicated
+      # fuzz_metalink target exists (a fuzz target for it is tracked
+      # separately).
+      - "src/torrent/metalink.rs"
       - "src/zim/index.rs"
       # Self-validation: an edit to this file is a deliberate change to the
       # job itself, so it should run the job (a fix that only touched this
@@ -62,8 +68,22 @@ jobs:
       RUSTUP_TOOLCHAIN: "nightly-2026-09-25"
     steps:
       - uses: actions/checkout@v7
+      # rustfmt component: the fmt gate below runs the job's own toolchain
+      # (setup-rust installs --profile minimal, which has no rustfmt).
       - uses: ./.github/actions/setup-rust
-        with: { toolchain: "nightly-2026-09-25" }
+        with: { toolchain: "nightly-2026-09-25", components: "rustfmt" }
+      # Fuzz-workspace formatting gate (2026-12 review): the root
+      # `cargo fmt --all` deliberately never sees fuzz/ (detached workspace —
+      # empty [workspace] in fuzz/Cargo.toml), so without this step the
+      # harnesses could drift unformatted behind every green gate (fuzz_zim.rs
+      # had already drifted when this gate landed). rustfmt walks up to the
+      # root rustfmt.toml, so the same width/edition conventions apply.
+      # clippy is NOT gated here on purpose: this job runs nightly, where
+      # clippy's lint set churns by design — -D warnings against nightly
+      # would make the gate flakier than the drift it prevents (and linting
+      # the zimservice path-dependency again on nightly doubles the job's
+      # compile cost for a non-blocking benefit).
+      - run: cd fuzz && cargo fmt --check
       # cargo install --version wants FULL SemVer: a two-component "0.13"
       # is a parse error ("unexpected end of input while parsing minor
       # version number"). Pinned to the newest 0.13.x exactly (crates.io

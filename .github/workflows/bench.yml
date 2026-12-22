@@ -66,19 +66,14 @@ jobs:
         with: { toolchain: "1.96.0" }
       # Postgres: the runner-managed service on this job's per-job network
       # (ci.yml note) — no host port, so a scheduled bench run can overlap
-      # a push-triggered CI run without any bind collision.
+      # a push-triggered CI run without any bind collision. Wait for it via
+      # the shared pg-ready composite (identical poll to the one the run
+      # step below used to inline).
+      - uses: ./.github/actions/pg-ready
+        with: { label: "bench" }
       - name: Run benches against the committed week0 baseline
         run: |
           set -o pipefail
-          # Wait for the runner-managed postgres service (by name).
-          for i in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null \
-            || { echo "bench: postgres:5432 never opened" >&2; exit 1; }
           out=$(mktemp)
           trap "rm -f $out" EXIT
           # Sync the committed baseline (criterion/<group>/week0/) into

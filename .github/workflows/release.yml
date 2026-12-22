@@ -55,7 +55,31 @@ jobs:
       # `VERSION` build-arg → build.rs stamps ZIMSERVICE_VERSION → /health
       # reports the release tag (empty on non-release triggers → the
       # Cargo.toml version fallback).
-      - run: docker build --build-arg VERSION="${{ github.event.release.tag_name }}" -t zimservice:release .
+      # Injection defense (2026-12 review): the release tag is event data,
+      # and a `${{ }}` inside a `run:` body is textually substituted into the
+      # shell script BEFORE it runs — a crafted tag would execute arbitrary
+      # shell on the self-hosted runner. The value therefore enters through
+      # a step-level `env:` and is only ever referenced as "$TAG"; the shape
+      # guard additionally rejects anything that is not a sane semver-ish
+      # tag, so a hostile tag FAILS the job instead of running. The guard
+      # protects the publish jobs too: they feed the same tag (ref_name) to
+      # the reusable workflow and `needs:` this job, so they never see a tag
+      # the guard did not accept.
+      - name: Build release image (guarded tag)
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          # Empty TAG = a non-release trigger (push/PR build): legitimate,
+          # the VERSION fallback handles it. Non-empty must be
+          # v?MAJOR.MINOR.PATCH with optional -prerelease/+build metadata.
+          # (The raw tag is deliberately not echoed: it is untrusted text.)
+          if [ -n "$TAG" ] \
+            && ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+            echo "release tag is not v?X.Y.Z[-pre][+build] — refusing to build" >&2
+            exit 1
+          fi
+          docker build --build-arg VERSION="$TAG" -t zimservice:release .
       # e2e: postgres is the runner-managed `services:` entry on this job's
       # per-job network (note at top — no host port anywhere). The app
       # container is docker-run onto that SAME network (discovered by
@@ -71,18 +95,13 @@ jobs:
       # combination allowed on a non-loopback bind (open mode is refused
       # at boot — the Threat model). `ZIMSERVICE_REQUIRE_DB=1` turns a
       # misrouted DATABASE_URL into a hard boot failure.
+      # Postgres: the runner-managed service on this job's per-job network
+      # (note at top) — wait for it by name via the shared pg-ready
+      # composite (identical poll to the one this step used to inline).
+      - uses: ./.github/actions/pg-ready
+        with: { label: "release-e2e" }
       - run: |
           set -euo pipefail
-          # Postgres: the runner-managed service on this job's per-job
-          # network (note at top) — wait for it by name.
-          for i in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null \
-            || { echo "release-e2e: postgres:5432 never opened" >&2; exit 1; }
           # The app container must sit on THIS job's own per-job network to
           # reach `postgres` by name: the network that lists a container at
           # the job's own IP (docker reports CIDR-suffixed addresses).
@@ -154,8 +173,15 @@ jobs:
       should_push: ${{ steps.push_check.outputs.should_push }}
     steps:
       - id: push_check
+        # env-indirection, same rule as the build step above: never put a
+        # `${{ }}` inside a shell body — even for platform-fixed contexts
+        # like event_name/event.action, so the file has zero interpolation
+        # injection surface for a future editor to trip over.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
         run: |
-          if [ "${{github.event_name}}" = "release" ] && [ "${{github.event.action}}" = "published" ]; then
+          if [ "$EVENT_NAME" = "release" ] && [ "$EVENT_ACTION" = "published" ]; then
             echo "should_push=true"
             echo "should_push=true" >> "$GITHUB_OUTPUT"
           else
@@ -178,7 +204,10 @@ jobs:
     with:
       PUSH: ${{ needs.should-push.outputs.should_push }}
       # Stamp the binary with the release tag (this job only runs on a
-      # published release, so ref_name IS the tag).
+      # published release, so ref_name IS the tag). A hostile tag cannot
+      # reach the reusable workflow through this `with:` value: this job
+      # `needs: test`, whose guard rejects non-semver tags first (a `with:`
+      # input is passed as data, not shell-interpolated here).
       BUILD_ARGS_JSON: '{"VERSION": "${{ github.ref_name }}"}'
     secrets:
       PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
