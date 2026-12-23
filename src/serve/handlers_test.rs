@@ -10,7 +10,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    use crate::serve::build_router;
+    use crate::serve::{build_router, MAX_REQUEST_BODY_BYTES};
     use crate::settings::{
         KEY_ACCESS_ADMIN_PASSWORD, KEY_ACCESS_MODE, KEY_ACCESS_RATE_LIMIT_BURST,
         KEY_ACCESS_RATE_LIMIT_RPS, KEY_ACCESS_REQUIRE_AUTH_FOR_READS,
@@ -2746,6 +2746,38 @@ mod tests {
                 "GET {uri}: a valid token must reach the DB layer (dead pool → 503)"
             );
         }
+    }
+
+    // ── Request body limit (MAX_REQUEST_BODY_BYTES) ─────────────────────
+
+    #[tokio::test]
+    async fn oversized_body_gets_413_from_the_layer() {
+        // build_router() wraps everything in RequestBodyLimitLayer::new
+        // (MAX_REQUEST_BODY_BYTES, 10 MiB): a request whose known length
+        // exceeds the cap is 413'd by the layer before routing — no handler
+        // runs, no DB is touched. tower-http's request-time check reads the
+        // Content-Length header only, so the oneshot request must carry it
+        // (Body::from(vec) alone has no header and would instead be capped
+        // mid-stream by the Limited body wrapper).
+        let app = build_router(test_state());
+        let oversized = MAX_REQUEST_BODY_BYTES + 1024;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/settings")
+                    .header("content-type", "application/json")
+                    .header("content-length", oversized.to_string())
+                    .body(Body::from(vec![0u8; oversized]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            body_text(resp).await.contains("length limit exceeded"),
+            "the 413 must come from the body-limit layer, not a handler"
+        );
     }
 }
 

@@ -646,4 +646,51 @@ mod tests {
         // successful upsert, so a DB-less `scan()` leaves every ZIM with
         // `id: None`, which `zim_id_to_name_map` filters out.
     }
+
+    /// The `CorsLayer` is built only at startup (`build_router` reads
+    /// `general.cors_origins` once), yet PUT /settings accepts the key in its
+    /// body — a stored write would be the silent lie it is famous for. The
+    /// guard against that is NOT a warn in this handler: the def carries
+    /// `config_only: true` and `SettingsCache::update` rejects such keys
+    /// before any DB write, so no value ever changes at runtime. This test
+    /// pins that end-to-end through the handler; if the def is ever flipped
+    /// to runtime-writable, this test breaks FIRST and the author must wire
+    /// restart semantics (or a warn) deliberately rather than shipping a
+    /// silently inert setting.
+    #[tokio::test]
+    async fn put_settings_rejects_general_cors_origins_and_keeps_stored_value() {
+        use crate::settings::KEY_GENERAL_CORS_ORIGINS;
+        // Default access mode is `open` → `settings_authed` returns false
+        // without touching the (dead) pool; `general.cors_origins` is not
+        // security-sensitive, so it passes the 403 fast path and reaches
+        // `update`, where the `config_only` rejection happens. Rejections
+        // never touch the DB (`to_update` stays empty), so the dead pool is
+        // never dialed.
+        let state = crate::testing::test_state_with_settings(crate::settings::default_settings());
+        let stored_before = state.settings.get(KEY_GENERAL_CORS_ORIGINS);
+        let body = serde_json::json!({ KEY_GENERAL_CORS_ORIGINS: "https://evil.example" });
+        let resp = put_settings(
+            State(state.clone()),
+            crate::audit::AuditMeta::synthetic("unit-test"),
+            axum::http::HeaderMap::new(),
+            Json(body),
+        )
+        .await
+        .expect("rejection is reported in-body (errors array), not as an HTTP error");
+        assert_eq!(
+            resp.0.updated, 0,
+            "cors_origins must never count as applied"
+        );
+        let errors: Vec<String> =
+            serde_json::from_value(resp.0.errors.clone()).expect("errors is a JSON array");
+        assert_eq!(errors.len(), 1, "one rejection: {errors:?}");
+        assert!(
+            errors[0].starts_with("general.cors_origins:")
+                && errors[0].contains("environment at startup"),
+            "expected the config_only rejection message, got {errors:?}"
+        );
+        // The stored value is untouched: the running CORS layer and the
+        // stored value cannot desync, because the write never happened.
+        assert_eq!(state.settings.get(KEY_GENERAL_CORS_ORIGINS), stored_before);
+    }
 }
