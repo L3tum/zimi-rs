@@ -29,6 +29,9 @@ pub use auto_loop::{auto_embed_loop, list_embeddable_zims};
 pub use client::{format_vector, EmbedClient, EmbedConfig};
 pub use column::ensure_vector_dimension;
 pub use pipeline::{run_pipeline, CLAIM_EMBED_BATCH_SQL};
+// 2026-12 review: read-only poison-map visibility for `/diagnostic` (lives
+// in `pipeline` with the map it reads).
+pub(crate) use pipeline::embed_fails_len;
 pub use vector_index::{
     index_state, maybe_build_vector_index, vector_index_diagnostic, vector_index_state,
     VectorIndexDiagnosis, VectorIndexSnapshot, VectorIndexState, VECTOR_INDEX_MIN_ROWS,

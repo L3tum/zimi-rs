@@ -463,6 +463,167 @@ pub(crate) mod download {
         let _ = tmp;
     }
 
+    /// 2026-12 review (case-variant dedup): two queued DIRECT rows whose
+    /// names differ only by case are distinct to every dedup layer (the
+    /// exact-match `add_download` precheck and the case-sensitive
+    /// `uq_downloads_active_name` partial index), yet on a case-insensitive
+    /// filesystem — an external ZIM drive on macOS/Windows can be one —
+    /// they stage into the SAME `{name}.part` file. The `.part` staging
+    /// path (not the stored name) is the invariant BUG-3 protects, so the
+    /// claim must be gated on it: the case-variant row is left `queued`
+    /// while an earlier live direct row owns the colliding part path.
+    ///
+    /// Without the gate BOTH rows claim in one tick (both carry a `.part`
+    /// `file_path`) — that is the red this test pins.
+    #[tokio::test]
+    async fn case_variant_direct_rows_do_not_share_the_part_file() {
+        let Some((pool, _db_gate)) = test_pool().await else {
+            return;
+        };
+        crate::db::migrate::run_migrations(&pool)
+            .await
+            .expect("migrations");
+
+        // `max_active` well above the two rows: a budget denial must never
+        // be the reason the loser stays queued. The unroutable private
+        // 10.255.255.255 host is admitted by `downloads.allow_private_networks`
+        // purely to reach the claim; the spawned fetch then fails/hangs and
+        // only ever touches `status`, never the `file_path` claim marker
+        // this test asserts (see the note in the tick test above — and note
+        // loopback URLs can NOT be used here: `validate_download_url`
+        // hardcodes allow_loopback=false).
+        let mut values = download_settings_values();
+        values.insert(
+            crate::settings::KEY_DOWNLOADS_ALLOW_PRIVATE_NETWORKS.to_string(),
+            serde_json::json!(true),
+        );
+        values.insert(
+            crate::settings::KEY_TORRENT_MAX_ACTIVE.to_string(),
+            serde_json::json!(10),
+        );
+        let settings = crate::settings::SettingsCache::new_with_map(
+            crate::testing::dead_pool(),
+            values,
+            std::collections::HashMap::new(),
+        );
+
+        // Names differ only by case; URLs are distinct (the URL dedup must
+        // not be what separates the rows — `idx_downloads_active_url` keeps
+        // active URLs unique, so the run-scoped `casevar` suffix below is
+        // load-bearing: without it a crashed prior run's leftover rows
+        // would collide here). The UPPER row is inserted first and so holds
+        // the smaller id — the claim gate's deterministic tie-break (earlier
+        // row wins; loser re-checked next tick).
+        let uniq = format!(
+            "casevar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let mut c = pool.acquire().await.expect("conn");
+        // Sweep leftovers of this test family (a panicking run ends before
+        // its own cleanup; `idx_downloads_active_url` is otherwise poisoned
+        // for every later run).
+        let _ = raw::execute(
+            &mut *c,
+            "DELETE FROM downloads WHERE url LIKE 'http://10.255.255.255/casevar%'",
+            |_q| _q,
+        )
+        .await;
+        let upper_id: i32 = raw::fetch_scalar_optional(
+            &mut *c,
+            "INSERT INTO downloads (name, url, status) VALUES ($1, $2, 'queued') RETURNING id",
+            |q| {
+                q.bind("Wiki_en.ZIM")
+                    .bind(format!("http://10.255.255.255/{uniq}-u.zim"))
+            },
+        )
+        .await
+        .expect("insert upper row")
+        .expect("row");
+        let lower_id: i32 = raw::fetch_scalar_optional(
+            &mut *c,
+            "INSERT INTO downloads (name, url, status) VALUES ($1, $2, 'queued') RETURNING id",
+            |q| {
+                q.bind("wiki_en.zim")
+                    .bind(format!("http://10.255.255.255/{uniq}-l.zim"))
+            },
+        )
+        .await
+        .expect("insert lower row")
+        .expect("row");
+        assert!(upper_id < lower_id, "upper row must hold the smaller id");
+        drop(c);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let zims = crate::zim::ZimManager::new(tmp.path().to_path_buf(), pool.clone());
+        let poller = super::super::DownloadPoller::new(
+            pool.clone(),
+            pool.clone(),
+            settings,
+            zims,
+            std::sync::Arc::new(crate::torrent::opds::FeedCache::new()),
+            crate::torrent::QbitClientCache::new(),
+            crate::torrent::QbitEnv::default(),
+            super::test_dsn(),
+        );
+
+        poller.tick().await.expect("tick runs");
+
+        let mut c = pool.acquire().await.expect("conn");
+        // `coalesce` sentinel: a NULL nullable column through
+        // `fetch_scalar_optional` decodes as a hard error, not `None`.
+        let no_path = "~none~";
+        let up_part: String = raw::fetch_scalar_optional(
+            &mut *c,
+            "SELECT coalesce(file_path, '~none~') FROM downloads WHERE id = $1",
+            |q| q.bind(upper_id),
+        )
+        .await
+        .expect("read upper row")
+        .expect("upper row exists");
+        let low_part: String = raw::fetch_scalar_optional(
+            &mut *c,
+            "SELECT coalesce(file_path, '~none~') FROM downloads WHERE id = $1",
+            |q| q.bind(lower_id),
+        )
+        .await
+        .expect("read lower row")
+        .expect("lower row exists");
+        assert!(
+            up_part.ends_with(".part"),
+            "the earlier row must claim with a .part target, got: {up_part:?}"
+        );
+        assert!(
+            low_part == no_path,
+            "the case-variant row must NOT claim while its part path \
+             collides (upper target {up_part}) — both claiming means two \
+             rows fight over one .part on a case-insensitive filesystem, got: {low_part}"
+        );
+        let low_status: String = raw::fetch_scalar_optional(
+            &mut *c,
+            "SELECT status FROM downloads WHERE id = $1",
+            |q| q.bind(lower_id),
+        )
+        .await
+        .expect("read lower status")
+        .expect("row");
+        assert_eq!(
+            low_status, "queued",
+            "the loser stays queued (self-healing: a later tick claims it \
+             once the winner leaves the live set)"
+        );
+
+        // Cleanup (sibling-test style).
+        let _ = raw::execute(&mut *c, "DELETE FROM downloads WHERE id IN ($1, $2)", |q| {
+            q.bind(upper_id).bind(lower_id)
+        })
+        .await;
+        let _ = tmp;
+    }
+
     /// H2 (2026-09 review): `torrent.enabled` is the master switch — while
     /// off, the poller is fully inert: no qBittorrent connect (not even a
     /// login), no queued-row claims (the direct `.zim` row stays

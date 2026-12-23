@@ -53,22 +53,50 @@ pub(crate) fn escape_like(s: &str) -> String {
 /// the path/query/fragment is left alone (and the host is preserved).
 /// URLs without userinfo are returned unchanged.
 ///
+/// The 2026-12 review closed two gaps in this one redactor (every caller —
+/// startup DSN logs, the Settings connection-probe echoes, redacted error
+/// strings, audit targets — funnels through here):
+///
+/// * The `://` authority ends at `/`, `?`, **or** `#` — a query/fragment `@`
+///   used to be mistaken for userinfo (`http://host?q=@v` → `http://***@v`).
+/// * Forms **without** `//` are covered: libpq-style DSNs
+///   (`postgres:user@host/db`) and bare `user@host` reach the same log lines,
+///   and a `@` before any path/query delimiter in such a token has no
+///   legitimate reading other than userinfo. Bare `user@host` is therefore
+///   redacted too — for a log redactor, over-redaction is the safe
+///   direction; a leaked credential is not. The scheme-like prefix of a
+///   no-`//` token is redacted WITH the userinfo (`postgres:user@host/db` →
+///   `***@host/db`): `postgres:` (scheme) cannot be told apart from
+///   `user:` (the credential head of `user:pa@ss@host`) by syntax alone,
+///   and guessing wrong would leak.
+///
 /// ```
 /// assert_eq!(
 ///     zimservice::redact_url("http://user:pass@example.com/qb"),
 ///     "http://***@example.com/qb"
 /// );
 /// assert_eq!(zimservice::redact_url("https://example.com/"), "https://example.com/");
+/// assert_eq!(zimservice::redact_url("postgres:user@host/db"), "***@host/db");
+/// assert_eq!(zimservice::redact_url("http://host/x?a=@b"), "http://host/x?a=@b");
 /// ```
 pub fn redact_url(url: &str) -> String {
     if let Some((scheme, rest)) = url.split_once("://") {
-        // Restrict the `@` search to the authority (before the first `/`): an
-        // `@` later in the path/query is not userinfo. `authority` is a
-        // prefix of `rest`, so `at` indexes validly into `rest`.
-        let authority = rest.split('/').next().unwrap_or(rest);
+        // Restrict the `@` search to the authority (before the first `/`,
+        // `?`, or `#`): an `@` later in the path/query is not userinfo.
+        // `authority` is a prefix of `rest`, so `at` indexes validly into
+        // `rest`.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
         if let Some(at) = authority.rfind('@') {
             return format!("{scheme}://***@{}", &rest[at + 1..]);
         }
+        return url.to_string();
+    }
+    // No `://`: the userinfo region of a scheme-less token (`user@host`,
+    // `postgres:user@host/db`) is everything before the first `/`, `?`, or
+    // `#`; a `@` anywhere else in such a token is path/query data.
+    let region_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+    if let Some(at) = url[..region_end].rfind('@') {
+        return format!("***@{}", &url[at + 1..]);
     }
     url.to_string()
 }
@@ -124,6 +152,49 @@ mod tests {
             redact_url("http://u:p@host/path@x"),
             "http://***@host/path@x"
         );
-        assert_eq!(redact_url("weird@thing"), "weird@thing");
+        // 2026-12 review: bare `user@host` reached the log lines that call
+        // this redactor (probe echoes, redacted error strings) as a real
+        // leak vector — conservatively redacted now (see the doc comment:
+        // over-redaction is the safe direction for a log redactor).
+        assert_eq!(redact_url("weird@thing"), "***@thing");
+    }
+
+    /// 2026-12 review: forms **without** `//` — libpq-style DSNs and bare
+    /// `user@host` — plus the requirement that a `@` at or after the first
+    /// path/query delimiter must NOT be touched (legitimate URLs with `@`
+    /// in path or query keep surviving).
+    #[test]
+    fn redact_url_covers_schemeless_forms() {
+        // Bare `user@host`: the whole pre-delimiter region is userinfo.
+        assert_eq!(redact_url("user@host"), "***@host");
+        // libpq-style DSN (scheme + colon, no `//`): the whole region up to
+        // the last `@` is redacted WITH any scheme-like prefix — `postgres:`
+        // is indistinguishable from the `user:` head of `user:pa@ss@host`,
+        // and guessing wrong leaks (see the doc comment).
+        assert_eq!(redact_url("postgres:user@host/db"), "***@host/db");
+        // Password containing `@` (no-`//` form): redact up to the LAST `@`
+        // of the userinfo region.
+        assert_eq!(redact_url("user:pa@ss@host"), "***@host");
+        // `@` at or after the first delimiter is path/query data → untouched.
+        assert_eq!(redact_url("/search/tag@v2"), "/search/tag@v2");
+        assert_eq!(redact_url("example.com/path@x"), "example.com/path@x");
+        assert_eq!(redact_url("?a=@b"), "?a=@b");
+        // No userinfo, no `@` → unchanged (host:port tokens included).
+        assert_eq!(redact_url("localhost:8080"), "localhost:8080");
+        assert_eq!(redact_url(""), "");
+    }
+
+    /// 2026-12 review: the `://` authority ends at `?`/`#` as well as `/` —
+    /// a query/fragment `@` must not be mistaken for userinfo (previously
+    /// the authority split on `/` only, so `http://host?q=@v` was mangled
+    /// into `http://***@v`).
+    #[test]
+    fn redact_url_authority_stops_at_query_and_fragment() {
+        assert_eq!(redact_url("http://host?q=@v"), "http://host?q=@v");
+        assert_eq!(redact_url("http://host#frag@x"), "http://host#frag@x");
+        assert_eq!(
+            redact_url("http://u:p@host/path?x=y@z#f@g"),
+            "http://***@host/path?x=y@z#f@g"
+        );
     }
 }

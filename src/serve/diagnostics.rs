@@ -205,6 +205,14 @@ pub struct DiagnosticResponse {
     /// Query-embedding FIFO cache entry count (operator signal for cache
     /// effectiveness). Always present (additive).
     pub query_embed_cache_entries: usize,
+    /// Live size of the in-process W6.5 poison-row failure map
+    /// (`embed::pipeline::EMBED_FAILS`): distinct article rows that have
+    /// failed embedding at least once since process start (2026-12 review:
+    /// the fail-open cap clear at `POISON_FAIL_MAP_CAP` was only a
+    /// `tracing::warn!` — sustained growth of this number is the
+    /// operator-visible signal of a broken embedding endpoint; it sheds to
+    /// ~0 as rows succeed or the cap clear fires). Always present (additive).
+    pub embed_poison_map_entries: usize,
     /// Per-ZIM content-integrity record (SEC): observed SHA-256, verified
     /// publisher claim (when declared), and the drift flag. Omitted when
     /// the probe fails (DB unreachable).
@@ -393,6 +401,9 @@ pub async fn diagnostic_snapshot(state: &AppState) -> DiagnosticResponse {
         vector_index,
         checkout_wait,
         query_embed_cache_entries: state.search.query_embed_cache_len(),
+        // Read-only atomic-free map read (the one lock the collector takes;
+        // not a hot path — operator-pulled, like every probe here).
+        embed_poison_map_entries: crate::embed::embed_fails_len(),
         content_integrity,
         notify: state.notify_status(),
     }

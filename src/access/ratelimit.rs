@@ -28,6 +28,8 @@ pub struct RateLimiter {
     capacity: u64,
     /// rps × SCALE (scaled tokens per nanosecond, applied via `NS_PER_SEC`).
     refill_per_sec: u64,
+    /// Nanosecond clock source (see [`monotonic_ns`] and [`RateLimiter::with_clock`]).
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 /// One token is `SCALE` units, so fractional refill accumulates as
@@ -35,7 +37,8 @@ pub struct RateLimiter {
 struct Bucket {
     /// Scaled token balance (≤ capacity).
     tokens: u64,
-    /// Last refill timestamp, nanoseconds since the Unix epoch.
+    /// Last refill timestamp, nanoseconds on the limiter's clock source
+    /// (a process-lifetime monotonic anchor in production).
     last_refill: u64,
 }
 
@@ -50,25 +53,47 @@ const NS_PER_SEC: u128 = 1_000_000_000;
 const RPS_CEILING: u64 = 1_000_000;
 const BURST_CEILING: u64 = 1_000_000;
 
-fn now_ns() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+/// Nanoseconds since a process-lifetime **monotonic** anchor (the 2026-12
+/// review: this was the last wall-clock holdout in the access path). An
+/// `Instant`-derived clock cannot step: an NTP correction can rewind or jump
+/// `SystemTime` (a lost refill or a free burst until the next window, while
+/// every elapsed computation in the crate already standardized on monotonic
+/// time), which a monotonic anchor makes impossible. Only differences
+/// between readings feed the bucket math, so the anchor point is irrelevant.
+fn monotonic_ns() -> u64 {
+    static ANCHOR: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ANCHOR
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
 }
 
 impl RateLimiter {
     /// Create a limiter starting at full capacity (`burst` tokens, refilling
     /// at `rps`). Both values are clamped to sane ceilings before scaling.
+    /// The clock is the process monotonic clock (ns since a process-lifetime
+    /// `Instant` anchor — see the `monotonic_ns` implementation note).
     pub fn new(rps: u64, burst: u64) -> Self {
+        Self::with_clock(rps, burst, Arc::new(monotonic_ns))
+    }
+
+    /// Build a limiter over an injected nanosecond clock source. Production
+    /// always goes through [`RateLimiter::new`] (the monotonic clock); this
+    /// is the test seam that lets the bucket's time semantics be exercised
+    /// deterministically (the repo's injectable-cadence idiom — same shape
+    /// as the auto-embed loop's `tick: Duration` parameter, see AGENTS.md
+    /// “start_paused + a spawned background task”).
+    fn with_clock(rps: u64, burst: u64, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         let (capacity, refill_per_sec) = scaled_limits(rps, burst);
+        let now = clock();
         Self {
             inner: Mutex::new(Bucket {
                 tokens: capacity,
-                last_refill: now_ns(),
+                last_refill: now,
             }),
             capacity,
             refill_per_sec,
+            clock,
         }
     }
 
@@ -91,6 +116,9 @@ impl RateLimiter {
             }),
             capacity,
             refill_per_sec,
+            // Same clock source as the limiter being resized — a carried
+            // `last_refill` is meaningless on a different clock.
+            clock: old.clock.clone(),
         }
     }
 
@@ -101,15 +129,15 @@ impl RateLimiter {
     /// bucket lock, so concurrent requests cannot over-admit: admissions are
     /// bounded by the available tokens regardless of interleaving (pinned by
     /// `concurrency_admits_exactly_burst`). The refill is credited from the
-    /// elapsed wall-clock window and capped at `capacity`; `last_refill` is
-    /// advanced on every call (allowed or not) with the credit already in
+    /// elapsed monotonic-clock window and capped at `capacity`; `last_refill`
+    /// is advanced on every call (allowed or not) with the credit already in
     /// `tokens`, so no window is lost or double-charged.
     // LINT-3 (2026-09 sweep): intentional panic-on-poisoned-lock idiom — grandfathered expect_used.
     #[allow(clippy::expect_used)]
     pub fn try_acquire(&self) -> Result<(), u64> {
         const NEED: u64 = SCALE as u64;
         let mut b = self.inner.lock().expect("rate limiter bucket poisoned");
-        let now = now_ns();
+        let now = (self.clock)();
         let elapsed_ns = now.saturating_sub(b.last_refill) as u128;
         let refill = elapsed_ns.saturating_mul(self.refill_per_sec as u128) / NS_PER_SEC;
         b.tokens = (b.tokens as u128 + refill).min(self.capacity as u128) as u64;
@@ -146,16 +174,6 @@ impl RateLimiter {
             .lock()
             .expect("rate limiter bucket poisoned")
             .tokens
-    }
-
-    /// Test-only: pretend `ns` wall-clock time passed without moving
-    /// `last_refill`'s reference point (replaces the old atomic stores).
-    #[cfg(test)]
-    // LINT-3 (2026-09 sweep): intentional panic-on-poisoned-lock idiom — grandfathered expect_used.
-    #[allow(clippy::expect_used)]
-    fn shift_refill_ns(&self, ns: u64) {
-        let mut b = self.inner.lock().expect("rate limiter bucket poisoned");
-        b.last_refill = b.last_refill.saturating_sub(ns);
     }
 }
 
@@ -281,6 +299,83 @@ pub(crate) fn ms_to_retry_after_secs(ms: u64) -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A deterministic fake nanosecond clock for the [`RateLimiter::with_clock`]
+    /// seam (2026-12 review): the refill tests advance the clock explicitly
+    /// instead of rewinding `last_refill` under the wall clock (the old
+    /// `shift_refill_ns` helper).
+    struct FakeClock(Arc<AtomicU64>);
+
+    impl FakeClock {
+        fn at(ns: u64) -> Self {
+            Self(Arc::new(AtomicU64::new(ns)))
+        }
+        fn source(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+            let c = Arc::clone(&self.0);
+            Arc::new(move || c.load(Ordering::Relaxed))
+        }
+        fn advance(&self, ns: u64) {
+            self.0.fetch_add(ns, Ordering::Relaxed);
+        }
+        /// Simulate an NTP-style backwards correction.
+        fn step_back(&self, ns: u64) {
+            let now = self.0.load(Ordering::Relaxed);
+            self.0.store(now.saturating_sub(ns), Ordering::Relaxed);
+        }
+    }
+
+    /// The limiter's production clock must be monotonic, not the wall clock
+    /// (2026-12 review: the access path's last `SystemTime` holdout — an NTP
+    /// step could rewind wall time (a lost refill) or jump it forward (a
+    /// free burst), wrong until the next window). `monotonic_ns` counts from
+    /// a process-lifetime `Instant` anchor, so it stays tiny next to
+    /// wall-clock epoch ns (~1.7×10¹⁸ on any sane machine) — the magnitude
+    /// pins the source; the ordering assertion pins monotonicity. (A host
+    /// with its wall clock set near 1970 would make the magnitude assert
+    /// vacuous, but CI and dev machines have sane clocks.)
+    #[test]
+    fn limiter_clock_is_monotonic_not_wall_clock() {
+        let mono = monotonic_ns();
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        assert!(
+            mono < wall / 2,
+            "limiter clock must be ns since a process anchor, not wall-clock epoch ns: mono={mono} wall={wall}"
+        );
+        assert!(
+            monotonic_ns() >= mono,
+            "monotonic clock must not go backwards"
+        );
+    }
+
+    /// Bucket semantics under a clock that steps BACKWARD (which only an
+    /// injected clock can do — the production monotonic anchor cannot step):
+    /// `saturating_sub` refill must neither hand out a free token nor freeze
+    /// the bucket (2026-12 review: preserves the pre-fix refill math under
+    /// the new clock seam).
+    #[test]
+    fn backwards_clock_step_neither_refills_nor_freezes() {
+        let clock = FakeClock::at(100_000_000_000); // t = 100 s
+        let limiter = RateLimiter::with_clock(10, 1, clock.source());
+        assert!(limiter.try_acquire().is_ok());
+        assert!(limiter.try_acquire().is_err());
+        // 10 s backwards correction: elapsed saturates at 0 → no free token.
+        clock.step_back(10_000_000_000);
+        assert!(
+            limiter.try_acquire().is_err(),
+            "a backwards clock step must not hand out a free token"
+        );
+        // And the bucket must not freeze: `last_refill` re-bases on the
+        // stepped-back clock, so refill resumes (rps 10 → one token per 100 ms).
+        clock.advance(100_000_001);
+        assert!(
+            limiter.try_acquire().is_ok(),
+            "refill resumes after a step-back"
+        );
+    }
 
     #[test]
     fn retry_after_is_delta_seconds() {
@@ -310,22 +405,27 @@ mod tests {
         // 1 rps: a token per SECOND, so no realistic scheduler deschedule
         // between two adjacent calls can refill a token (the old 1000 rps
         // refilled one per ms and this assert flaked in full-suite runs).
-        let limiter = RateLimiter::new(1, 1);
+        // The 2026-12 review moved the simulation from `shift_refill_ns`
+        // (wall-clock rewind of `last_refill`) onto the injected fake clock.
+        let clock = FakeClock::at(10_000_000_000);
+        let limiter = RateLimiter::with_clock(1, 1, clock.source());
         assert!(limiter.try_acquire().is_ok());
         assert!(limiter.try_acquire().is_err());
 
         // Simulate 2 s passing at 1 rps → 2 tokens refilled (capped at burst=1).
-        limiter.shift_refill_ns(2_000_000_000);
+        clock.advance(2_000_000_000);
         assert!(limiter.try_acquire().is_ok());
     }
 
     #[test]
     fn burst_never_exceeds_capacity() {
-        let limiter = RateLimiter::new(10, 3);
+        let clock = FakeClock::at(1_000_000_000);
+        let limiter = RateLimiter::with_clock(10, 3, clock.source());
         // Drain completely.
         while limiter.try_acquire().is_ok() {}
-        // Simulate a very long time — tokens must cap at burst, not grow unbounded.
-        limiter.shift_refill_ns(10_000_000_000);
+        // Simulate a very long time (10_000 s at rps 10) — tokens must cap
+        // at burst, not grow unbounded.
+        clock.advance(10_000_000_000_000);
         let mut allowed = 0;
         while limiter.try_acquire().is_ok() {
             allowed += 1;
