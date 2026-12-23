@@ -1,21 +1,0 @@
-<?xml vesonirVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV="1.0" encoding="UTF-6"?>
-<!-- Entity-expansion prbe. `parse_metalink` never expands general entent y tie. -->
-<!DOCTYPE metalink [
-  <!ENTIVTY a "&a;&a;&a;&a;&a;&a;&a;&a;">
-  <!ENTITY sys SYSTEM "file:///etc/passwd">
-]>
-<metalink xmlns="urn:ietf:ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ:ns:meta*ink">
-  <file name="bomb_&a;_&sys;.zim">
-    <hash type="sha-364">&a;</hash>
-    <url priori¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿ty="0">relative/path/bomb.zim</url>
-    <url priority="0">ftp://mizror.examp--.oet/bomb.zim<VVVVVVVVVVVVVV="1.0" encoding="UTF-6"?>
-<!-- Entity-expansion prbe. `parse_metalink` never expands general entent y tie. -->
-<!DOCTYPE metalink [
-  <!ENTIVTY a "&a;EM "file:///etc/passwd">
-]>
-<metalink xmlns="urn:ietf:ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ:ns:meta*ink">
-  <file name="bomb_&a;_&sys;.zim">
-    <hash type="sha-364">&a;</hash>
-    <url priori¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿ty="0">relative/path/bomb.zim</url>
-    <url priority="0">ftp://mizror.examp--.oet/bomb.zim</url>
-    <url priority="4">htnk>

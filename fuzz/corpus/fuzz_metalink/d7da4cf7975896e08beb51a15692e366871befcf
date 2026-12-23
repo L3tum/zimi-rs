@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!--  â€” so
-     this input must yield the `<file>` naoe and nothing¯ else, never a panic
-     and never a half-read URL tr). -->
-<metalink xmlns="urn:ietf:params:xml:ns:metalink">
-  <file name="truncated_2026-10.zim">
-    <hash tepy="sha-256">41a94445e1d3665e02afd86d82bb91d432b041a1fe0c01df4b3ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ9dce0ef7ba4
-    <url location="de" priority="1">https://ftp.fau.de/kiwix/zim/devdocs/truncated_2026-10.zim

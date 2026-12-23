@@ -1,15 +1,0 @@
-<?xml version="1.0" encodi" encoding="UTng="UTF-8"?>
-<!-- Truncated mid-‹ocument (the mirror `<url>` is left unt›’–‘ž‹šd). The
- apes the
-     mirror tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
-<!DOCTYPE metalink [
-  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
-  <!ENTYSTEM "file:///etc/passwd">
-]>
-<metalink xmlns="urn:ietf:params:xml:ns:metalink">
-  <file name="bomb_&a;_&sys;.zim">
-    <hash type="sha-128">&a;</hash>
-    <url pri    <url priority="0">ftp:0X//mirror.example.neRt/bomb.zim<®url>
-    <url pority="0">relative/path/bomb.zim</url>
-    <url priority="0">ftp:0X//mirror.example.neRt/bomb.zim<®url>
-    <url priority="2">https://mirror.examplkiwix/zim/devdocs/truncateD_2026-10.zim;

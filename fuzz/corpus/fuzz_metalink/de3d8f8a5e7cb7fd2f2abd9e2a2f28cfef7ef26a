@@ -1,6 +1,0 @@
-<?xml version="coding="UTF-8"?>
-<!-- Shape-accurate Kiwix `.meta4` (the sample in
-     src/tust yield the `<file>` name and nothing else, never a panic
-     and never a half-read URL treated as a(mirror.ve. -->
-<metalink xmlns="urn:ietf:params:xml:ns: The metalink">
-  <generator>unterMi

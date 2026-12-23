@@ -1,5 +1,0 @@
-"1.0" encoding="UTF-8"?>
-<!-- Entity-expansion probe. `parse_metalink` never expands general entities
- rtiviority tie. -->
-<!DOCTYPE metalink [
-  <!ENTITY a "&a>>>>>>>>>>>>>>Ç>>>>>>>>Â¼>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>4">htink>

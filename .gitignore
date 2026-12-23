@@ -16,6 +16,16 @@ downloads/
 # the fuzz issue, not the tree).
 fuzz/artifacts/
 fuzz/sessions/
+# cargo-fuzz also accumulates the inputs it DURING a run, in
+# fuzz/corpus/<target>/ (hash-named mutations). Those are reproducible by
+# running the fuzzer, not reviewable artifacts — the committed corpus is the
+# hand-written seeds only (one per target: fuzz_opds/seed.xml,
+# fuzz_zim/seed.zim, fuzz_metalink/*.meta4). Without this, a developer's
+# local fuzz session gets swept into the next `git add fuzz/corpus`.
+fuzz/corpus/**
+!fuzz/corpus/*/
+!fuzz/corpus/*/*.meta4
+!fuzz/corpus/*/*.xml
 
 # Config (may contain secrets)
 config.toml
