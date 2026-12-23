@@ -1604,6 +1604,240 @@ async fn update_zim_settings_fires_catalog_invalidation() {
         .unwrap();
 }
 
+/// Receive one catalog-channel notification within 10s (shared assertion
+/// of the repository-fire pins below).
+async fn expect_catalog_fire(listener: &mut sqlx::postgres::PgListener, what: &str) {
+    let notification = tokio::time::timeout(std::time::Duration::from_secs(10), listener.recv())
+        .await
+        .unwrap_or_else(|_| panic!("a catalog-channel notification within 10s after {what}"))
+        .expect("recv ok");
+    assert_eq!(
+        notification.channel(),
+        "zimservice_catalog",
+        "{what} must fire the catalog channel"
+    );
+}
+
+/// DB-gated: the `zims` repository's self-notifying mutations fire
+/// `NOTIFY zimservice_catalog` — the notification travels **inside** the
+/// table's repository, so a writer cannot forget it (2026-12 themed
+/// review, Architecture M1; extends the wire-level pin above — the
+/// settings transaction — to every self-notifying write: the error flip,
+/// the run-start flip, the integrity-record write) and to the batch
+/// shape: the batch members stay silent and the producer's single
+/// end-of-batch fire delivers.
+///
+/// Same LISTEN-session shape as the pin above: a delivery is an
+/// existence proof; foreign notifications only make receipt more likely
+/// (the absence checks are sound under the suite's `DbExclusiveGuard`,
+/// which serializes every other DB-gated test while it is held).
+#[tokio::test]
+async fn repository_mutations_fire_catalog_invalidation() {
+    let (pool, _db_gate) = match pool_or_skip().await {
+        Some(p) => p,
+        None => return,
+    };
+    run_migrations(&pool).await.expect("migrations");
+    const NAME: &str = "__itest_repo_fire__";
+    zimservice::db::raw::execute(&pool, "DELETE FROM zims WHERE name = $1", |q| q.bind(NAME))
+        .await
+        .unwrap();
+    zimservice::db::raw::execute(
+        &pool,
+        "INSERT INTO zims (name, display_title, file_path, file_size, file_mtime, index_status)
+         VALUES ($1, 'Repo fire', '/nonexistent/repofire.zim', 1, now(), 'pending')",
+        |q| q.bind(NAME),
+    )
+    .await
+    .unwrap();
+
+    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| super::common::DEFAULT_URL.into());
+    let mut listener = sqlx::postgres::PgListener::connect(&url)
+        .await
+        .expect("listener connects");
+    sqlx::query("LISTEN zimservice_catalog")
+        .execute(&mut listener)
+        .await
+        .expect("LISTEN accepted");
+
+    // Every self-notifying mutation is followed by exactly one delivery.
+    zimservice::db::zims::mark_index_error(&pool, NAME, "wire-level fire check").await;
+    expect_catalog_fire(&mut listener, "mark_index_error").await;
+
+    zimservice::db::zims::mark_index_run_start(
+        &pool,
+        NAME,
+        "Fire title",
+        "en",
+        &None,
+        &None,
+        &None,
+        &None,
+        1,
+    )
+    .await
+    .expect("mark_index_run_start");
+    expect_catalog_fire(&mut listener, "mark_index_run_start").await;
+
+    zimservice::db::zims::set_content_digest(&pool, NAME, &"a".repeat(64), None, false)
+        .await
+        .expect("set_content_digest");
+    expect_catalog_fire(&mut listener, "set_content_digest").await;
+
+    // Batch shape: `delete_zim_row` + `upsert_zim` are silent batch
+    // members (the producer's fire belongs to the end of the batch, not
+    // to the row) — no delivery follows them...
+    zimservice::db::zims::delete_zim_row(&pool, NAME)
+        .await
+        .expect("delete batch member");
+    let id = zimservice::db::zims::upsert_zim(
+        &pool,
+        &zimservice::db::zims::ZimUpsert {
+            name: NAME,
+            display_title: "Fire upsert",
+            description: None,
+            language: "en",
+            creator: None,
+            publisher: None,
+            date: None,
+            entry_count: 1,
+            article_count: 1,
+            file_path: "/nonexistent/repofire.zim",
+            file_size: 1,
+            category: None,
+            index_status: "pending",
+            index_progress: 0.0,
+            indexed_entries: 0,
+            embed_enabled: false,
+            content_sha256: None,
+            publisher_sha256: None,
+            digest_drift: false,
+        },
+    )
+    .await
+    .expect("upsert batch member")
+    .expect("RETURNING id");
+    assert!(id > 0, "the membership upsert returns the row id");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), listener.recv())
+            .await
+            .is_err(),
+        "batch members must stay silent — the fire belongs to the producer"
+    );
+    // ...and the producer's single end-of-batch fire delivers.
+    zimservice::db::zims::fire_catalog_invalidation(&pool)
+        .await
+        .expect("producer fire");
+    expect_catalog_fire(&mut listener, "producer batch fire").await;
+
+    zimservice::db::raw::execute(&pool, "DELETE FROM zims WHERE name = $1", |q| q.bind(NAME))
+        .await
+        .unwrap();
+}
+
+/// DB-gated: the wire semantics the repository's transaction-participant
+/// escape hatch relies on (2026-12 themed review, Architecture M1):
+/// Postgres delivers a transactional `NOTIFY` **at COMMIT** and **drops
+/// it on ROLLBACK** — so the `mark_index_ready_in_tx` flip + its
+/// last-statement fire inside `finalize_zim` can never announce a
+/// mutation that never became visible, and a committed run delivers
+/// promptly. Also asserts the rolled-back flip leaves the row untouched
+/// (the participant runs on the CALLER's transaction, not its own).
+///
+/// The absence window is sound while `pool_or_skip`'s `DbExclusiveGuard`
+/// is held (every other DB-gated suite test is serialized behind it); a
+/// stray `zimservice serve` pointed at the same database could in
+/// principle fire the channel concurrently (the inverted caveat of the
+/// existence-proof pins above).
+#[tokio::test]
+async fn transactional_catalog_fire_delivers_on_commit_and_silently_on_rollback() {
+    let (pool, _db_gate) = match pool_or_skip().await {
+        Some(p) => p,
+        None => return,
+    };
+    run_migrations(&pool).await.expect("migrations");
+    const NAME: &str = "__itest_repo_txfire__";
+    zimservice::db::raw::execute(&pool, "DELETE FROM zims WHERE name = $1", |q| q.bind(NAME))
+        .await
+        .unwrap();
+    zimservice::db::raw::execute(
+        &pool,
+        "INSERT INTO zims (name, display_title, file_path, file_size, file_mtime, index_status)
+         VALUES ($1, 'Tx fire', '/nonexistent/txfire.zim', 1, now(), 'indexing')",
+        |q| q.bind(NAME),
+    )
+    .await
+    .unwrap();
+
+    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| super::common::DEFAULT_URL.into());
+    let mut listener = sqlx::postgres::PgListener::connect(&url)
+        .await
+        .expect("listener connects");
+    sqlx::query("LISTEN zimservice_catalog")
+        .execute(&mut listener)
+        .await
+        .expect("LISTEN accepted");
+
+    // (a) ROLLBACK: flip + fire inside a transaction that is rolled back.
+    {
+        let mut tx = pool.begin().await.expect("begin");
+        zimservice::db::zims::mark_index_ready_in_tx(&mut tx, NAME, 7)
+            .await
+            .expect("ready flip in tx");
+        zimservice::db::zims::fire_catalog_invalidation(&mut *tx)
+            .await
+            .expect("fire in tx");
+        tx.rollback().await.expect("rollback");
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener.recv())
+            .await
+            .is_err(),
+        "a rolled-back transaction must NOT deliver its queued NOTIFY"
+    );
+    let status: Option<String> = zimservice::db::raw::fetch_scalar_optional(
+        &pool,
+        "SELECT index_status FROM zims WHERE name = $1",
+        |q| q.bind(NAME),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        status.as_deref(),
+        Some("indexing"),
+        "the rolled-back flip must not persist"
+    );
+
+    // (b) COMMIT: the same pair committed — delivered, and the row is ready.
+    {
+        let mut tx = pool.begin().await.expect("begin");
+        zimservice::db::zims::mark_index_ready_in_tx(&mut tx, NAME, 7)
+            .await
+            .expect("ready flip in tx");
+        zimservice::db::zims::fire_catalog_invalidation(&mut *tx)
+            .await
+            .expect("fire in tx");
+        tx.commit().await.expect("commit");
+    }
+    expect_catalog_fire(&mut listener, "committed ready flip").await;
+    let status: Option<String> = zimservice::db::raw::fetch_scalar_optional(
+        &pool,
+        "SELECT index_status FROM zims WHERE name = $1",
+        |q| q.bind(NAME),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        status.as_deref(),
+        Some("ready"),
+        "the committed flip persists"
+    );
+
+    zimservice::db::raw::execute(&pool, "DELETE FROM zims WHERE name = $1", |q| q.bind(NAME))
+        .await
+        .unwrap();
+}
+
 /// Regression (write-time SSRF): a single batch that enables
 /// `torrent.allow_private_networks` **and** sets a private-IP `torrent.url`
 /// must persist both rows — the URL's SSRF check must see the pending batch

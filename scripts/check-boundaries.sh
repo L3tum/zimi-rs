@@ -57,6 +57,31 @@
 # module `crate::process` instead (2026-10 project-wide review layering
 # fix). Outside pure comment lines.
 #
+# Rule P6 (the `zims` repository owns every mutation of that table): no
+# file under src/ outside src/db/zims.rs may carry a raw mutation
+# statement targeting the `zims` table (`INSERT INTO zims` /
+# `UPDATE zims` / `DELETE FROM zims`, uppercase SQL as in P2, word-
+# boundary-checked so `zimservice_settings` does not match). `zims` is a
+# LISTEN/NOTIFY table (crate::db::notify) and its repository
+# (crate::db::zims — self-notifying writes plus the documented
+# transaction-participant and batch-member escape hatches) fires
+# `NOTIFY zimservice_catalog` INSIDE the layer that mutates the table: a
+# raw writer outside the repository re-opens the 2026-12 review's
+# Architecture M1 bug — a new `zims` write path that forgets the NOTIFY
+# keeps every in-process test GREEN while serving stale catalog data to
+# peer processes under ZIMSERVICE_ALLOW_MULTI_INSTANCE=1. Exemptions (all
+# pinned by the self-test): src/db/zims.rs itself (the repository owns the
+# statements); pure comment lines (prose about the contract does not
+# write); a `// RAW-OK: <reason>` marker (same contract as P4 — a
+# documented last resort that must also carry the NOTIFY to the new
+# site); and test code — files under a `tests/` module directory or named
+# `tests.rs` (the Rust convention for a factored-out `#[cfg(test)] mod
+# tests;`, which carries no in-file attribute for a line-position check),
+# and lines at-or-after the first top-level `#[cfg(test)]` attribute of
+# the same file — fixtures wipe/seed `zims` rows freely and must not trip
+# a production-writer rule (line-position heuristic; intentionally
+# coarse, the codebase's module style puts test modules at file ends).
+#
 # Exit status: 0 when all rules are clean, 1 when a violation is found in
 # any rule (a self-test failure also exits 1).
 
@@ -156,10 +181,36 @@ p5_violations() {
     done
 }
 
+# p6_violations ROOT → raw mutation statements on the `zims` table outside
+# the repository module (rule P6 in the header; exemptions pinned by the
+# self-test). Walks all of src/ — this table edge is not presentation-only.
+p6_violations() {
+  (cd "$1" && grep -rnE \
+    '(INSERT[[:space:]]+INTO|UPDATE|DELETE[[:space:]]+FROM)[[:space:]]+zims([^[:alnum:]_]|$)' \
+    src --include='*.rs' 2>/dev/null) |
+    while IFS=: read -r f l rest; do
+      case "$f" in
+        src/db/zims.rs) continue ;;
+        # Factored-out test modules (rule P6 header): `src/<..>/tests.rs`
+        # and anything under a `tests/` directory are `#[cfg(test)]` code
+        # by Rust convention — fixtures, not production writers.
+        */tests.rs | */tests/*) continue ;;
+      esac
+      is_comment "$rest" && continue
+      # Test-module fixture exemption: at-or-after the first top-level
+      # `#[cfg(test)]` attribute of the same file (rule P6 header).
+      cfg=$(grep -n '^#\[cfg(test)\]' "$1/$f" 2>/dev/null | head -1 | cut -d: -f1)
+      if [ -n "$cfg" ] && [ "$l" -ge "$cfg" ]; then continue; fi
+      if ! suppressed_lines "$1/$f" | grep -xq "$l"; then
+        printf '%s:%s\n' "$f" "$l"
+      fi
+    done
+}
+
 # --- self-test (pins one positive + the suppression exemptions per rule) --
 selftest_dir=$(mktemp -d)
 trap 'rm -rf "$selftest_dir"' EXIT
-mkdir -p "$selftest_dir/src/serve/handlers" "$selftest_dir/src/mcp" "$selftest_dir/src/settings"
+mkdir -p "$selftest_dir/src/serve/handlers" "$selftest_dir/src/mcp" "$selftest_dir/src/settings" "$selftest_dir/src/db" "$selftest_dir/src/zim"
 {
   # P1: mcp → serve reference (must be reported)
   printf '%s\n' 'let x = crate::serve::state::AppState;'
@@ -214,6 +265,48 @@ mkdir -p "$selftest_dir/src/serve/handlers" "$selftest_dir/src/mcp" "$selftest_d
   # rule 2 owns it; must NOT be reported here)
   printf '%s\n' 'let z = db::raw::execute(&p, "q3", |q| q.bind(3));'
 } > "$selftest_dir/src/serve/handlers/z.rs"
+{
+  # P6: production raw mutations of `zims` outside the repository (all
+  # three statement kinds must be reported)
+  printf '%s\n' 'let q = "INSERT INTO zims (name) VALUES ($1)";'
+  printf '%s\n' 'let q = "UPDATE zims SET x = 1 WHERE name = $1";'
+  printf '%s\n' 'let q = "DELETE FROM zims WHERE name = $1";'
+  # P6: prose mentioning the statement (must NOT be reported — comment)
+  printf '%s\n' '// the DELETE FROM zims fixture cleanup lives in test modules'
+  # P6: RAW-OK marker on the line directly above (suppressed — contract)
+  printf '%s\n' '// RAW-OK: self-test marker contract for P6'
+  printf '%s\n' 'let q = "UPDATE zims SET y = 2 WHERE name = $1";'
+  # P6: table sharing the name prefix (must NOT be reported — the
+  # word-boundary check: zimservice_settings is not zims)
+  printf '%s\n' 'let q = "UPDATE zimservice_settings SET v = 1"'
+  # P6: lowercase prose inside a string (must NOT be reported — the same
+  # case pin P2 uses)
+  printf '%s\n' 'let m = "update zims row failed"'
+} > "$selftest_dir/src/zim/writer.rs"
+{
+  # P6: the repository module itself (must NOT be reported — path exemption)
+  printf '%s\n' 'let q = "INSERT INTO zims (name) VALUES ($1)";'
+} > "$selftest_dir/src/db/zims.rs"
+{
+  # P6: factored-out test module (`#[cfg(test)] mod tests;` convention) —
+  # fixture mutations in tests.rs / tests/mod.rs must NOT be reported
+  # (path exemption; there is no in-file attribute for the line heuristic)
+  printf '%s\n' 'let q = "DELETE FROM zims WHERE name = $1";'
+} > "$selftest_dir/src/zim/tests.rs"
+mkdir -p "$selftest_dir/src/zim/tests"
+{
+  printf '%s\n' 'let q = "DELETE FROM zims WHERE name = $1";'
+} > "$selftest_dir/src/zim/tests/mod.rs"
+{
+  # P6: production mutation BEFORE the file's first top-level #[cfg(test)]
+  # (must be reported) ... and the same statement in the test module AFTER
+  # it (must NOT be reported — the fixture exemption)
+  printf '%s\n' 'let q = "UPDATE zims SET z = 3 WHERE name = $1";'
+  printf '%s\n' '#[cfg(test)]'
+  printf '%s\n' 'mod tests {'
+  printf '%s\n' 'let q = "DELETE FROM zims WHERE name = $1";'
+  printf '%s\n' '}'
+} > "$selftest_dir/src/settings/mutator.rs"
 
 got=$(
   {
@@ -222,6 +315,7 @@ got=$(
     p3_violations "$selftest_dir"
     p4_violations "$selftest_dir"
     p5_violations "$selftest_dir"
+    p6_violations "$selftest_dir"
   } | sort
 )
 want="src/mcp/a.rs:1
@@ -233,7 +327,11 @@ src/serve/handlers/c.rs:1
 src/serve/middleware.rs:1
 src/serve/middleware.rs:4
 src/serve/stats.rs:1
-src/settings/a.rs:1"
+src/settings/a.rs:1
+src/settings/mutator.rs:1
+src/zim/writer.rs:1
+src/zim/writer.rs:2
+src/zim/writer.rs:3"
 if [ "$got" != "$want" ]; then
   echo "boundary lint: SELF-TEST FAILED — detection drifted from its pinned" >&2
   echo "expected:" >&2
@@ -283,4 +381,12 @@ if [ -n "$v" ]; then
   exit 1
 fi
 
-echo "boundary lint: OK — self-test passed; presentation layers separated (mcp<->serve), no raw-SQL literals or pool creation in presentation layers, no db::raw::* call sites in serve-layer files outside handlers/ (both spellings), no startup references from settings/ or serve/"
+# --- rule P6 ----------------------------------------------------------------
+v=$(p6_violations .)
+if [ -n "$v" ]; then
+  echo "boundary lint: P6 — raw mutation of the zims table outside the repository module: every zims write must live in src/db/zims.rs (crate::db::zims), where the NOTIFY zimservice_catalog fire travels with the write (self-notifying write, or the documented transaction-participant / batch-member escape hatch) — a raw writer elsewhere re-opens the Architecture M1 stale-catalog bug; a // RAW-OK: <reason> marker is a last resort, not the fix:"
+  printf '%s\n' "$v" >&2
+  exit 1
+fi
+
+echo "boundary lint: OK — self-test passed; presentation layers separated (mcp<->serve), no raw-SQL literals or pool creation in presentation layers, no db::raw::* call sites in serve-layer files outside handlers/ (both spellings), no startup references from settings/ or serve/, no raw zims mutations outside the src/db/zims.rs repository"

@@ -198,20 +198,6 @@ fn effective_private_flag(pending: Option<&serde_json::Value>, cached: bool) -> 
     }
 }
 
-/// Concurrent-delete guard for [`SettingsCache::update_zim_settings`]: the
-/// existence pre-check and the UPDATEs are separate statements, so a
-/// concurrent ZIM delete can land between them. A 0-row result means the row
-/// is gone (both UPDATEs target the same row in one transaction, so it
-/// cannot be a partial update) — return the same `NotFound` the fast path
-/// returns, so the handler 404s instead of reporting a fake success. An
-/// empty slice (no fields in the body) is trivially ok.
-fn check_zim_update_affected(affected: &[u64], zim_name: &str) -> Result<()> {
-    if affected.contains(&0) {
-        return Err(Error::NotFound(format!("ZIM '{zim_name}' not found")));
-    }
-    Ok(())
-}
-
 impl SettingsCache {
     /// Load all settings from Postgres, seeding defaults for missing keys.
     ///
@@ -813,66 +799,27 @@ impl SettingsCache {
             return Err(Error::NotFound(format!("ZIM '{zim_name}' not found")));
         }
 
-        // Atomic: both UPDATEs in one transaction so a partial failure
-        // (e.g. embed_enabled succeeds, category fails) can't leave the
-        // ZIM row in an inconsistent state.
-        let mut tx = self.inner.pool.begin().await.map_err(Error::Database)?;
-
-        // Track the rows-affected of every UPDATE: a concurrent ZIM delete
-        // between the COUNT pre-check above and the UPDATEs would otherwise
-        // leave 0 rows touched while the handler still reported success.
-        let mut affected: Vec<u64> = Vec::new();
-
-        if let Some(embed_enabled) = updates.get("embed_enabled").and_then(|v| v.as_bool()) {
-            affected.push(
-                raw::execute(
-                    &mut *tx,
-                    "UPDATE zims SET embed_enabled = $2, updated_at = now() WHERE name = $1",
-                    |q| q.bind(zim_name).bind(embed_enabled),
-                )
-                .await?,
-            );
-        }
-
-        if let Some(category) = updates.get("category") {
-            if let Some(c) = category.as_str() {
-                affected.push(
-                    raw::execute(
-                        &mut *tx,
-                        "UPDATE zims SET category = $2, updated_at = now() WHERE name = $1",
-                        |q| q.bind(zim_name).bind(c),
-                    )
-                    .await?,
-                );
-            } else if category.is_null() {
-                // Explicit null resets the override to the default (NULL).
-                affected.push(
-                    raw::execute(
-                        &mut *tx,
-                        "UPDATE zims SET category = NULL, updated_at = now() WHERE name = $1",
-                        |q| q.bind(zim_name),
-                    )
-                    .await?,
-                );
-            }
-        }
-
-        // Concurrent-delete guard: 0-row UPDATEs mean the ZIM vanished after
-        // the existence pre-check — NotFound (→ 404), not a fake success.
-        // The transaction rolls back when the error drops it.
-        check_zim_update_affected(&affected, zim_name)?;
-
-        // Cross-process invalidation (LISTEN/NOTIFY): last statement of the
-        // transaction — delivered on commit, so a peer's listener (resync +
-        // `refresh_from_db`) converges the new `embed_enabled` / `category`
-        // only for a committed update (2026-12 themed review, Architecture
-        // H2). Same transactional-producer placement as the
-        // `NOTIFY_SETTINGS_SQL` fires in `update()` / `seed_defaults`.
-        raw::execute(&mut *tx, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await?;
-
-        tx.commit().await.map_err(Error::Database)?;
-
-        Ok(())
+        // The mutation itself — the two UPDATEs, the concurrent-delete
+        // guard, and the transaction's last-statement catalog NOTIFY —
+        // lives in the `zims` repository (2026-12 themed review,
+        // Architecture M1: the NOTIFY fires inside the layer that mutates
+        // the table, so a writer cannot forget it). `Some(None)` for
+        // `category` is the explicit-null reset; a present-but-ill-typed
+        // `category` is unreachable past the validation above and, as
+        // before, runs no UPDATE. The guard's 0-row NotFound (the ZIM
+        // vanished after the COUNT pre-check) propagates with the same
+        // message as the fast path.
+        crate::db::zims::update_zim_settings(
+            &self.inner.pool,
+            zim_name,
+            updates.get("embed_enabled").and_then(|v| v.as_bool()),
+            match updates.get("category") {
+                Some(v) if v.is_string() => Some(v.as_str()),
+                Some(v) if v.is_null() => Some(None),
+                _ => None,
+            },
+        )
+        .await
     }
 }
 
@@ -1767,22 +1714,9 @@ mod tests {
         assert!(!effective_private_flag(None, false));
     }
 
-    #[test]
-    fn check_zim_update_affected_zero_rows_is_not_found() {
-        // A 0-row UPDATE (ZIM deleted between the existence pre-check and
-        // the UPDATE) yields the same NotFound the COUNT fast path returns.
-        let err = check_zim_update_affected(&[0], "gone").unwrap_err();
-        assert!(
-            matches!(err, Error::NotFound(ref m) if m == "ZIM 'gone' not found"),
-            "got: {err:?}"
-        );
-        // A present row is reported as 1 affected row even when the new
-        // value equals the old one, so any non-zero count passes.
-        assert!(check_zim_update_affected(&[1], "x").is_ok());
-        assert!(check_zim_update_affected(&[1, 1], "x").is_ok());
-        // An empty body runs no UPDATEs — nothing to check.
-        assert!(check_zim_update_affected(&[], "x").is_ok());
-    }
+    // `check_zim_update_affected` (and its unit test) moved to
+    // `crate::db::zims` with the per-ZIM settings transaction it guards
+    // (2026-12 review, Architecture M1).
 
     #[tokio::test]
     async fn update_torrent_opds_url_honors_downloads_private_flag() {
