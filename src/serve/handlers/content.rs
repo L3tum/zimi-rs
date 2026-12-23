@@ -252,13 +252,20 @@ fn slice_range_bytes(total: u64, pr: Option<ParsedRange>) -> Option<(usize, usiz
     }
 }
 
-/// RFC 7232 §3.2 comparison for a strong validator used in `If-None-Match`:
-/// `*` matches any existing entity; otherwise any comma-separated element that
-/// equals the tag exactly matches. We only emit strong tags, so weak (`W/…`)
-/// elements never match.
+/// RFC 7232 §3.2 comparison for an entity tag used in `If-None-Match`: `*`
+/// matches any existing entity; otherwise any comma-separated element matches
+/// when it equals the tag after stripping a leading `W/` (weak) prefix from
+/// both sides — weak comparison, so a proxy that downgraded our strong tag to
+/// `W/"…"` still gets 304s.
 fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
+    fn strip_weak(s: &str) -> &str {
+        s.strip_prefix("W/").unwrap_or(s)
+    }
     let v = header_value.trim();
-    v == "*" || v.split(',').any(|e| e.trim() == etag)
+    // The wildcard is only a bare `*` — `W/*` is not a wildcard (RFC 7232 §3.2).
+    v == "*"
+        || v.split(',')
+            .any(|e| strip_weak(e.trim()) == strip_weak(etag))
 }
 
 /// Upper bound on a single served raw entry (bytes) — a hostile multi-GB

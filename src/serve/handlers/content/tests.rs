@@ -168,8 +168,18 @@ fn if_none_match_matches_matrix() {
     assert!(if_none_match_matches("  \"123-456\"  ", "\"123-456\""));
     // `*` matches any existing entity.
     assert!(if_none_match_matches("*", "\"123-456\""));
-    // Weak (`W/…`) element never matches a strong tag.
-    assert!(!if_none_match_matches("W/\"123-456\"", "\"123-456\""));
+    // W/* is NOT a wildcard (RFC 7232 §3.2: only the bare `*` matches all).
+    assert!(!if_none_match_matches("W/*", "\"123-456\""));
+    // Weak (`W/…`) element matches a strong tag (RFC 7232 §3.2 weak
+    // comparison: a proxy that downgraded our strong tag still gets 304s).
+    assert!(if_none_match_matches("W/\"123-456\"", "\"123-456\""));
+    // Weak element as a whitespace-padded list element.
+    assert!(if_none_match_matches(
+        " \"0-0\",  W/\"123-456\" ",
+        "\"123-456\""
+    ));
+    // Weak-vs-weak matches too.
+    assert!(if_none_match_matches("W/\"123-456\"", "W/\"123-456\""));
     // Mismatch → false.
     assert!(!if_none_match_matches("\"0-0\"", "\"123-456\""));
     // A different tag in the list, no match.

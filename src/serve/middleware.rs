@@ -592,6 +592,13 @@ pub(crate) fn sanitize_uri_for_logs(uri: &axum::http::Uri) -> String {
     let Some(query) = uri.query() else {
         return path;
     };
+    // Fast path: both redaction triggers need either the literal
+    // "access_token" substring or a '%' (encoded key / smuggled pair), so a
+    // query with neither cannot redact anything — an escaped token can never
+    // hide from the substring test without a '%'. Return it verbatim.
+    if !query.contains('%') && !query.contains("access_token") {
+        return format!("{path}?{query}");
+    }
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     let mut stripped = false;
     for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -888,6 +895,21 @@ mod tests {
     #[test]
     fn sanitize_repeated_access_token_params() {
         let uri: axum::http::Uri = "/search?access_token=a&access_token=b".parse().unwrap();
+        assert_eq!(sanitize_uri_for_logs(&uri), "/search");
+    }
+
+    #[test]
+    fn sanitize_fast_path_round_trips_and_encoded_key_takes_slow_path() {
+        // No '%' and no "access_token" substring → fast path: byte-identical
+        // round-trip, no parse/re-serialize.
+        let uri: axum::http::Uri = "/search?q=hello&limit=10&sort=date".parse().unwrap();
+        assert_eq!(
+            sanitize_uri_for_logs(&uri),
+            "/search?q=hello&limit=10&sort=date"
+        );
+        // A '%' makes the conservative fast path decline: the encoded-key
+        // form still takes the parse/redact path and is stripped.
+        let uri: axum::http::Uri = "/search?%61ccess_token=SECRET".parse().unwrap();
         assert_eq!(sanitize_uri_for_logs(&uri), "/search");
     }
 

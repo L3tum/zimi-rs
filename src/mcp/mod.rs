@@ -68,7 +68,9 @@ pub async fn run(state: Arc<AppState>) -> crate::error::Result<()> {
 /// Check whether MCP access is authorized. In "open" mode, no password is
 /// required. In "password" mode, the `MCP_AUTH_PASSWORD` env var must be set
 /// and must match the configured password (constant-time compare).
-/// Fail-closed: missing or mismatched credentials result in an error.
+/// Fail-closed: missing or mismatched credentials result in an error, as does
+/// an empty configured password (which the plaintext fallback would otherwise
+/// match against an empty provided value, authenticating nothing).
 pub fn mcp_auth_ok(
     mode: &str,
     configured: &str,
@@ -76,6 +78,15 @@ pub fn mcp_auth_ok(
 ) -> crate::error::Result<()> {
     if mode == crate::settings::ACCESS_MODE_OPEN {
         return Ok(());
+    }
+    // Fail closed on an empty stored password: verify_admin_password falls
+    // back to a plaintext compare, so "" would match a provided "".
+    if configured.is_empty() {
+        return Err(crate::error::Error::Mcp(
+            "configured admin password is empty; MCP password auth cannot succeed \
+            — set the admin password or use access.mode=open"
+                .into(),
+        ));
     }
     // Password mode: require the env var and a constant-time match.
     let provided = provided.ok_or_else(|| {
@@ -1269,6 +1280,16 @@ mod tests {
         let err = mcp_auth_ok("password", "secret", Some("wrong")).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("does not match"), "got: {msg}");
+    }
+
+    #[test]
+    fn mcp_auth_ok_password_mode_empty_configured_fails_closed() {
+        // An empty stored password must never authenticate: the plaintext
+        // fallback in verify_admin_password would match a provided "".
+        let err = mcp_auth_ok("password", "", Some("")).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("empty"), "got: {msg}");
+        assert!(mcp_auth_ok("password", "", Some("x")).is_err());
     }
 
     #[test]
