@@ -131,6 +131,14 @@ fn assert_always_present(payload: &serde_json::Value) {
         "query_embed_cache_entries must be a non-negative integer: {}",
         &payload["query_embed_cache_entries"]
     );
+    // `embed_poison_map_entries` — always present, non-negative integer
+    // (2026-12 review: the live W6.5 poison-map size — the fail-open cap
+    // clear's only operator signal).
+    assert!(
+        payload["embed_poison_map_entries"].is_u64(),
+        "embed_poison_map_entries must be a non-negative integer: {}",
+        &payload["embed_poison_map_entries"]
+    );
     // `settings_mismatches` — if present, an array of strings.
     if let Some(mm) = payload.get("settings_mismatches") {
         assert!(

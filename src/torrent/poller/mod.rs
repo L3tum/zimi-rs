@@ -91,6 +91,70 @@ const MAX_QUEUED_PER_TICK: i32 = 50;
 /// table, not the poller). See `crate::db::downloads::ZIM_URL_PREDICATE`.
 pub use crate::db::downloads::ZIM_URL_PREDICATE;
 
+/// Id of an **earlier** (`id < self`) live direct row that stages the same
+/// `.part` target as `part_path` **case-insensitively**, if any (2026-12
+/// review, case-variant dedup).
+///
+/// Why the gate sits at the claim and not at the name: every dedup layer is
+/// exact-match BY DESIGN — `add_download`'s precheck compares `name = $2`
+/// and the BUG-3 partial index `uq_downloads_active_name` is case-sensitive
+/// — so active rows named `Wiki_en.ZIM` and `wiki_en.zim` legitimately
+/// coexist in the DB. On a case-insensitive filesystem (an external ZIM
+/// drive on macOS/Windows can be one — the ZIM dir's own filesystem is what
+/// matters) they would both stage into the SAME `{name}.part`:
+/// interleaved writes corrupt the resume state. Normalizing the name at the
+/// `validate_download_name` seam was considered and rejected: the stored
+/// name is user-visible and becomes the installed filename, legacy rows
+/// predate any normalization (Postgres would keep comparing them
+/// case-sensitively — a normalization there is a half-fix), and the
+/// case-sensitive `uq_downloads_active_name` + `src/db/**` + a migration
+/// are outside this fix's scope. The resource the BUG-3 invariant protects
+/// is the part path, so the part path is what gets made collision-safe —
+/// without rewriting any stored name.
+///
+/// The loser rule is the smaller id: exactly one member of any colliding
+/// live set claims per tick (list order cannot livelock the pair), the
+/// loser stays `queued`, and it self-heals once the winner leaves the live
+/// set (`complete`/`error`/`cancelled`). On a case-SENSITIVE filesystem
+/// this only serializes genuinely-distinct case-variant downloads to the
+/// winner's lifetime — the accepted cost of protecting the case-INsensitive
+/// case without probing the staging filesystem.
+///
+/// Query failures fall open (the claim proceeds) — the same availability
+/// stance as the budget count in [`DownloadPoller::process_queued`], and a
+/// dead DB fails the claim itself anyway.
+async fn live_case_sharing_part_owner(
+    db: &crate::db::Pool,
+    id: i32,
+    part_path: &str,
+) -> Option<i32> {
+    // A queued row's part target is the conventional `{name}.part` (NULL
+    // file_path → the coalesce fallback); a claimed one already stores the
+    // exact part path in `file_path`. The `ZIM_URL_PREDICATE LIKE '%.zim'`
+    // splice is the SQL form of `is_direct_zim_url` — only rows that
+    // actually stage a part path participate in the collision.
+    crate::db::raw::fetch_scalar_optional(
+        db,
+        &format!(
+            "SELECT id FROM downloads \
+             WHERE id < $1 AND status IN ($2, $3) \
+               AND lower(coalesce(file_path, name || '.part')) = lower($4) \
+               AND (({pred}) LIKE '%.zim') \
+             LIMIT 1",
+            pred = ZIM_URL_PREDICATE
+        ),
+        |q| {
+            q.bind(id)
+                .bind(crate::torrent::DownloadStatus::Queued.as_str())
+                .bind(crate::torrent::DownloadStatus::Downloading.as_str())
+                .bind(part_path)
+        },
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Background poller that reconciles the `downloads` table with qBittorrent
 /// state, direct-download progress, and the ZIM library on each tick.
 ///
@@ -754,6 +818,22 @@ impl DownloadPoller {
                     continue; // picked up next tick
                 }
                 let part = self.zims.zim_dir.join(format!("{name}.part"));
+                // Case-variant collision gate (2026-12 review; see
+                // [`live_case_sharing_part_owner`]): two live direct rows
+                // named e.g. `Wiki_en.ZIM` / `wiki_en.zim` are distinct to
+                // every dedup layer but stage into the SAME `.part` file on
+                // a case-insensitive filesystem. Leave the later row
+                // queued (self-healing) while an earlier live row owns the
+                // colliding part path.
+                if let Some(other) =
+                    live_case_sharing_part_owner(&self.db, id, &part.display().to_string()).await
+                {
+                    tracing::info!(
+                        "download {id}: part path collides case-insensitively with live \
+                         download {other} — leaving queued (see live_case_sharing_part_owner)"
+                    );
+                    continue; // picked up next tick
+                }
                 // Claim first so the next tick cannot double-spawn (the
                 // `AND status = 'queued'` guard makes the claim atomic).
                 let claimed = crate::db::downloads_lifecycle::claim_direct(

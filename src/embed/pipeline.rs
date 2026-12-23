@@ -194,6 +194,18 @@ fn reset_embed_fails() {
         .clear();
 }
 
+/// Live size of the in-process poison map (`EMBED_FAILS`): distinct article
+/// rows that have failed embedding at least once since process start.
+/// Read-only visibility for `/diagnostic` (2026-12 review: the fail-open
+/// cap clear was only a `tracing::warn!` — the map's sustained growth,
+/// which *is* the signal of a broken embedding endpoint, was invisible to
+/// operators). Changes no poisoning semantics.
+// LINT-3 (2026-09 sweep): intentional panic-on-poisoned-lock idiom — grandfathered expect_used.
+#[allow(clippy::expect_used)]
+pub(crate) fn embed_fails_len() -> usize {
+    EMBED_FAILS.lock().expect("embed-fails lock poisoned").len()
+}
+
 /// Run the full embedding pipeline for one ZIM: configure the client from
 /// the settings table, reconcile the vector column dimension, then claim
 /// un-embedded article rows in batches (atomic `embed_at` stamp), embed them
@@ -649,6 +661,53 @@ mod tests {
             let m = EMBED_FAILS.lock().unwrap();
             assert!(m.is_empty(), "over-cap map is cleared (fail-open)");
         }
+    }
+
+    /// 2026-12 review: `/diagnostic` exposes the LIVE poison-map size
+    /// (`embed_poison_map_entries`) — the fail-open cap clear was only a
+    /// `tracing::warn!`, so operators had no visibility into sustained
+    /// growth (a broken embedding endpoint). Pins the one visibility path
+    /// end-to-end: snapshot → seed → snapshot → clear one → snapshot. The
+    /// `DbExclusiveGuard` + module lock serialize it against the sibling
+    /// counter tests above, making the absolute counts deterministic.
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    // The guard is deliberately held across the snapshot awaits: it serializes
+    // this test's mutations of the process-global `EMBED_FAILS` against the
+    // sync sibling tests above (same std mutex, same process). No await point
+    // here depends on a thread a sibling test blocks, so no deadlock cycle.
+    #[allow(clippy::await_holding_lock)]
+    async fn poison_map_size_visible_in_diagnostic() {
+        let _g = EMBED_TESTS_LOCK.lock().expect("embed tests lock poisoned");
+        let _g = crate::testing::DbExclusiveGuard::acquire();
+        reset_embed_fails();
+        // Fully in-memory state (dead pool — the two DB probes fail soft and
+        // only lengthen each pull by the pool's acquire timeout).
+        let state = crate::testing::test_state();
+        assert_eq!(
+            crate::serve::diagnostics::diagnostic_snapshot(&state)
+                .await
+                .embed_poison_map_entries,
+            0,
+            "clean poison map → zero visible entries"
+        );
+        record_batch_failure(&[7, 8, 9]);
+        assert_eq!(
+            crate::serve::diagnostics::diagnostic_snapshot(&state)
+                .await
+                .embed_poison_map_entries,
+            3,
+            "/diagnostic must track the live poison map"
+        );
+        record_batch_success(&[8]);
+        assert_eq!(
+            crate::serve::diagnostics::diagnostic_snapshot(&state)
+                .await
+                .embed_poison_map_entries,
+            2,
+            "a row that embeds cleanly drops out of the visible size"
+        );
+        reset_embed_fails();
     }
 
     // (R1, 2026-09 review) — a provider that *persistently* returns a
