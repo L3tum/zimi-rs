@@ -12,6 +12,11 @@ const SUGGEST_DEBOUNCE_MS = 200;
 // paging arithmetic exact if the server default ever changes.
 const SEARCH_PAGE_SIZE = 25;
 
+// Shared helpers from web/common.js (classic-script globals). The `var`
+// alias is load-bearing: a `const`/`let` alias of the same name collides
+// with common.js's function declaration in the shared global scope.
+var { html, raw } = window;
+
 let zims = [];
 const params = new URLSearchParams(location.search);
 const initialQ = params.get('q') || '';
@@ -120,20 +125,25 @@ async function doSearch(reset = true) {
 }
 
 function renderResults(results, append = false) {
-  const html = results.map(res => {
-    const href = `/w/${encodeURIComponent(res.zim_name)}/${encodeURIComponent(res.path)}`;
+  // `markup` (not `html`): the top-level `var { html, raw } = window` alias
+  // would otherwise be shadowed right where it is needed.
+  const markup = results.map(res => {
+    // encodeURIComponent output is attribute-safe (%, alphanumerics only —
+    // never & < > "); raw() keeps the URL byte-exact.
+    const href =
+      raw(`/w/${encodeURIComponent(res.zim_name)}/${encodeURIComponent(res.path)}`);
     const score = Number(res.score).toFixed(3);
-    return `
+    return html`
     <div class="result">
-      <h3><a href="${href}">${esc(res.title)}</a></h3>
-      <div class="snippet">${snippetHtml(res.snippet || res.content_preview || '')}</div>
-      <div class="meta">${esc(res.zim_name)} · ${esc(res.language)} · score ${score}</div>
+      <h3><a href="${href}">${res.title}</a></h3>
+      <div class="snippet">${raw(snippetHtml(res.snippet || res.content_preview || ''))}</div>
+      <div class="meta">${res.zim_name} · ${res.language} · score ${score}</div>
     </div>
   `;
   }).join('');
   const box = document.getElementById('results');
-  if (append) box.insertAdjacentHTML('beforeend', html);
-  else box.innerHTML = html;
+  if (append) box.insertAdjacentHTML('beforeend', markup);
+  else box.innerHTML = markup;
   if (!append) showState(results.length ? 'results' : 'empty');
   // A full page means "there may be more" (the API pages, it does not
   // report a grand total); a short page ends the list.

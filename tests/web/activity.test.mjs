@@ -182,6 +182,9 @@ test('boot: a paging page renders rows, count, and pager bounds', async (t) => {
   const html = doc.getElementById('rows').innerHTML;
   assert.ok(html.includes('10 min ago'), 'relative time rendered');
   assert.ok(html.includes('pill-ok'), 'status pill');
+  // target:null renders an EMPTY cell — never the literal text 'null'
+  // (the sink's `|| ''` guard; a bare ${r.target} would print it).
+  assert.ok(html.includes('<td class="l-target"></td>'), 'null target renders empty');
   assert.equal(doc.getElementById('logTable').hidden, false, 'table shown');
   assert.equal(doc.getElementById('emptyBox').hidden, true, 'empty box hidden');
   assert.equal(doc.getElementById('count').textContent, '137 events');
