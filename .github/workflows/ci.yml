@@ -79,6 +79,21 @@ jobs:
       # shared live env readers live in the leaf module crate::process).
       # POSIX sh, no dependencies.
       - run: make boundary-lint
+      # Process-globals inventory lint (scripts/check-process-globals.sh):
+      # every top-level static in src/ must appear in
+      # docs/process_globals.md (the doc is the sole inventory of the
+      # DI-exception statics; "anything not listed is a violation" is
+      # otherwise only prose). POSIX sh, no dependencies.
+      - run: make process-globals-lint
+      # OpenAPI drift lint (scripts/check-openapi-drift.sh): the axum route
+      # table and the utoipa document must agree, with BOTH sides derived
+      # from code (the .route("<path>" literals under src/serve/ versus the
+      # path = "…" of every #[utoipa::path] attribute) — closes the hole
+      # where a route absent from the paths(...) macro AND from the two
+      # hand-maintained "two-sided pinning" test lists (the only other gate
+      # on this contract) ships a live API route with no schema.
+      # POSIX sh, no dependencies.
+      - run: make openapi-lint
       # web-check (JS syntax + CSS parse) and web-test both read
       # node_modules: the CSS half parses with css-tree (the sanctioned
       # parser dependency, mirroring jsdom), web-test boots a JSDOM

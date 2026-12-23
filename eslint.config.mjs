@@ -70,6 +70,9 @@ export default [
     rules: {
       'no-unused-vars': ['error', { args: 'none' }],
       'max-len': ['error', { code: 100 }],
+      // Same no-debug-residue contract as the page block below: the shared
+      // helper ships to every page.
+      'no-console': 'error',
     },
   },
   {
@@ -86,6 +89,9 @@ export default [
     rules: {
       'no-unused-vars': ['error', { args: 'none' }],
       'max-len': ['error', { code: 100 }],
+      // the shipped UI has no console: console.* is debug residue, and the
+      // pages currently have zero occurrences — this keeps it that way.
+      'no-console': 'error',
     },
   },
   {

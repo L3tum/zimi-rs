@@ -180,6 +180,23 @@ hardlink-based file sharing, an OpenAI-compatible embedding pipeline, and an MCP
 - **`src/testing.rs`** — `#[doc(hidden)]` internal test support: `dead_pool`,
   `test_state`, the MCP tool seam, and `DbExclusiveGuard` (see Testing).
 
+**Accepted dependency edges.** The boundary lints encode negative edges
+(presentation-layer separation, no SQL below `db/`, no `startup` reach-ups);
+two cycles are positive exceptions, accepted deliberately and not gated:
+
+- **`db` ↔ `audit`.** `src/audit.rs` writes through `db::raw` and the pool,
+  and persistence writes back through `audit::record_on` /
+  `audit::record_now` (the `downloads_lifecycle` state machine records its
+  own transitions at the row flip; `db::audit_log` holds the read SQL).
+  The invariant that keeps the cycle safe is the write *shape* — exactly
+  one `INSERT`, in `audit::insert()`, prune included — not its direction.
+- **`config` ↔ `settings` ↔ `db`.** `config` reads the settings defs to
+  seed/lock from env, and `SettingsCache` reads the env-lock back from
+  `Config` (`sync_from_config`); `settings` reaches the table through
+  `db::raw`, and `db::pool` builds connections from `Config`. Crate-
+  internal cycles only — the boundary scripts do not gate them, and none
+  of them is a presentation-layer edge.
+
 ## Data flow
 
 **Downloads → library → index.** `POST /downloads` inserts a `queued` row in
@@ -401,7 +418,10 @@ and P4 reject a SQL *string literal* or a `db::raw::*` call site anywhere
 under `src/serve/` or `src/mcp/` (P4 matches both the `db::raw::fetch_all(`
 and the import-abbreviated `raw::fetch_all(` spelling — the second is how a
 stats module kept four catalog queries in the presentation layer without any
-lint noticing).
+lint noticing). The audit point is the marker discipline, not one function:
+the one runtime-composed query (search's hybrid branch SQL, `run_sql_on`)
+cannot go through the helpers, so it carries its own marker and wraps the
+string in `sqlx::AssertSqlSafe`.
 
 **Event trail (`audit_log`, migration 020).** Two properties hold the table
 useful and bounded, and both are easy to undo by accident, so they are stated

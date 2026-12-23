@@ -62,7 +62,7 @@ $(if $2,&& { if [ ! -x node_modules/.bin/eslint ]; then \
 && $4 && echo "$1: OK"
 endef
 
-.PHONY: all help check fmt fmt-check clippy raw-sql-lint boundary-lint test test-fast test-integration test-strict test-strict-ci bench bench-baseline bench-compare build release install uninstall doc run clean web-check web-fmt web-test web-browser-test web-lint
+.PHONY: all help check fmt fmt-check clippy raw-sql-lint boundary-lint process-globals-lint openapi-lint test test-fast test-integration test-strict test-strict-ci bench bench-baseline bench-compare build release install uninstall doc run clean web-check web-fmt web-test web-browser-test web-lint
 
 # Quick pre-commit checks
 check:
@@ -99,6 +99,25 @@ raw-sql-lint:
 # in CI alike.
 boundary-lint:
 	@sh scripts/check-boundaries.sh
+
+# Process-globals inventory lint (scripts/check-process-globals.sh):
+# docs/process_globals.md claims to be the sole inventory of process-global
+# statics; this asserts every top-level static in src/ appears in it, so
+# the doc's "anything not listed here is a violation" stays mechanically
+# checkable (fn-local memos are tracked by the doc's convention, not
+# gated). POSIX sh + grep only, self-tested, like the other lints.
+process-globals-lint:
+	@sh scripts/check-process-globals.sh
+
+# OpenAPI drift lint (scripts/check-openapi-drift.sh): the axum route table
+# and the utoipa document must agree, with BOTH sides derived from code —
+# the .route("<path>" literals under src/serve/ versus the path = "…" of
+# every #[utoipa::path] attribute — closing the hole where a route absent
+# from paths( AND from the two hand-maintained "two-sided pinning" test
+# lists (the other gate on this contract) ships an undocumented API
+# surface. POSIX sh + grep/sed only, self-tested, like the other lints.
+openapi-lint:
+	@sh scripts/check-openapi-drift.sh
 
 # The integration half skips cleanly with no Postgres; `--nocapture` surfaces
 # the one-shot "DB unreachable — suite skipped" banner (a fully-skipped run
@@ -336,7 +355,7 @@ web-fmt:
 
 # Full pre-merge check suite: type-check, format check, lint, rustdoc gate,
 # full test run, and the web UI checks (syntax, unit tests, eslint).
-all: check fmt-check clippy doc raw-sql-lint boundary-lint test web-check web-test web-lint
+all: check fmt-check clippy doc raw-sql-lint boundary-lint process-globals-lint openapi-lint test web-check web-test web-lint
 
 help:
 	@echo "zimservice — make targets"
@@ -349,6 +368,8 @@ help:
 	@echo "  make clippy       Lint (warnings as errors)"
 	@echo "  make raw-sql-lint  Flag unmarked raw SQL: sqlx::query* outside src/db/, db::raw::* call sites in handlers (M2)"
 	@echo "  make boundary-lint  Enforce module boundaries: presentation-layer separation (mcp<->serve), no raw-SQL literals / pool creation in presentation layers (M2)"
+	@echo "  make process-globals-lint  Assert every top-level static in src/ is inventoried in docs/process_globals.md"
+	@echo "  make openapi-lint  Assert the axum route table and the utoipa OpenAPI document agree (both sides derived from code; no hand-maintained list)"
 	@echo "  make test         Run full test suite"
 	@echo "  make test-fast    Run unit tests only (lib + bins; no integration/doctests)"
 	@echo "  make test-integration  Boot compose Postgres, run DB integration tests"

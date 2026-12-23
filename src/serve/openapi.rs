@@ -182,6 +182,7 @@ mod tests {
         // pages (/, /search.html, /settings.html, /catalog.html), the
         // static-asset routes (/style.css + the page scripts), and
         // `/openapi.json` itself.
+        // Mechanical twin (both sides derived from code): scripts/check-openapi-drift.sh.
         use std::collections::BTreeSet;
         let doc = ApiDoc::openapi();
         let actual: BTreeSet<String> = doc.paths.paths.keys().cloned().collect();
