@@ -198,7 +198,17 @@ pub async fn add_download(
             // site inside `resolve_metalink`); SEC-L2 — the client
             // gets a generic message.
             Err(e) => {
-                tracing::warn!("metalink resolve failed for {url}: {e}");
+                // S2: `url` is request-body text and `e` can echo
+                // document/URL-sourced strings; route both through the
+                // shared sanitizer (control chars stripped, 512-char
+                // clamp) so a logged value cannot forge extra journald
+                // lines — util::sanitize is the repo's generic string
+                // sanitizer (audit::sanitize re-exports it).
+                tracing::warn!(
+                    "metalink resolve failed for {}: {}",
+                    crate::util::sanitize(&url),
+                    crate::util::sanitize(&e.to_string())
+                );
                 return Err(crate::error::Error::InvalidInput(
                     "the metalink could not be resolved to a ZIM download".into(),
                 ));

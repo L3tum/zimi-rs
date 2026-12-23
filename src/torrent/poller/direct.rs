@@ -19,6 +19,47 @@ fn resume_plan(part: &Path) -> Option<u64> {
     (len > 0).then_some(len)
 }
 
+/// How [`open_part`] should position the staged `.part` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartOpen {
+    /// Create-or-truncate — mirrors the old `File::create`
+    /// (O_WRONLY|O_CREAT|O_TRUNC): the fresh / 416-fallback paths.
+    Create,
+    /// Create-or-append — mirrors the old create+append opens: the
+    /// 206-resume and 416-byte-complete paths.
+    Append,
+}
+
+/// Open the staged `.part` file for writing, **refusing to follow a
+/// symlink** at the final path component.
+///
+/// `File::create` (O_CREAT|O_TRUNC) and plain append opens follow
+/// symlinks, so a symlink pre-planted at `<name>.part` would be
+/// truncated/written *through* — and the `remove_file` → create sequence
+/// in [`fresh_fallback`] has a TOCTOU window for a re-plant between the
+/// two calls. On unix, `O_NOFOLLOW` closes both: the open fails with
+/// ELOOP and the error takes the existing per-attempt error path (the
+/// row is marked retryable/error), never silently writing through the
+/// link. The install `rename` was already symlink-safe; this makes
+/// staging match. Non-unix targets keep the previous behavior behind
+/// `cfg` (the service ships Linux containers).
+pub(crate) async fn open_part(part: &Path, mode: PartOpen) -> std::io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    match mode {
+        PartOpen::Create => opts.truncate(true),
+        PartOpen::Append => opts.append(true),
+    };
+    #[cfg(unix)]
+    {
+        // `custom_flags` is an inherent method of std's OpenOptions on
+        // unix (tokio::fs::OpenOptions is a re-export), so no
+        // `OpenOptionsExt` import is needed here.
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(part).await
+}
+
 /// Outcome of a single `stream_part` call.
 #[derive(Debug)]
 struct StreamOutcome {
@@ -185,9 +226,11 @@ async fn fresh_fallback(
             });
         }
     }
-    // Confirmed success — only now discard the stale partial.
+    // Confirmed success — only now discard the stale partial. The
+    // `remove_file` can stay: `open_part`'s O_NOFOLLOW turns a re-planted
+    // symlink in the gap into a hard ELOOP error (S1).
     let _ = std::fs::remove_file(part);
-    let f = tokio::fs::File::create(part).await?;
+    let f = open_part(part, PartOpen::Create).await?;
     Ok(FileStream::Fresh(f, resp2.content_length(), resp2))
 }
 
@@ -279,11 +322,7 @@ async fn stream_part(
                         });
                     }
                 }
-                let f = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(part)
-                    .await?;
+                let f = open_part(part, PartOpen::Append).await?;
                 FileStream::Append(f, from, total, resp)
             }
         }
@@ -317,11 +356,7 @@ async fn stream_part(
                             msg,
                         });
                     }
-                    let f = tokio::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(part)
-                        .await?;
+                    let f = open_part(part, PartOpen::Append).await?;
                     FileStream::Append(f, from, Some(full), resp)
                 }
                 // No `Content-Range`, or full != from (a genuinely changed
@@ -343,7 +378,7 @@ async fn stream_part(
                     });
                 }
             }
-            let f = tokio::fs::File::create(part).await?;
+            let f = open_part(part, PartOpen::Create).await?;
             FileStream::Fresh(f, resp.content_length(), resp)
         }
         (s, _) => {
@@ -870,6 +905,61 @@ mod tests {
     use crate::netguard::{follow_pinned_get, PinnedResponse};
     use crate::testing::dead_pool;
     use crate::torrent::client::{build_download_client, ClientProfile};
+
+    // ── S1: symlink-safe `.part` staging ─────────────────────────────────────
+
+    /// A symlink pre-planted at the `.part` path must NOT be opened
+    /// through: `open_part` fails with ELOOP (both modes), the canary
+    /// target OUTSIDE the zim dir keeps its sentinel content, and a
+    /// fresh regular path still opens and writes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_part_refuses_symlink_and_writes_regular_file() {
+        use super::{open_part, PartOpen};
+        use tokio::io::AsyncWriteExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let zim_dir = tmp.path().join("zims");
+        std::fs::create_dir_all(&zim_dir).unwrap();
+        // Canary file OUTSIDE the zim dir — if the open followed the
+        // symlink, this content would be truncated/overwritten.
+        let canary = tmp.path().join("canary.bin");
+        std::fs::write(&canary, b"sentinel").unwrap();
+        let link = zim_dir.join("evil.zim.part");
+        std::os::unix::fs::symlink(&canary, &link).expect("symlink");
+
+        for mode in [PartOpen::Create, PartOpen::Append] {
+            let err = open_part(&link, mode)
+                .await
+                .expect_err(&format!("{mode:?} on a symlink must fail"));
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ELOOP),
+                "{mode:?} on a symlink must fail with ELOOP, got {err:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&canary).unwrap(),
+            b"sentinel",
+            "the symlink target must be untouched"
+        );
+
+        // A fresh regular path still opens and writes.
+        let fresh = zim_dir.join("good.zim.part");
+        let mut f = open_part(&fresh, PartOpen::Create)
+            .await
+            .expect("fresh regular open must succeed");
+        f.write_all(b"payload").await.unwrap();
+        f.flush().await.unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"payload");
+
+        // Append mode on the now-regular file appends.
+        let mut f = open_part(&fresh, PartOpen::Append)
+            .await
+            .expect("append on a regular file must succeed");
+        f.write_all(b"!").await.unwrap();
+        f.flush().await.unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"payload!");
+    }
 
     // ── B5.4: download-client SSRF / redirect / pinning (wiremock) ───────────
     // The builder-failure path is covered by the

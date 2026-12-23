@@ -3,6 +3,13 @@
 //! `watch_zim_dir` rescans every 10 s as a safety net for new/removed files;
 //! `scan_snapshot_blocking` does the blocking scan+stat (run via
 //! `spawn_blocking`) and `scan_directory` returns just the names.
+//!
+//! **Known accepted behaviors** (documented, not bugs): on a case-sensitive
+//! filesystem, two files differing only in case (`a.zim` / `A.ZIM`) register
+//! as distinct ZIMs, since the name is the file stem; and scan snapshots are
+//! stat-TTL stale by design — cached metadata is trusted for up to the
+//! handle-cache stat TTL (`STAT_TTL_MS`, `zim/mod.rs`) without a re-stat, so
+//! an in-place change may not surface until a later rescan.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -78,7 +85,13 @@ pub(crate) fn scan_snapshot_blocking(dir: &Path) -> Result<Vec<ScanEntry>> {
         let entry = entry.map_err(Error::Io)?;
         let path = entry.path();
 
-        if path.is_file()
+        // entry.file_type() does not follow symlinks (unix): a symlink placed
+        // in the ZIM dir is skipped rather than registering its outside target
+        // (size/existence leak) — mirrors the download side's symlink
+        // rejection (O_NOFOLLOW on every staged `.part` open, see
+        // `torrent::poller::direct::open_part`).
+        // (path.is_file() would follow the link.)
+        if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
             && path
                 .extension()
                 .map(|e| e.eq_ignore_ascii_case("zim"))
@@ -177,5 +190,24 @@ mod tests {
     #[test]
     fn snapshot_entry_missing_file_is_none() {
         assert!(snapshot_entry(Path::new("/nonexistent/a.zim")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_snapshot_skips_symlinked_zim() {
+        // A symlink into the scan dir must NOT register its target (outside
+        // the ZIM dir): size/existence leak, rejected on the download side
+        // for the same reason. A plain .zim in the scan dir still lists.
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scan = dir.path().join("scan");
+        fs::create_dir(&scan).expect("mkdir scan");
+        write_file(dir.path(), "outside.zim"); // real file, outside scan
+        symlink(dir.path().join("outside.zim"), scan.join("link.zim")).expect("symlink");
+        write_file(&scan, "plain.zim");
+
+        let entries = scan_snapshot_blocking(&scan).expect("scan");
+        let names: Vec<&str> = entries.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["plain"], "got: {names:?}");
     }
 }

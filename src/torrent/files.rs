@@ -278,6 +278,12 @@ pub fn verify_zim(path: &Path) -> Result<()> {
 /// The name is spliced directly into a file path under the ZIM directory
 /// (`{name}.part`), so anything with a path separator, `..`, or a leading
 /// dot is rejected. Length is capped at 255 bytes (ext4 NAME_MAX).
+///
+/// Control characters (C0 <0x20 and DEL — includes `\n`/`\r`) are
+/// rejected: `tracing_subscriber`'s fmt layer does not escape interpolated
+/// values, so a stored name with a newline forges extra journald lines,
+/// and control bytes in a filename are pure log-injection / terminal-
+/// escape surface with no legitimate use.
 pub fn validate_download_name(name: &str) -> Result<()> {
     let name = name.trim();
     if name.is_empty() {
@@ -291,6 +297,11 @@ pub fn validate_download_name(name: &str) -> Result<()> {
     if name.contains(['/', '\\', '\0']) {
         return Err(Error::InvalidInput(
             "download name must not contain path separators".into(),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(Error::InvalidInput(
+            "download name must not contain control characters".into(),
         ));
     }
     if name.contains("..") {
@@ -516,6 +527,11 @@ mod tests {
         assert!(validate_download_name("a\\b.zim").is_err());
         assert!(validate_download_name("a\0b.zim").is_err());
         assert!(validate_download_name("a..b.zim").is_err());
+        // Control characters forge extra lines in text logs (S2): rejected.
+        assert!(validate_download_name("bad\nname").is_err());
+        assert!(validate_download_name("bad\rname").is_err());
+        assert!(validate_download_name("bad\u{7}bell").is_err());
+        assert!(validate_download_name("bad\u{7f}del").is_err());
         // leading dot (hidden files, and `.part`-suffix confusion)
         assert!(validate_download_name(".hidden.zim").is_err());
         // empty / whitespace / too long
@@ -527,6 +543,9 @@ mod tests {
         assert!(validate_download_name("zim with spaces.zim").is_ok());
         assert!(validate_download_name("a.b.zim").is_ok());
         assert!(validate_download_name(&"a".repeat(255)).is_ok());
+        // Unicode letters and spaces are legitimate names (S2 must not
+        // reject anything beyond control chars).
+        assert!(validate_download_name("Wikipédia — 维基百科 完整.zim").is_ok());
     }
 
     // ── verify_zim: the corrupt-file guard (H3) ─────────────────────────────
