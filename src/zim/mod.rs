@@ -426,19 +426,15 @@ impl ZimManager {
 
     /// Persist ZIM metadata to the database (upsert).
     ///
-    /// Raw SQL: the statement binds `meta.date` as a loose `Option<String>`
-    /// straight into the `DATE` column, keeps `file_mtime = now()` /
-    /// `updated_at = now()` server-side, and the `ON CONFLICT (name) DO
-    /// UPDATE` arm re-writes `date = $7` — an explicit `NULL` overwrite that
-    /// needs raw SQL (as does `col = now()` in the DO UPDATE arm).
+    /// The statement itself lives in [`crate::db::zims::upsert_zim`] — the
+    /// `zims` repository's batch member (fires no notification itself;
+    /// `resync` fires the catalog channel once for the whole batch after
+    /// the loop is durable). This maps the cached [`ZimMeta`] onto the
+    /// repository's parameter struct and writes the returned row id back
+    /// into the cache.
     // LINT-3 (2026-09 sweep): intentional panic-on-poisoned-lock idiom — grandfathered expect_used.
     #[allow(clippy::expect_used)]
     async fn persist_to_db(&self, meta: &ZimMeta) -> Result<()> {
-        let entry_count = meta.entry_count as i64;
-        let article_count = meta.article_count as i64;
-        let file_size = meta.file_size as i64;
-        let indexed_entries = meta.indexed_entries as i64;
-
         // `zims.date` is a `DATE` column; bind a real date, not the raw
         // metadata string (binding a `&str` into `DATE` is a hard 42804
         // "column is of type date but expression is of type text"). The value
@@ -449,56 +445,28 @@ impl ZimManager {
             .as_deref()
             .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
 
-        let id: Option<i32> = raw::fetch_scalar_optional(
+        let id: Option<i32> = crate::db::zims::upsert_zim(
             &self.db,
-            "INSERT INTO zims (
-                name, display_title, description, language, creator, publisher, date,
-                entry_count, article_count, file_path, file_size, category,
-                index_status, index_progress, indexed_entries, embed_enabled, file_mtime,
-                content_sha256, publisher_sha256, digest_drift
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now(),$17,$18,$19)
-            ON CONFLICT (name) DO UPDATE SET
-                display_title = $2,
-                description = $3,
-                language = $4,
-                creator = $5,
-                publisher = $6,
-                date = $7,
-                entry_count = $8,
-                article_count = $9,
-                file_path = $10,
-                file_size = $11,
-                category = $12,
-                index_status = $13,
-                index_progress = $14,
-                indexed_entries = $15,
-                embed_enabled = $16,
-                file_mtime = now(),
-                content_sha256 = $17,
-                publisher_sha256 = $18,
-                digest_drift = $19,
-                updated_at = now()
-            RETURNING id",
-            |q| {
-                q.bind(&meta.name)
-                    .bind(&meta.display_title)
-                    .bind(&meta.description)
-                    .bind(&meta.language)
-                    .bind(&meta.creator)
-                    .bind(&meta.publisher)
-                    .bind(date)
-                    .bind(entry_count)
-                    .bind(article_count)
-                    .bind(&meta.file_path)
-                    .bind(file_size)
-                    .bind(&meta.category)
-                    .bind(&meta.index_status)
-                    .bind(meta.index_progress)
-                    .bind(indexed_entries)
-                    .bind(meta.embed_enabled)
-                    .bind(&meta.content_sha256)
-                    .bind(&meta.publisher_sha256)
-                    .bind(meta.digest_drift)
+            &crate::db::zims::ZimUpsert {
+                name: &meta.name,
+                display_title: &meta.display_title,
+                description: meta.description.as_deref(),
+                language: &meta.language,
+                creator: meta.creator.as_deref(),
+                publisher: meta.publisher.as_deref(),
+                date,
+                entry_count: meta.entry_count as i64,
+                article_count: meta.article_count as i64,
+                file_path: &meta.file_path,
+                file_size: meta.file_size as i64,
+                category: meta.category.as_deref(),
+                index_status: &meta.index_status,
+                index_progress: meta.index_progress,
+                indexed_entries: meta.indexed_entries as i64,
+                embed_enabled: meta.embed_enabled,
+                content_sha256: meta.content_sha256.as_deref(),
+                publisher_sha256: meta.publisher_sha256.as_deref(),
+                digest_drift: meta.digest_drift,
             },
         )
         .await?;
@@ -551,36 +519,27 @@ impl ZimManager {
                 m.digest_drift = drift;
             }
         }
-        // COALESCE: a claim-less install keeps the previously verified claim
-        // (provenance accumulates across install paths).
-        raw::execute(
-            &self.db,
-            "UPDATE zims SET content_sha256 = $1, \
-             publisher_sha256 = COALESCE($2, publisher_sha256), \
-             digest_drift = $3, updated_at = now() WHERE name = $4",
-            |q| q.bind(sha256).bind(publisher).bind(drift).bind(name),
-        )
-        .await?;
-        // Cross-process invalidation (LISTEN/NOTIFY): the integrity write
-        // above is a low-frequency `zims` mutation, so fire the catalog
-        // channel — a peer's listener converges via `resync()` +
-        // `refresh_from_db` (2026-12 themed review, Architecture H2). Best-
-        // effort: a failed notification only degrades peers to the next
-        // local resync / restart.
-        self.fire_catalog_invalidation().await;
+        // The statement + the catalog fire live in the repository
+        // (`crate::db::zims::set_content_digest`, self-notifying):
+        // COALESCE keeps the previously verified claim (a claim-less
+        // install accumulates provenance rather than clobbering it).
+        crate::db::zims::set_content_digest(&self.db, name, sha256, publisher, drift).await?;
         Ok(())
     }
 
     /// Fire the catalog-invalidation channel (best-effort, never fails the
-    /// caller). Peers' listeners converge via `resync()` +
-    /// [`Self::refresh_from_db`] — see [`crate::db::notify`] for the channel
-    /// contract and the producer inventory.
+    /// caller) — the batch producer's single end-of-batch fire (see the
+    /// batch contract in [`crate::db::zims`]). Peers' listeners converge
+    /// via `resync()` + [`Self::refresh_from_db`] — see
+    /// [`crate::db::notify`] for the channel contract and the producer
+    /// inventory. The statement itself is owned by
+    /// [`crate::db::zims::fire_catalog_invalidation`].
     ///
     /// Exists so the presentation layer (`POST /catalog/match` — the handler
     /// cannot own SQL: the raw-SQL boundary lint) can fire the channel for a
     /// `zims` write it made through `db::zims::apply_catalog_metadata`.
     pub async fn fire_catalog_invalidation(&self) {
-        if let Err(e) = raw::execute(&self.db, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await {
+        if let Err(e) = crate::db::zims::fire_catalog_invalidation(&self.db).await {
             tracing::warn!("failed to fire catalog invalidation notification: {e}");
         }
     }
@@ -1077,10 +1036,7 @@ impl ZimManager {
                 .write()
                 .expect("open-handles lock poisoned")
                 .remove(name);
-            raw::execute(&self.db, "DELETE FROM zims WHERE name = $1", |q| {
-                q.bind(name)
-            })
-            .await?;
+            crate::db::zims::delete_zim_row(&self.db, name).await?;
             tracing::info!("resync: removed ZIM {name}");
             crate::audit::record_on(
                 self.db.clone(),
@@ -1129,18 +1085,17 @@ impl ZimManager {
         }
 
         // Cross-process invalidation (LISTEN/NOTIFY): this resync persisted
-        // catalog membership changes to the shared `zims` table (the DELETE /
-        // upsert statements above are autocommit — all durable by now), so
-        // fire the channel ONCE as a best-effort follow-up; peers rescan the
-        // shared directory and converge via their own `resync()`. A converged
-        // peer resync early-outs (no on-disk change) and fires nothing, so
-        // the notification cannot ping-pong. A failed notification only
-        // degrades peers to the next local resync / restart (see
+        // catalog membership changes to the shared `zims` table (the
+        // repository batch members above — `db::zims::delete_zim_row` /
+        // `upsert_zim` — are autocommit, all durable by now), so fire the
+        // channel ONCE as a best-effort follow-up; peers rescan the shared
+        // directory and converge via their own `resync()`. A converged peer
+        // resync early-outs (no on-disk change) and fires nothing, so the
+        // notification cannot ping-pong. A failed notification only degrades
+        // peers to the next local resync / restart (see
         // `crate::db::notify`).
         if !report.is_empty() {
-            if let Err(e) =
-                raw::execute(&self.db, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await
-            {
+            if let Err(e) = crate::db::zims::fire_catalog_invalidation(&self.db).await {
                 tracing::warn!("failed to fire catalog invalidation notification: {e}");
             }
         }

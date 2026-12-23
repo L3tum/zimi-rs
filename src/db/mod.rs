@@ -42,8 +42,11 @@ pub mod random_article;
 /// Database introspection for `GET /db-stats` (sizes, row estimates,
 /// index validity) — the SQL behind `crate::serve::db_stats`.
 pub mod stats;
-/// `zims`-table writes owned by `POST /catalog/match` (the presentation
-/// layer's one UPDATE, extracted per the raw-SQL boundary rule).
+/// `zims`-table repository: every mutation of the catalog table plus the
+/// `NOTIFY zimservice_catalog` firing contract (self-notifying writes,
+/// transaction-participant / batch-member escape hatches). Raw `INSERT /
+/// UPDATE / DELETE` on `zims` outside this module fails `make
+/// boundary-lint` (rule P6).
 pub mod zims;
 
 pub use pool::Pool;

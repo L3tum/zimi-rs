@@ -19,25 +19,32 @@
 //!   `on_settings` closure wired at the composition root (`startup::`) —
 //!   a full `SettingsCache::reload()` re-read of the whole map.
 //! - [`crate::db::notify::CATALOG_CHANNEL`] — the `zims` table changed.
-//!   Fired from every **low-frequency** `zims` write path (2026-12 themed
-//!   review, Architecture H2 — before this inventory the channel fired
-//!   from exactly one site, so the frequent DB-only mutations left peers
-//!   stale indefinitely under `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1`):
-//!   the download poller's install finalize (integrity record),
-//!   startup/directory `resync` membership persist, the index pipeline's
-//!   run-start write (feed metadata + the `indexing` flip) and its
-//!   terminal flips (`ready` as the last statement of the finalize
-//!   transaction, `error` via `mark_index_error`), the per-ZIM settings
-//!   update (`SettingsCache::update_zim_settings` — last statement of its
-//!   transaction), and `POST /catalog/match` (one fire per applied batch,
-//!   not per row). Deliberately NOT fired from `index_progress` ticks —
-//!   high-frequency transient display state (one write per extraction
-//!   batch); the terminal flips carry the final state (see
-//!   `zim::index::update_progress`). Consumer: the `on_catalog` closure
-//!   wired at the composition root (`startup::`) — `ZimManager::resync()`
-//!   (membership: re-scan + reconcile + persist) followed by
-//!   `ZimManager::refresh_from_db()` over the known names (field
-//!   convergence — `resync` early-outs when the disk snapshot is
+//!   Since the 2026-12 themed review (Architecture M1) every `zims`
+//!   mutation is owned by the `zims` repository (`crate::db::zims`) and
+//!   the fire travels *inside* that layer, so a writer cannot forget it:
+//!   self-notifying mutations (integrity record via
+//!   `db::zims::set_content_digest` — the download poller's install
+//!   finalize; run-start via `db::zims::mark_index_run_start`; the error
+//!   flip via `db::zims::mark_index_error`; the per-ZIM settings update
+//!   via `db::zims::update_zim_settings` — last statement of its
+//!   transaction), transaction participants (`db::zims::
+//!   mark_index_ready_in_tx` — the `ready` flip as part of the index
+//!   finalize transaction, fired by that transaction's owner as its last
+//!   statement), and batch members (`db::zims::upsert_zim` /
+//!   `delete_zim_row` / `apply_catalog_metadata` — silent inside the
+//!   loop; the producer fires once after the batch is durable:
+//!   startup/directory `resync` membership persist and `POST
+//!   /catalog/match`, one fire per applied batch, not per row). Before
+//!   the H2 inventory the channel fired from exactly one site, so the
+//!   frequent DB-only mutations left peers stale indefinitely under
+//!   `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1`. Deliberately NOT fired from
+//!   `index_progress` ticks — high-frequency transient display state (one
+//!   write per extraction batch); the terminal flips carry the final
+//!   state (see `db::zims::update_index_progress`). Consumer: the
+//!   `on_catalog` closure wired at the composition root (`startup::`) —
+//!   `ZimManager::resync()` (membership: re-scan + reconcile + persist)
+//!   followed by `ZimManager::refresh_from_db()` over the known names
+//!   (field convergence — `resync` early-outs when the disk snapshot is
 //!   unchanged, so DB-only row writes would never surface without the
 //!   refresh step).
 //!

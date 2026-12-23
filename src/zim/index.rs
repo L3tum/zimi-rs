@@ -341,26 +341,17 @@ async fn run_index(
 }
 
 /// Mark a ZIM's indexing as failed (best-effort; never masks the original
-/// error). The old code checked out a client and swallowed both the
-/// checkout and the write failure — a single builder call (which folds
-/// acquire + execute into one result) is the same best-effort shape. Also
-/// fires the catalog-invalidation channel best-effort (2026-12 themed
-/// review, Architecture H2): the `error` write is a low-frequency `zims`
-/// mutation peers must converge.
+/// error). The write + the catalog-invalidation fire are one unit inside
+/// the repository ([`crate::db::zims::mark_index_error`] — 2026-12 themed
+/// review, Architecture H2/M1: the `error` write is a low-frequency `zims`
+/// mutation peers must converge, and the fire now travels with the write).
 /// `reason` is the error text shown in `/list` and the Library card under
 /// the error badge; clamped to 2 KiB of chars (a driver's full request dump
 /// must not bloat the row — `chars`, not bytes, so the slice is a char
 /// boundary by construction).
 async fn mark_index_error(pool: &Pool, meta: &crate::zim::ZimMeta, reason: &str) {
     let reason: String = reason.chars().take(2048).collect();
-    let _ = raw::execute(
-        pool,
-        "UPDATE zims SET index_status = 'error', index_error = $2, updated_at = now() \
-         WHERE name = $1",
-        |q| q.bind(&meta.name).bind(&reason),
-    )
-    .await;
-    let _ = raw::execute(pool, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await;
+    crate::db::zims::mark_index_error(pool, &meta.name, &reason).await;
     // Audit the indexing failure. This is the single choke point where a
     // ZIM's `index_status` becomes `error` (the reason already carries the
     // `{:#}` anyhow chain, truncated upstream), so every failed run is
@@ -1266,7 +1257,11 @@ fn escape_copy_text_into(out: &mut String, s: &str) {
     }
 }
 
-/// Update the ZIM row with metadata and indexing status.
+/// Update the ZIM row with metadata and indexing status — the pipeline's
+/// wrapper over the repository's run-start flip
+/// ([`crate::db::zims::mark_index_run_start`], self-notifying: run start
+/// is a low-frequency `zims` mutation peers converge via resync +
+/// `refresh_from_db` — 2026-12 themed review, Architecture H2/M1).
 #[allow(clippy::too_many_arguments)] // one parameter per SQL column
 async fn update_zim_status(
     pool: &Pool,
@@ -1279,63 +1274,32 @@ async fn update_zim_status(
     date: &Option<NaiveDate>,
     article_count: u64,
 ) -> Result<()> {
-    raw::execute(
+    crate::db::zims::mark_index_run_start(
         pool,
-        "UPDATE zims SET display_title = $1, language = $2, description = $3, creator = $4, \
-         publisher = $5, date = $6, article_count = $7, index_status = 'indexing', \
-         index_progress = 0.0, index_error = NULL, updated_at = now() WHERE name = $8",
-        |q| {
-            q.bind(title)
-                .bind(language)
-                .bind(description.clone())
-                .bind(creator.clone())
-                .bind(publisher.clone())
-                .bind(date.as_ref().cloned())
-                .bind(article_count as i64)
-                .bind(&meta.name)
-        },
+        &meta.name,
+        title,
+        language,
+        description,
+        creator,
+        publisher,
+        date,
+        article_count,
     )
-    .await?;
-    // Cross-process invalidation (LISTEN/NOTIFY): run start is a
-    // low-frequency `zims` mutation (feed metadata + the `indexing` flip),
-    // so fire the catalog channel best-effort after the write lands —
-    // peers converge via resync + `refresh_from_db` (2026-12 themed review,
-    // Architecture H2).
-    if let Err(e) = raw::execute(pool, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await {
-        tracing::warn!("failed to fire catalog invalidation notification: {e}");
-    }
-    Ok(())
+    .await
 }
 
-/// Update indexing progress.
-///
-/// Deliberately fires NO catalog-invalidation notification (2026-12 themed
-/// review, Architecture H2): progress ticks are high-frequency transient
-/// display state (one UPDATE per extraction batch), so propagating each one
-/// would make every in-process progress write trigger a full listener pass
-/// (resync + `refresh_from_db`) on every connected process. Peers converge
-/// on the terminal states instead — run start (`update_zim_status`) and the
-/// ready/error flips fire the channel.
+/// Update indexing progress — the pipeline's wrapper over
+/// [`crate::db::zims::update_index_progress`]. Deliberately fires NO
+/// catalog-invalidation notification (high-frequency transient display
+/// state; the full rationale is documented on the repository function —
+/// 2026-12 themed review, Architecture H2).
 async fn update_progress(
     pool: &Pool,
     meta: &crate::zim::ZimMeta,
     progress: f64,
     completed: u64,
 ) -> Result<()> {
-    // `index_progress` is `REAL`: bind the Rust `f32` (the `::float8` cast is
-    // a no-op widening; Postgres stores it as REAL exactly as the old raw SQL).
-    raw::execute(
-        pool,
-        "UPDATE zims SET index_progress = $1::float8, indexed_entries = $2, updated_at = now() \
-         WHERE name = $3",
-        |q| {
-            q.bind(progress as f32)
-                .bind(completed as i64)
-                .bind(&meta.name)
-        },
-    )
-    .await?;
-    Ok(())
+    crate::db::zims::update_index_progress(pool, &meta.name, progress, completed).await
 }
 
 /// Mark indexing as complete.
@@ -1389,18 +1353,15 @@ async fn finalize_zim(
         .await?;
     }
 
-    // Ready-flip on the same transaction.
-    raw::execute(
-        &mut *tx,
-        "UPDATE zims SET index_status = 'ready', index_progress = 1.0, index_error = NULL, \
-         indexed_entries = $1, indexed_at = now(), updated_at = now() WHERE name = $2",
-        |q| q.bind(total as i64).bind(&meta.name),
-    )
-    .await?;
+    // Ready-flip on the same transaction — the repository's transaction
+    // participant (escape hatch: the statement lives in `db::zims`, it
+    // runs here because the transaction also prunes `articles` /
+    // `qid_index`). Its documented obligation is the fire below.
+    crate::db::zims::mark_index_ready_in_tx(&mut tx, &meta.name, total).await?;
     // Cross-process invalidation (LISTEN/NOTIFY): last statement of the
     // transaction, delivered on commit — peers converge the `ready` state
     // only for a committed run (2026-12 themed review, Architecture H2).
-    raw::execute(&mut *tx, crate::db::notify::NOTIFY_CATALOG_SQL, |q| q).await?;
+    crate::db::zims::fire_catalog_invalidation(&mut *tx).await?;
     tx.commit().await.map_err(Error::Database)?;
 
     tracing::info!(
