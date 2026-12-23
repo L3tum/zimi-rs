@@ -47,6 +47,22 @@ export default [
   { ignores: ['node_modules/**'] },
   js.configs.recommended,
   {
+    // Rules for every lint target (common.js, the page scripts, the CSS
+    // CLI, tests/web). eqeqeq in 'smart' mode: every loose comparison in
+    // this repo is `x == null` / `x != null` — the idiom meaning "null or
+    // undefined", which 'smart' permits (as it permits same-type literal
+    // comparisons); anything looser than === elsewise is an error.
+    rules: { eqeqeq: ['error', 'smart'] },
+  },
+  // Recorded consistency nit, deliberately NOT turned into a rule
+  // (2026-12 review): web/index.js and web/search.js style a few nodes
+  // inline (`el.style.x = …` / `style="…"` in template HTML) while the
+  // rest of the UI styles through CSS classes, and web/check-css.mjs
+  // parses the stylesheets only — inline styles sit outside every
+  // existing check. No eslint core rule covers inline style usage and a
+  // no-restricted-syntax selector would red the two files today, so the
+  // fix belongs in web/** (restyle or whitelist there), not here.
+  {
     // The shared helper script. Browser globals only: it DECLARES the
     // commonJsGlobals it hands to the pages (see the page block's `ignores`).
     files: ['web/common.js'],

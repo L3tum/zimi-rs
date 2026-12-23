@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::settings::{SettingsCache, EMBED_DEFAULT_HNSW_THRESHOLD, KEY_EMBEDDING_HNSW_THRESHOLD};
 
 use crate::embed::auto_loop::build_probe_within_backoff;
+use crate::util::now_unix_secs;
 
 /// Minimum number of embedded vectors before `run_pipeline` attempts a
 /// vector-index build on completion (H2). Kept at 1 to preserve the original
@@ -151,15 +152,6 @@ pub struct VectorIndexSnapshot {
 /// degradation note (which only depends on the 10k-row threshold) cannot
 /// meaningfully change in that window.
 pub const VECTOR_INDEX_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// Current unix seconds (0 when the system clock is pre-epoch — never in
-/// practice).
-pub(crate) fn now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 /// Freshness decision for a cached snapshot (see [`VECTOR_INDEX_SNAPSHOT_TTL`])
 /// — pure over `(snapshot age, now)` so it is unit-pinnable.

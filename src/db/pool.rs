@@ -29,11 +29,33 @@ pub type Pool = PgPool;
 /// promoted to `SslMode::VerifyFull` in `connect_options`, which additionally
 /// validates the server certificate's hostname.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TlsMode {
+pub(crate) enum TlsMode {
     /// No TLS (plain connection)
     None,
     /// TLS required (native-root chain validation, no hostname check)
     Tls,
+}
+
+/// The `sslmode=` values of a DSN's query, in order — the single place the
+/// query string is parsed for TLS decisions. `split_once('?')` keeps the
+/// *entire* remainder after the first `?` (so an accidental second `?` in
+/// the query does not drop a later `sslmode` — B2); the driver applies the
+/// same first-`?` rule. The *first* value is the one every mode decision
+/// reads ([`sslmode_value`]); [`normalize_sslmode`] rewrites every `off`
+/// alias it finds.
+fn sslmode_values(dsn: &str) -> impl Iterator<Item = &'_ str> + '_ {
+    let query = dsn.split_once('?').map(|(_, q)| q).unwrap_or("");
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(key, _)| *key == "sslmode")
+        .map(|(_, value)| value)
+}
+
+/// The value of the *first* `sslmode=` query pair — what the TLS-mode
+/// decision and the `verify-full` promotion read.
+fn sslmode_value(dsn: &str) -> Option<&str> {
+    sslmode_values(dsn).next()
 }
 
 /// Parse the DATABASE_URL to determine the appropriate TLS mode.
@@ -47,34 +69,24 @@ pub enum TlsMode {
 ///
 /// The `+tls` schemes are rewritten to their plain form for the driver in
 /// [`driver_dsn`] — sqlx only accepts `postgres://` / `postgresql://`.
-pub fn tls_mode_from_dsn(dsn: &str) -> Result<TlsMode> {
+pub(crate) fn tls_mode_from_dsn(dsn: &str) -> Result<TlsMode> {
     // Check for explicit TLS scheme
     if dsn.starts_with("postgres+tls://") || dsn.starts_with("postgresql+tls://") {
         return Ok(TlsMode::Tls);
     }
-
-    // Extract sslmode from query parameters. `split_once('?')` keeps the
-    // *entire* remainder after the first `?` (so an accidental second `?` in
-    // the query does not drop a later `sslmode` — B2); the driver applies the
-    // same first-`?` rule.
-    let query = dsn.split_once('?').map(|(_, q)| q).unwrap_or("");
-    for pair in query.split('&') {
-        if let Some((key, value)) = pair.split_once('=') {
-            if key == "sslmode" {
-                return match value.to_lowercase().as_str() {
-                    "disable" | "off" => Ok(TlsMode::None),
-                    "require" | "verify-ca" | "verify-full" => Ok(TlsMode::Tls),
-                    other => Err(Error::Config(format!(
-                        "Unsupported sslmode: '{other}'. Supported values: disable, require, \
-                        verify-ca, verify-full"
-                    ))),
-                };
-            }
-        }
+    let value = match sslmode_value(dsn) {
+        Some(v) => v.to_lowercase(),
+        // No sslmode specified — plain connection
+        None => return Ok(TlsMode::None),
+    };
+    match value.as_str() {
+        "disable" | "off" => Ok(TlsMode::None),
+        "require" | "verify-ca" | "verify-full" => Ok(TlsMode::Tls),
+        other => Err(Error::Config(format!(
+            "Unsupported sslmode: '{other}'. Supported values: disable, require, \
+            verify-ca, verify-full"
+        ))),
     }
-
-    // No sslmode specified — plain connection
-    Ok(TlsMode::None)
 }
 
 /// sqlx's `PgConnectOptions::from_str` rejects libpq-style `sslmode=off`
@@ -85,6 +97,14 @@ fn normalize_sslmode(dsn: &str) -> String {
     let Some((head, query)) = dsn.split_once('?') else {
         return dsn.to_string();
     };
+    // Without an `off`-aliased `sslmode` pair nothing changes, and rebuilding
+    // a query with no such pair is the identity (split/join on `&`) — return
+    // the DSN untouched. The membership test is the shared parse: every
+    // `sslmode` pair counts here (the driver sees all of them), so this
+    // checks the values iterator, not just the first.
+    if !sslmode_values(dsn).any(|v| v.to_lowercase() == "off") {
+        return dsn.to_string();
+    }
     let rebuilt = query
         .split('&')
         .map(|pair| {
@@ -101,19 +121,11 @@ fn normalize_sslmode(dsn: &str) -> String {
 }
 
 /// Whether the DSN explicitly requests full certificate + hostname
-/// verification (`sslmode=verify-full`, case-insensitive). Uses the same
-/// first-`?` query rule as [`tls_mode_from_dsn`] so an accidental second `?`
-/// does not drop a later `sslmode` (see the B2 tests).
+/// verification (`sslmode=verify-full`, case-insensitive). Reads the first
+/// `sslmode` pair through [`sslmode_value`] (the shared first-`?` rule —
+/// see the B2 tests).
 fn dsn_has_verify_full(dsn: &str) -> bool {
-    let query = dsn.split_once('?').map(|(_, q)| q).unwrap_or("");
-    for pair in query.split('&') {
-        if let Some((key, value)) = pair.split_once('=') {
-            if key == "sslmode" {
-                return value.eq_ignore_ascii_case("verify-full");
-            }
-        }
-    }
-    false
+    sslmode_value(dsn).is_some_and(|v| v.eq_ignore_ascii_case("verify-full"))
 }
 
 /// The `PgSslMode` to pin for a validated [`TlsMode`], given the original DSN.

@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::db::pool::Pool;
 use crate::db::raw;
@@ -15,6 +15,7 @@ use crate::embed::vector_index::{
     should_spawn_build, vector_index_state, IndexBuildPrefilter, VectorIndexState,
     INDEX_BUILD_TIMEOUT_SECS, MIN_INDEX_BUILD_ROWS,
 };
+use crate::util::now_unix_secs;
 
 /// Shared backoff between vector-index build attempts (probe + build),
 /// enforced for BOTH build paths — the `auto_embed_loop` early-build and the
@@ -31,13 +32,6 @@ const BUILD_BACKOFF_SECS: u64 = 600;
 /// keeps a clock skew / wrap safe (treated as "not yet eligible").
 pub(crate) fn build_probe_allowed(last_probe_secs: u64, now_secs: u64) -> bool {
     last_probe_secs == 0 || now_secs.saturating_sub(last_probe_secs) >= BUILD_BACKOFF_SECS
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// Read-only check of the shared vector-index build-probe backoff: returns

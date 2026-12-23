@@ -1,0 +1,35 @@
+# Preventive guard, not a restyle — every value below records a convention
+# the repo already follows (rustfmt, eslint max-len scope, existing files).
+#
+# The one setting that actually protects the repo: trim_trailing_whitespace
+# is OFF. Several Rust string literals use `\` line-continuations whose
+# trailing space BEFORE the backslash is part of the emitted text (SQL and
+# log strings — see AGENTS.md, "Gotcha: trailing whitespace is
+# load-bearing — never bulk-strip it"). An editor that trims on save
+# silently corrupts them; `cargo fmt` does not re-add the spaces.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = false
+
+[*.rs]
+indent_style = space
+indent_size = 4
+
+[*.{js,mjs}]
+indent_style = space
+indent_size = 2
+
+[*.{yml,yaml}]
+indent_style = space
+indent_size = 2
+
+[*.sh]
+indent_style = space
+indent_size = 2
+
+[Makefile]
+indent_style = tab

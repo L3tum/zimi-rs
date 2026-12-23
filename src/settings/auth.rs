@@ -139,14 +139,12 @@ const ADMIN_HASH_ITERATIONS: u32 = 100_000;
 /// legitimate legacy hash, low enough to bound the worst case to ~1s.
 const SHA2_LEGACY_ITERATION_CAP: u32 = 1_000_000;
 
-pub(crate) fn hex_encode(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 2);
-    for byte in b {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{byte:02x}");
-    }
-    s
-}
+/// Bytes → lowercase hex: the implementation lives in [`crate::util`] with
+/// the crate's other shared text helpers. Re-exported at this path so the
+/// existing `settings::auth::hex_encode` call sites (qbit fingerprint in
+/// `torrent`, legacy `sha2:` hashing below) keep resolving; new code should
+/// use `crate::util::hex_encode` directly.
+pub(crate) use crate::util::hex_encode;
 
 /// Hex-decode `s` (case-insensitive hex digits, even length); `None` on
 /// any non-hex input or odd length. Shared with the SEC-L5 at-rest path
