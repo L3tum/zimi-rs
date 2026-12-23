@@ -11,6 +11,11 @@ downloads/
 *.zim
 !tests/fixtures/*.zim
 !fuzz/corpus/**/*.zim
+# cargo-fuzz writes crashes/corpus found by the fuzzer here; the committed
+# seeds under fuzz/corpus/ are deliberate, a found crash is not (it goes to
+# the fuzz issue, not the tree).
+fuzz/artifacts/
+fuzz/sessions/
 
 # Config (may contain secrets)
 config.toml

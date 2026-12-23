@@ -74,8 +74,14 @@ jobs:
           # the VERSION fallback handles it. Non-empty must be
           # v?MAJOR.MINOR.PATCH with optional -prerelease/+build metadata.
           # (The raw tag is deliberately not echoed: it is untrusted text.)
+          # `-z` matters: grep -E matches PER LINE by default, so a tag like
+          # "v1.0.0\n<anything>" satisfies `^...$` on its first line and slips
+          # the guard (the value cannot reach the shell as code — it arrives
+          # through env and is only ever quoted as "$TAG" — but a multi-line
+          # tag would still flow into --build-arg and the stamped version).
+          # NUL-terminating makes ^...$ anchor the WHOLE value.
           if [ -n "$TAG" ] \
-            && ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+            && ! printf '%s\0' "$TAG" | grep -Eqz '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
             echo "release tag is not v?X.Y.Z[-pre][+build] — refusing to build" >&2
             exit 1
           fi

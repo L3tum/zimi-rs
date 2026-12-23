@@ -691,6 +691,17 @@ a **pid-scoped** subdirectory under the system temp dir (SEC low). They contain
 no secrets, and the per-process scoping means two processes can never share (or
 clobber) a checkpoint path for the same ZIM name.
 
+### Dependency advisories (RustSec)
+
+CI runs `cargo audit` against the RustSec advisory DB as a blocking job
+(`ci.yml`'s `audit`). Advisories that a version bump cannot clear are
+accepted **in writing** rather than silenced ad hoc:
+[`docs/rustsec-accepted-risk.md`](docs/rustsec-accepted-risk.md) records, per
+advisory, why it is unreachable from the compiled graph or bounded in
+practice, what would revisit it, and the verification commands behind each
+claim. Read that memo before adding an `--ignore` — an `--ignore` with no
+entry in it is an undocumented risk acceptance.
+
 ## Architecture
 
 ```

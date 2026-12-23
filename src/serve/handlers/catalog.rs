@@ -365,6 +365,13 @@ pub async fn catalog_match(
         // applied writes — peers converge via their listener (resync +
         // `refresh_from_db`). One NOTIFY for the whole batch, not one per
         // matched row.
+        //
+        // REQUIRED, not redundant: `db::zims::apply_catalog_metadata` is a
+        // documented SILENT batch member (its doc comment states the
+        // contract) — it deliberately fires nothing, so this call is the
+        // only invalidation for the whole loop. Deleting it as a duplicate
+        // re-opens Architecture M1: every peer keeps serving stale catalog
+        // metadata while all in-process tests stay green.
         state.zims.fire_catalog_invalidation().await;
     }
     crate::audit::request(

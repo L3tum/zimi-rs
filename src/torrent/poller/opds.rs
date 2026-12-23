@@ -51,7 +51,8 @@ impl DownloadPoller {
         // the side that fetched. Worst-case feed staleness for the check
         // becomes the shared one-hour TTL when the browser populated the
         // cache just before a check cycle — accepted for a feed that
-        // changes on the scale of days (PLAN.md review decisions).
+        // changes on the scale of days (2026-11 review decisions; the closed
+        // plan that recorded them was removed from the tree).
         let feed: Vec<OpdsEntry> = match self.feed_cache.fresh(&url) {
             Some((cached, _)) => entries_to_feed(&cached),
             None => {

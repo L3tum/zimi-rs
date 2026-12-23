@@ -141,7 +141,7 @@ impl ZimDigest {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(b64_decode_32)
-            .map(|b| hex_bytes(&b));
+            .map(|b| crate::util::hex_encode(&b));
         match (hex_val, b64_val) {
             (Some(a), Some(b)) => (a == b).then_some(a),
             (a, b) => a.or(b),
@@ -187,16 +187,6 @@ fn b64_decode_32(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     bytes.try_into().ok()
-}
-
-/// Bytes → 64 lowercase hex characters (the crate formats hex with local
-/// helpers; no hex dependency).
-fn hex_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 /// An available update for a locally-installed ZIM.
@@ -519,7 +509,8 @@ pub struct CatalogCache {
 /// the cache just before a poller check, the update check's worst-case
 /// feed staleness is the shared [`CATALOG_CACHE_TTL`] (one hour) instead
 /// of its own cadence — accepted for a feed that changes on the scale of
-/// days (documented trade-off, PLAN.md review decisions).
+/// days (documented trade-off; the 2026-11 review round that set it —
+/// the closed plan that recorded it was removed from the tree).
 #[derive(Debug, Default)]
 pub struct FeedCache(std::sync::Mutex<Option<CatalogCache>>);
 

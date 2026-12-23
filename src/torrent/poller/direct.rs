@@ -616,11 +616,9 @@ pub(super) fn sha256_file(path: &Path) -> Result<String> {
         }
         h.update(&buf[..n]);
     }
-    let mut s = String::with_capacity(64);
-    for b in h.finalize() {
-        s.push_str(&format!("{b:02x}"));
-    }
-    Ok(s)
+    // Same single hex helper as the rest of the crate (2026-12 review:
+    // bytes→hex was open-coded in three places).
+    Ok(crate::util::hex_encode(&h.finalize()))
 }
 
 /// Post-stream finalize for a direct download (TEST-5 seam, extracted from
