@@ -1,6 +1,6 @@
 /* exported apiFetch, apiJson, esc, fillSelect, fmtBytes, fmtDate, fmtEta,
-   fmtNum, snippetHtml, startPoll, toast, zimControls, deriveCategory,
-   deriveLanguage, effectiveCategory, stubTitle,
+   fmtNum, fmtRelTime, html, raw, snippetHtml, startPoll, toast, zimControls,
+   deriveCategory, deriveLanguage, effectiveCategory, stubTitle,
    TEXT_FILTER_DEBOUNCE_MS */
 'use strict';
 
@@ -21,6 +21,47 @@ const TEXT_FILTER_DEBOUNCE_MS = 150;
 function esc(s) {
   const map = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'};
   return String(s ?? '').replace(/[&<>"']/g, c => map[c]);
+}
+
+// ── Default-escaping HTML templates ────────────────────────────────
+// `html` is a tagged template that escapes every interpolation through
+// `esc()` by default: a forgotten opt-out renders inert text, where a
+// forgotten `esc()` used to inject markup (the CSP is a backstop, not the
+// design). Interpolating a nested html`` result does NOT double-escape —
+// those are marked safe and pass through verbatim. Everything else must
+// be an explicit `raw()` at the call site to pass unescaped, so a full
+// audit of the opt-outs is one grep for `raw(`.
+//
+// Value rules match the pre-migration sinks exactly: esc()'d interpolations
+// behave as before, arrays flatten item-by-item (a drop-in for
+// `rows.map(…).join('')`), null/undefined render as '' and numbers as
+// String(). The result is a String subclass, so assigning it to innerHTML
+// (or joining it) behaves like the plain string it is.
+//
+// Page scripts pull these off `window` (`var { html, raw } = window;`):
+// they are classic-script globals, but a top-level `const`/`let` alias with
+// the same name would collide with the function declaration (SyntaxError),
+// which is why pages use a `var` alias.
+class SafeMarkup extends String {}
+
+// Explicit opt-out: interpolate `s` verbatim. Never call this on
+// server-controlled data — it is the one door back to raw innerHTML.
+function raw(s) {
+  return new SafeMarkup(String(s ?? ''));
+}
+
+function html(strings, ...values) {
+  if (!strings || !strings.raw) {
+    throw new TypeError('html is a tagged template helper: html`…`');
+  }
+  const piece = (v) => {
+    if (Array.isArray(v)) return v.map(piece).join('');
+    if (v instanceof SafeMarkup) return String(v);
+    return esc(v);
+  };
+  let out = strings[0];
+  for (let i = 0; i < values.length; i++) out += piece(values[i]) + strings[i + 1];
+  return new SafeMarkup(out);
 }
 
 // ── Auth token (password mode) ─────────────────────────────────────────────
@@ -88,6 +129,43 @@ function fmtEta(s) {
   return Math.floor(s/3600) + 'h ' + Math.floor(s%3600/60) + 'm';
 }
 
+// ── Relative time (one engine, two output styles) ─────────────────────
+// Shared by the activity log page (style 'long') and the library's
+// Recent-activity strip (style 'compact'). The engine — parse, future
+// clamp, thresholds (<45 s now / minutes < 1 h / hours < 24 h / days,
+// all rounded) — is one implementation now; only the renderings below
+// differ, and they differ deliberately:
+//   long    — full words ('10 min ago'); >= 7 days renders an absolute
+//             date instead of '312 d ago' (a full-page log has room and
+//             old rows deserve a date); an unparseable ts falls back to
+//             fmtDate's passthrough of the raw string.
+//   compact — tight labels ('10m ago'), no 7-day cap (the strip cell is
+//             narrow and its rows are the newest events anyway); an
+//             unparseable ts renders '' (the strip is chrome, not data).
+// Output is PLAIN text: escaping is the caller's html`` sink or
+// textContent's job (the activity page's old formatter returned esc()'d
+// text, which its 30 s repaint loop then double-escaped as DOM text).
+const _REL_STYLES = {
+  long: { now: 'just now', units: [' min ago', ' h ago', ' d ago'],
+    capDays: 7, absolute: fmtDate },
+  compact: { now: 'now', units: ['m ago', 'h ago', 'd ago'],
+    capDays: Infinity, absolute: () => '' },
+};
+function fmtRelTime(iso, style) {
+  const st = _REL_STYLES[style];
+  if (!st) throw new TypeError('fmtRelTime: unknown style ' + style);
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return st.absolute(iso);
+  const secs = Math.max(0, (Date.now() - t) / 1000);
+  if (secs < 45) return st.now;
+  if (secs < 3600) return Math.round(secs / 60) + st.units[0];
+  if (secs < 86400) return Math.round(secs / 3600) + st.units[1];
+  if (st.capDays !== Infinity && secs >= st.capDays * 86400) {
+    return st.absolute(iso);
+  }
+  return Math.round(secs / 86400) + st.units[2];
+}
+
 // ── Toast notifications ──────────────────────────────────────────────────
 // Errors hold the screen ~10 s (they often carry the server's only copy of
 // the message) and dismiss on click; ok toasts use the short cadence.
@@ -146,7 +224,8 @@ function startPoll({ intervalMs, maxIntervalMs = 60000, tick, onDone }) {
 function fillSelect(sel, values) {
   const cur = sel.value;
   sel.innerHTML = '<option value="">All</option>' +
-    values.map(v => `<option value="${esc(v)}"${cur === v ? ' selected' : ''}>${esc(v)}</option>`)
+    values.map(v =>
+      html`<option value="${v}"${cur === v ? ' selected' : ''}>${v}</option>`)
       .join('');
 }
 
@@ -243,15 +322,19 @@ if (_toastEl) _toastEl.addEventListener('click', toast.dismiss);
 // delegated in web/index.js). `ready`/`indexing` cards keep the row clean —
 // re-indexing a ready ZIM is a deliberate operator act via the API/CLI.
 function zimControls(z) {
+  // Static tail hoisted as an explicit raw() opt-out so the button stays a
+  // single html`` template (`html\`…\` + 'tail'` would concatenate to a
+  // plain string, which an outer html`` sink then re-escapes).
+  const btnTail =
+    raw('title="Index this ZIM now (in-process, no restart needed)">Index</button>');
   const indexBtn = z.index_status === 'pending' || z.index_status === 'error'
-    ? `<button class="btn btn-primary btn-xs" data-index="${esc(z.name)}" ` +
-      'title="Index this ZIM now (in-process, no restart needed)">Index</button>'
+    ? html`<button class="btn btn-primary btn-xs" data-index="${z.name}" ${btnTail}`
     : '';
-  return `
+  return html`
       <label class="toggle" title="Enable semantic (embedding) search for this ZIM">
         <input type="checkbox"
-          aria-label="Enable embedding search for ${esc(z.name)}"
-          data-embed="${esc(z.name)}" ${z.embed_enabled ? 'checked' : ''}>
+          aria-label="Enable embedding search for ${z.name}"
+          data-embed="${z.name}" ${z.embed_enabled ? 'checked' : ''}>
         <span class="slider"></span>
       </label>
       <span title="Embedding">embed</span>${indexBtn}`;

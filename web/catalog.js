@@ -8,6 +8,11 @@ const CATALOG_PAGE_SIZE = 100;
 // (ms) — same pattern as the library page's in-flight polling.
 const DL_POLL_INTERVAL_MS = 5000;
 
+// Shared helper from web/common.js (classic-script global). The `var`
+// alias is load-bearing: a `const`/`let` alias of the same name collides
+// with common.js's function declaration in the shared global scope.
+var { html } = window;
+
 // Catalog page: browse the configured OPDS (Kiwix) catalog, filter it, and
 // queue downloads for entries not yet in the local library.
 //
@@ -47,32 +52,31 @@ function stateOf(e) {
 function badge(e) {
   const s = stateOf(e);
   if (s === 'downloaded')
-    return '<span class="badge badge-downloaded">&#10003; Downloaded</span>';
+    return html`<span class="badge badge-downloaded">&#10003; Downloaded</span>`;
   if (s === 'queued')
-    return '<span class="badge badge-queued">Queued…</span>';
-  return '<span class="badge badge-available">Available</span>';
+    return html`<span class="badge badge-queued">Queued…</span>`;
+  return html`<span class="badge badge-available">Available</span>`;
 }
 
 function rowOf(e) {
   const cat = e._cat;
   const lang = e._lang;
   const s = stateOf(e);
-  const badges =
-    (cat ? `<span class="badge badge-lang">${esc(cat)}</span> ` : '')
-    + (lang ? `<span class="badge badge-lang">${esc(lang)}</span>` : '');
+  const badges = html`${cat ? html`<span class="badge badge-lang">${cat}</span> ` : ''}${
+    lang ? html`<span class="badge badge-lang">${lang}</span>` : ''}`;
   const action = s === 'downloaded'
     ? ''
-    : `<button class="btn btn-primary dl-btn"
-        data-url="${esc(e.download_url)}" ${s === 'queued' ? 'disabled' : ''}>
+    : html`<button class="btn btn-primary dl-btn"
+        data-url="${e.download_url}" ${s === 'queued' ? 'disabled' : ''}>
         ${s === 'queued' ? 'Queued…' : 'Download'}
       </button>`;
-  return `
+  return html`
     <tr>
       <td>
-        <div class="t-title">${esc(e.title)}</div>
-        <div class="t-name" title="${esc(e.name)}">${esc(e.name)}</div>
+        <div class="t-title">${e.title}</div>
+        <div class="t-name" title="${e.name}">${e.name}</div>
       </td>
-      <td class="t-updated" title="${esc(e.updated || '')}">${esc(fmtDate(e.updated))}</td>
+      <td class="t-updated" title="${e.updated || ''}">${fmtDate(e.updated)}</td>
       <td>${badges}${badge(e)}</td>
       <td>${action}</td>
     </tr>`;

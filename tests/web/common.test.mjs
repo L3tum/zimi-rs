@@ -525,3 +525,102 @@ test('startPoll: stop() clears the pending timer', async (t) => {
   await timers.flush(1000);
   assert.equal(ticks, 0, 'no tick ran after stop');
 });
+
+// ── html / raw (the shared escape-by-default markup engine) ────────────
+
+const hostile = `<img src=x onerror="alert(1)"> & '"`;
+
+test('html: escapes & < > " \' in every interpolation', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  const out = String(w.html`<td>${'&<>"\''}</td>`);
+  assert.equal(out, '<td>&amp;&lt;&gt;&quot;&#39;</td>');
+});
+test('html: hostile data cannot break out of its text/attr context', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(
+    String(w.html`<span title="${hostile}">${hostile}</span>`),
+    '<span title="&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &#39;&quot;">'
+      + '&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &#39;&quot;</span>');
+});
+test('html: non-string values coerce like template literals', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(String(w.html`<i>${7}${7.5}${false}</i>`), '<i>77.5false</i>');
+});
+test('html: nested html fragments pass through unescaped (no double-escape)', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  const inner = w.html`<b>${'<x>'}</b>`;
+  assert.equal(String(w.html`<p>${inner}</p>`), '<p><b>&lt;x&gt;</b></p>');
+});
+test('html: arrays flatten with no separators; nested arrays too', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  const items = ['a', 'b'].map((s) => w.html`<li>${s}</li>`);
+  assert.equal(
+    String(w.html`<ul>${items}${[w.raw('<em>'), ['x', w.raw('</em>')]]}</ul>`),
+    '<ul><li>a</li><li>b</li><em>x</em></ul>');
+});
+test('html: a static template returns its text verbatim', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(String(w.html`<div class="x">hi — ok</div>`), '<div class="x">hi — ok</div>');
+});
+test('html: throws when called without a template tag', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  // The throw crosses the jsdom realm: match on message, not prototype.
+  assert.throws(() => w.html('<b>x</b>'), /tagged template/);
+});
+test('raw: verbatim opt-out, even for hostile text; String() of nullish', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(String(w.raw(hostile)), hostile);
+  assert.equal(String(w.raw(42)), '42');
+  assert.equal(String(w.raw(null)), '');
+  assert.equal(String(w.html`<tr${w.raw(' class="bad"')}></tr>`), '<tr class="bad"></tr>');
+});
+
+// ── fmtRelTime (one engine, long / compact styles) ────────────────────
+
+const ago = (secs) => new Date(Date.now() - secs * 1000).toISOString();
+
+test('fmtRelTime: compact thresholds and future clamp', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(w.fmtRelTime(ago(10), 'compact'), 'now');
+  assert.equal(w.fmtRelTime(ago(60), 'compact'), '1m ago');
+  assert.equal(w.fmtRelTime(ago(7200), 'compact'), '2h ago');
+  assert.equal(w.fmtRelTime(ago(3 * 86400), 'compact'), '3d ago');
+  assert.equal(w.fmtRelTime(ago(-120), 'compact'), 'now', 'future clamps');
+});
+test('fmtRelTime: compact has no 7-day cap; unparseable renders empty', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(w.fmtRelTime(ago(30 * 86400), 'compact'), '30d ago');
+  assert.equal(w.fmtRelTime('not a date', 'compact'), '');
+});
+test('fmtRelTime: long words, 7-day cap falls back to the absolute date', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(w.fmtRelTime(ago(10), 'long'), 'just now');
+  assert.equal(w.fmtRelTime(ago(600), 'long'), '10 min ago');
+  assert.equal(w.fmtRelTime(ago(7200), 'long'), '2 h ago');
+  assert.equal(w.fmtRelTime(ago(3 * 86400), 'long'), '3 d ago');
+  assert.equal(w.fmtRelTime(ago(9 * 86400), 'long'), w.fmtDate(ago(9 * 86400)));
+  assert.equal(w.fmtRelTime('not a date', 'long'), 'not a date', 'raw passthrough');
+});
+test('fmtRelTime: output is plain text (the sink escapes it)', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.equal(String(w.html`<span>${w.fmtRelTime('not a date', 'long')}</span>`),
+    '<span>not a date</span>');
+});
+test('fmtRelTime: unknown style throws', (t) => {
+  const { window: w, close } = loadCommon();
+  t.after(close);
+  assert.throws(() => w.fmtRelTime(ago(60)), /unknown style/);
+  assert.throws(() => w.fmtRelTime(ago(60), 'medium'), /unknown style/);
+});

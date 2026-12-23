@@ -11,6 +11,12 @@ const LIBRARY_REFRESH_INTERVAL_MS = 15000;
 // refresh above is too slow to track an in-flight index run.
 const INDEX_POLL_INTERVAL_MS = 5000;
 
+// Shared helpers from web/common.js (classic-script globals). The `var`
+// alias is load-bearing: a `const`/`let` alias of the same name collides
+// with common.js's function declaration in the shared global scope.
+
+var { html, raw, fmtRelTime } = window;
+
 // ── Library ─────────────────────────────────────────────────────────────
 let zimsData = [];
 
@@ -81,7 +87,7 @@ async function loadLibrary() {
     renderZims();
   } catch (e) {
     bar.innerHTML =
-      `<span><span class="dot bad"></span>Error loading library: ${esc(e.message)}</span>`;
+      html`<span><span class="dot bad"></span>Error loading library: ${e.message}</span>`;
   }
 }
 
@@ -102,41 +108,40 @@ function renderStatusBar(health) {
   const bar = document.getElementById('statusBar');
   const parts = [];
   if (!health) {
-    parts.push('<span><span class="dot bad"></span>service status unavailable</span>');
+    parts.push(html`<span><span class="dot bad"></span>service status unavailable</span>`);
   } else {
     const dbDown = !health.db_connected || health.status === 'degraded';
-    parts.push(`<span><span class="dot ${dbDown ? 'bad' : 'ok'}"></span>`
-      + `v${esc(health.version)}</span>`);
-    parts.push(`<span>${fmtNum(health.articles_count)} articles indexed</span>`);
+    const dot = dbDown ? 'bad' : 'ok';
+    parts.push(html`<span><span class="dot ${dot}"></span>v${health.version}</span>`);
+    parts.push(html`<span>${fmtNum(health.articles_count)} articles indexed</span>`);
     if (dbDown) {
       const why = (health.degraded && health.degraded.length)
-        ? ' — ' + esc(health.degraded.join(', ')) : '';
-      parts.push(`<span class="chip chip-bad">Database: degraded${why}</span>`);
+        ? html` — ${health.degraded.join(', ')}` : '';
+      parts.push(html`<span class="chip chip-bad">Database: degraded${why}</span>`);
     }
-    parts.push(`<span><span class="dot ${health.qbit_connected ? 'ok' : 'bad'}"></span>`
-      + `qBittorrent ${health.qbit_connected ? 'connected' : 'unavailable'}</span>`);
+    const qdot = health.qbit_connected ? 'ok' : 'bad';
+    const qword = health.qbit_connected ? 'connected' : 'unavailable';
+    parts.push(html`<span><span class="dot ${qdot}"></span>qBittorrent ${qword}</span>`);
     if (health.index && health.index.building) {
-      parts.push('<span class="chip chip-warn" title="CREATE INDEX CONCURRENTLY '
-        + 'is running — everything else stays responsive">vector index building…</span>');
+      parts.push(raw('<span class="chip chip-warn" title="CREATE INDEX '
+        + 'CONCURRENTLY is running — everything else stays responsive">'
+        + 'vector index building…</span>'));
     }
   }
-  bar.innerHTML = `<span>${zimsData.length} ZIMs</span>` + parts.join('')
-    + '<a class="btn btn-sm" href="/openapi.json">API</a>';
+  // parts holds only html``/raw() fragments, so the default-escaping
+  // flatten of ${parts} passes each through verbatim.
+  bar.innerHTML = html`<span>${zimsData.length} ZIMs</span>${parts}${
+    raw('<a class="btn btn-sm" href="/openapi.json">API</a>')}`;
 }
 
 // ── Recent activity strip (GET /audit?limit=8) ────────────────────────────
 // The library page's glimpse of the task/audit log: last few events, with
 // the full viewer one click away on /activity.html. Never blocks anything:
 // a null render hides the section.
-function activityRelTime(iso) {
-  const t = Date.parse(iso);
-  if (Number.isNaN(t)) return '';
-  const secs = Math.max(0, (Date.now() - t) / 1000);
-  if (secs < 45) return 'now';
-  if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
-  if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
-  return `${Math.round(secs / 86400)}d ago`;
-}
+// Thin alias over the shared engine (web/common.js fmtRelTime) in the
+// strip's 'compact' style: tight labels, no 7-day cap, '' for an
+// unparseable ts (the strip is chrome, not data).
+function activityRelTime(iso) { return fmtRelTime(iso, 'compact'); }
 
 function renderActivity(a) {
   const box = document.getElementById('activityBox');
@@ -152,15 +157,23 @@ function renderActivity(a) {
     body.innerHTML = '<div class="db-na">Nothing recorded yet.</div>';
     return;
   }
-  body.innerHTML = events.map(e =>
-    `<div style="display:flex;gap:12px;padding:3px 0;border-bottom:1px solid #21262d;">` +
-    `<span style="color:var(--muted);min-width:56px;font-size:12px">` +
-      `${esc(activityRelTime(e.ts))}</span>` +
-    `<span style="min-width:180px;font-size:12px">${esc(e.action)}</span>` +
-    `<span style="flex:1;font-size:12px;color:var(--muted);overflow:hidden;` +
-      `text-overflow:ellipsis;white-space:nowrap">${esc(e.target || '')}</span>` +
-    `<span class="db-na" style="color:${e.status === 'error' ? 'var(--red)' : `var(--muted)`}` +
-      `;font-size:12px">${esc(e.status)}</span></div>`).join('');
+  // Static inline-style fragments of the strip rows. They carry no
+  // escapable characters (interpolating them is escape-inert), and hoisting
+  // them keeps every template line under max-len without letting a source
+  // newline leak into the single-line row markup.
+  const actRowStyle = 'display:flex;gap:12px;padding:3px 0;border-bottom:1px solid #21262d;';
+  const actTsStyle = 'color:var(--muted);min-width:56px;font-size:12px';
+  const actActionStyle = 'min-width:180px;font-size:12px';
+  const actTargetStyle =
+    'flex:1;font-size:12px;color:var(--muted);overflow:hidden;'
+    + 'text-overflow:ellipsis;white-space:nowrap';
+  body.innerHTML = events.map(e => html`<div style="${actRowStyle}">${
+    html`<span style="${actTsStyle}">${activityRelTime(e.ts)}</span>`}${
+    html`<span style="${actActionStyle}">${e.action}</span>`}${
+    html`<span style="${actTargetStyle}">${e.target || ''}</span>`}${
+    html`<span class="db-na" style="color:${
+      e.status === 'error' ? 'var(--red)' : 'var(--muted)'};font-size:12px">${
+      e.status}</span>`}</div>`).join('');
 }
 
 const activityBoxEl = document.getElementById('activityBox');
@@ -191,16 +204,17 @@ function renderDbStats(s) {
     `(${fmtNum(s.articles && s.articles.embedded)} embedded) · ` +
     `${indexedZims}/${zc.total || 0} ZIMs indexed`;
 
+  const tdNum = (v) => html`<td class="num">${v}</td>`;
   const rowsTbl = (s.tables || []).map(t =>
-    `<tr><td>${esc(t.name)}</td><td class="num">${fmtNum(t.rows_estimate)}</td>` +
-    `<td class="num">${fmtBytes(t.total_bytes)}</td>` +
-    `<td class="num">${fmtNum(t.index_count)}</td></tr>`).join('');
+    html`<tr><td>${t.name}</td>${tdNum(fmtNum(t.rows_estimate))}${
+      tdNum(fmtBytes(t.total_bytes))}${tdNum(fmtNum(t.index_count))}</tr>`);
   const idxRows = (s.indexes || []);
   const badIdx = idxRows.filter(i => !i.valid);
   const idxTbl = idxRows.slice(0, 12).map(i =>
-    `<tr${i.valid ? '' : ' class="bad"'}><td>${esc(i.table)}</td>` +
-    `<td>${esc(i.name)}</td><td class="num">${fmtBytes(i.bytes)}</td>` +
-    `<td>${i.valid ? '' : 'invalid'}</td></tr>`).join('');
+    // raw(): the fallback carries markup quotes — escaping it would turn
+    // class="bad" into class=&quot;bad&quot; (byte change, not an XSS fix).
+    html`<tr${i.valid ? '' : raw(' class="bad"')}><td>${i.table}</td><td>${i.name}</td>${
+      tdNum(fmtBytes(i.bytes))}<td>${i.valid ? '' : 'invalid'}</td></tr>`);
 
   let viNote = '';
   const vi = s.vector_index;
@@ -208,37 +222,40 @@ function renderDbStats(s) {
     const stateTxt = { present: 'present', absent: 'missing',
       present_invalid: 'invalid (failed/in-progress build)' }[vi.index] || vi.index;
     const cls = vi.degraded ? 'warn' : (vi.index === 'present' ? '' : 'warn');
-    viNote = `<div class="db-note ${cls}">Semantic (vector) index ` +
-      `<code>idx_articles_embedding</code>: <strong>${esc(stateTxt)}</strong>` +
-      ` over ${fmtNum(vi.embedded_rows)} embedded rows.` +
-      (vi.degraded ? ` ${esc(vi.degraded)}` : '') + `</div>`;
+    viNote = html`<div class="db-note ${cls}">${
+      raw('Semantic (vector) index <code>idx_articles_embedding</code>: ')
+      }<strong>${stateTxt}</strong> over ${
+      fmtNum(vi.embedded_rows)} embedded rows.${
+      vi.degraded ? html` ${vi.degraded}` : ''}</div>`;
   }
   const badNote = badIdx.length
-    ? `<div class="db-note err">${badIdx.length} invalid index(es) — a failed ` +
-      'CONCURRENTLY build; drop and rebuild it (it is not used by queries).</div>'
+    ? html`<div class="db-note err">${badIdx.length}${
+      ' invalid index(es) — a failed CONCURRENTLY build; drop and rebuild it '
+      }(it is not used by queries).</div>`
     : '';
   const errZims = zc.error || 0;
   const pendZims = zc.pending || 0;
   const zimNote = (errZims || pendZims)
-    ? `<div class="db-note${errZims ? ' err' : ' warn'}">` +
-      (errZims ? `${errZims} ZIM(s) failed indexing — see the card error. ` : '') +
-      (pendZims ? `${pendZims} ZIM(s) pending — not searchable until indexed.` : '') +
-      '</div>'
+    ? html`<div class="db-note${errZims ? ' err' : ' warn'}">${
+      errZims ? `${errZims} ZIM(s) failed indexing — see the card error. ` : ''}${
+      pendZims ? `${pendZims} ZIM(s) pending — not searchable until indexed.` : ''
+      }</div>`
     : '';
 
-  body.innerHTML = `
+  body.innerHTML = html`
     <div class="db-col">
       <h3>Tables</h3>
-      <table class="db-tbl"><tr><th>name</th><th class="num">rows≈</th>` +
-      `<th class="num">size</th><th class="num">idx</th></tr>${rowsTbl}</table>
+      <table class="db-tbl"><tr><th>name</th><th class="num">rows≈</th>${
+        raw('<th class="num">size</th><th class="num">idx</th></tr>')
+      }${rowsTbl}</table>
     </div>
     <div class="db-col">
       <h3>Indexes${idxRows.length > 12 ? ' (top 12 by size)' : ''}</h3>
-      <table class="db-tbl"><tr><th>table</th><th>name</th><th class="num">size</th>` +
-      `<th></th></tr>${idxTbl}</table>
+      <table class="db-tbl"><tr><th>table</th><th>name</th><th class="num">size</th>${
+        raw('<th></th></tr>')}${idxTbl}</table>
       ${viNote}${badNote}
     </div>`;
-  if (zimNote) body.insertAdjacentHTML('beforeend', zimNote);
+  if (zimNote) body.insertAdjacentHTML('beforeend', String(zimNote));
 }
 
 // ── Empty-index banner (no content indexed yet → act now) ───────────────
@@ -259,9 +276,9 @@ function renderIndexBanner(articlesCount) {
   // instead of rendering a zero count.
   if (!unindexed) { banner.hidden = true; return; }
   document.getElementById('indexBannerText').innerHTML =
-    `No content is indexed yet — ${unindexed} of ${total} ZIM files are not ` +
-    'indexed. Use <strong>Index pending ZIMs</strong> to start indexing in ' +
-    'the background (no restart needed).';
+    html`No content is indexed yet — ${unindexed} of ${total} ZIM files are not indexed.${
+      raw(' Use <strong>Index pending ZIMs</strong> to start indexing in '
+        + 'the background (no restart needed).')}`;
   banner.hidden = false;
 }
 
@@ -417,20 +434,20 @@ function statusWhy(z) {
       const emb = z.embed_enabled
         ? ' · embedding on (semantic search included)'
         : ' · embedding off (keyword search only)';
-      return `<div class="why ok">Searchable.${emb}</div>`;
+      return html`<div class="why ok">Searchable.${emb}</div>`;
     }
     case 'indexing':
-      return `<div class="why">Indexing now — searchable when it reaches ` +
-        `${fmtNum(z.entry_count)} entries.</div>`;
+      return html`<div class="why">Indexing now — searchable when it reaches ${
+        fmtNum(z.entry_count)} entries.</div>`;
     case 'error': {
       const err = String(z.index_error || 'no error detail recorded');
       const short = err.length > 140 ? err.slice(0, 140) + '…' : err;
-      return `<div class="why err" title="${esc(err)}">Indexing failed: ` +
-        `${esc(short)} — fix the cause and press Index to retry.</div>`;
+      return html`<div class="why err" title="${err}">Indexing failed: ${
+        short} — fix the cause and press Index to retry.</div>`;
     }
     default: // pending (and any future not-yet-indexed value)
-      return '<div class="why">Not searchable yet — never indexed. ' +
-        'Press <strong>Index</strong> to add its articles to search.</div>';
+      return html`<div class="why">Not searchable yet — never indexed. ${
+        raw('Press <strong>Index</strong> to add its articles to search.')}</div>`;
   }
 }
 
@@ -457,10 +474,10 @@ function renderZims() {
     groups.get(cat).push(z);
   }
   const cats = [...groups.keys()].sort((a, b) => a.localeCompare(b));
-  root.innerHTML = cats.map(cat => `
+  root.innerHTML = cats.map(cat => html`
     <section class="zim-group">
-      <h2 class="group-h">${esc(cat)} <span class="count">· ${groups.get(cat).length}</span></h2>
-      <div class="zim-grid">${groups.get(cat).map(zimCard).join('')}</div>
+      <h2 class="group-h">${cat} <span class="count">· ${groups.get(cat).length}</span></h2>
+      <div class="zim-grid">${groups.get(cat).map(zimCard)}</div>
     </section>`).join('');
 }
 
@@ -469,7 +486,7 @@ function zimCard(z) {
     // F9: the progress bar implies work in progress — only `indexing`
     // cards get it. `pending` cards get a plain "not indexed" label below.
     const bar = z.index_status === 'indexing'
-      ? `<div class="prog"><div style="width:${pct}%"></div></div>` : '';
+      ? html`<div class="prog"><div style="width:${pct}%"></div></div>` : '';
     // Plain label for not-yet-indexed cards (the raw status word would be
     // an opaque implementation detail here).
     const statusLabel = z.index_status === 'pending' ? 'not indexed' : z.index_status;
@@ -478,36 +495,44 @@ function zimCard(z) {
     // claim and it matched, and a drift warning when the same identity
     // served different bytes at a later install (flag, not rejection).
     const shaBadge = z.content_sha256
-      ? `<span class="badge" title="content SHA-256: ${esc(z.content_sha256)}">`
-        + `sha ${esc(z.content_sha256.slice(0, 12))}…</span>`
+      ? html`<span class="badge" title="content SHA-256: ${z.content_sha256}">sha ${
+        z.content_sha256.slice(0, 12)}…</span>`
       : '';
     const verifiedBadge = z.publisher_sha256
-      ? '<span class="badge badge-green" '
+      ? raw('<span class="badge badge-green" '
         + 'title="publisher-declared SHA-256 verified against '
         + 'the installed bytes">'
-        + 'publisher verified</span>'
+        + 'publisher verified</span>')
       : '';
     const driftBadge = z.digest_drift
-      ? '<span class="badge badge-warn" '
+      ? raw('<span class="badge badge-warn" '
         + 'title="same source served different bytes at a later install — '
         + 'inspect before relying on this ZIM">'
-        + 'digest drift</span>'
+        + 'digest drift</span>')
       : '';
-    const integrityBadges = `${shaBadge} ${verifiedBadge} ${driftBadge}`;
+    const integrityBadges = html`${shaBadge} ${verifiedBadge} ${driftBadge}`;
     const embedBadge = z.embed_enabled
-      ? '<span class="badge badge-green">embedding on</span>'
+      ? raw('<span class="badge badge-green">embedding on</span>')
       : '';
-    return `
+    const desc = z.description
+      ? html`<div class="zim-desc" title="${z.description}">${z.description}</div>`
+      : '';
+    // encodeURIComponent output is attribute-safe (%, alphanumerics only —
+    // never & < > "); raw() keeps the URL byte-exact (an apostrophe would
+    // otherwise come back as &#39; inside this double-quoted href).
+    const searchHref =
+      raw('/search.html?q=&zim=' + encodeURIComponent(z.name));
+    return html`
     <div class="zim-card">
       <div class="zim-card-top">
         <div class="zim-title-block">
-          <h3 class="zim-title">${esc(cardTitle(z))}</h3>
-          <div class="zim-filename" title="${esc(z.name)}">${esc(z.name)}</div>
+          <h3 class="zim-title">${cardTitle(z)}</h3>
+          <div class="zim-filename" title="${z.name}">${z.name}</div>
         </div>
         <div class="zim-badges">
-          <span class="badge">${esc(z.language)}</span>
-          ${z.date ? `<span class="badge">${esc(z.date)}</span>` : ''}
-          ${z.creator ? `<span class="badge" title="creator">${esc(z.creator)}</span>` : ''}
+          <span class="badge">${z.language}</span>
+          ${z.date ? html`<span class="badge">${z.date}</span>` : ''}
+          ${z.creator ? html`<span class="badge" title="creator">${z.creator}</span>` : ''}
           ${integrityBadges}
         </div>
       </div>
@@ -517,20 +542,18 @@ function zimCard(z) {
           z.index_status === 'indexing' ? ` · ${pct}%` : ''}</div>
         ${bar}
         <div class="mt8">
-          <span class="status status-${esc(z.index_status)}">${esc(statusLabel)}</span>
+          <span class="status status-${z.index_status}">${statusLabel}</span>
           ${embedBadge}
         </div>
         ${statusWhy(z)}
-        ${z.description
-          ? `<div class="zim-desc" title="${esc(z.description)}">${esc(z.description)}</div>`
-          : ''}
+        ${desc}
       </div>
       <div class="zim-settings">
         ${zimControls(z)}
       </div>
       <div class="zim-actions">
-        <a class="btn" href="/search.html?q=&zim=${encodeURIComponent(z.name)}">Search</a>
-        <button class="btn btn-xs" data-cat="${esc(z.name)}"
+        <a class="btn" href="${searchHref}">Search</a>
+        <button class="btn btn-xs" data-cat="${z.name}"
           title="Override the grouping category
 (blank restores the name-derived one)">categorize</button>
       </div>
@@ -593,13 +616,13 @@ function renderCollections() {
       + 'curated sets ("Reference", "School" …) with + New above.</div>';
     return;
   }
-  el.innerHTML = collections.map(c => `
+  el.innerHTML = collections.map(c => html`
     <div class="col-item">
       <button class="col-fav ${c.is_favorite ? 'on' : ''}"
         data-col="${c.id}" data-colact="fav" aria-pressed="${c.is_favorite ? 'true' : 'false'}"
         aria-label="Toggle favorite" title="Favorite">${c.is_favorite ? '★' : '☆'}</button>
-      <span class="col-label">${esc(c.label)}</span>
-      <span class="col-members">${esc((c.zim_names || []).join(', ') || 'no ZIMs yet')}</span>
+      <span class="col-label">${c.label}</span>
+      <span class="col-members">${(c.zim_names || []).join(', ') || 'no ZIMs yet'}</span>
       <button class="btn btn-xs" data-col="${c.id}" data-colact="edit">Edit</button>
       <button class="btn btn-xs btn-danger" data-col="${c.id}" data-colact="del">Delete</button>
     </div>`).join('');
@@ -693,7 +716,7 @@ async function loadDownloads() {
   } catch (e) {
     // A visible error state beats a silently blank section.
     document.getElementById('dlList').innerHTML =
-      `<div class="empty">Downloads unavailable: ${esc(e.message)}</div>`;
+      html`<div class="empty">Downloads unavailable: ${e.message}</div>`;
     ensureDownloadPolling(); // retry quietly, backing off while failing
   }
 }
@@ -719,8 +742,8 @@ function renderDownloads(rows) {
   const shown = dlRows.slice(0, dlShown);
   const rest = dlRows.length - shown.length;
   const more = rest > 0
-    ? `<div class="mt4"><button class="btn btn-xs" data-dlmore="1">`
-      + `Show ${Math.min(DOWNLOAD_RENDER_CAP, rest)} older</button></div>`
+    ? html`<div class="mt4"><button class="btn btn-xs" data-dlmore="1">Show ${
+      Math.min(DOWNLOAD_RENDER_CAP, rest)} older</button></div>`
     : '';
   list.innerHTML = shown.map(dlRow).join('') + more;
 }
@@ -733,7 +756,7 @@ function dlRow(d) {
   const eta = d.eta_secs ? ` · ETA ${fmtEta(d.eta_secs)}` : '';
   const progBg = d.status === 'queued' ? 'var(--muted)' : 'var(--accent)';
   const prog = inFlight
-    ? `<div class="prog"><div style="width:${pct}%;background:${progBg}"></div></div>`
+    ? html`<div class="prog"><div style="width:${pct}%;background:${progBg}"></div></div>`
     : '';
   const statusColor = {
     queued: 'var(--muted)',
@@ -749,33 +772,32 @@ function dlRow(d) {
     const ratio = d.ratio != null ? ` · ratio ${d.ratio.toFixed(2)}` : '';
     const seeds = d.num_seeds != null ? ` · ${d.num_seeds} seeders` : '';
     const down = d.speed_bps ? ` · ▼ ${fmtBytes(d.speed_bps)}/s` : '';
-    seedDetail = `<div class="detail">${up}${ratio}${seeds}${down}</div>`;
+    seedDetail = html`<div class="detail">${up}${ratio}${seeds}${down}</div>`;
   }
   const cancelBtn = inFlight
-    ? `<button class="btn btn-danger btn-xs" data-id="${d.id}"
+    ? html`<button class="btn btn-danger btn-xs" data-id="${d.id}"
         title="Cancel this download (frees its .part space)">Cancel</button>`
     : '';
   // created_at is ISO-precise; the row shows a short local date (raw value
   // stays in the tooltip). `fmtDate` echoes its input verbatim when it is not
-  // a parseable date (common.js: `isNaN(d) ? String(s)`), and this is an
-  // innerHTML sink, so the result needs `esc` like every other interpolation
-  // here — `activity.js`/`catalog.js` already wrap it the same way.
+  // a parseable date (common.js: `isNaN(d) ? String(s)`), so both
+  // interpolations need escaping — the html`` sink does it for every one.
   const when = d.created_at
-    ? `<span class="dl-date" title="${esc(d.created_at)}">${esc(fmtDate(d.created_at))}</span>`
+    ? html`<span class="dl-date" title="${d.created_at}">${fmtDate(d.created_at)}</span>`
     : '';
-  return `
+  return html`
     <div class="dl-item">
       <div class="row1">
-        <span class="status" style="color:${statusColor}">${esc(d.status)}</span>
-        <span class="name">${esc(d.name)}</span>
+        <span class="status" style="color:${statusColor}">${d.status}</span>
+        <span class="name">${d.name}</span>
         ${when}
         ${cancelBtn}
       </div>
-      <div class="row1 mt4"><span class="url">${esc(d.url)}</span></div>
+      <div class="row1 mt4"><span class="url">${d.url}</span></div>
       ${prog}
-      ${inFlight ? `<div class="detail">${pct}%${speed}${upSpeed}${eta}</div>` : ''}
+      ${inFlight ? html`<div class="detail">${pct}%${speed}${upSpeed}${eta}</div>` : ''}
       ${seedDetail}
-      ${d.error ? `<div class="detail"><span class="err">${esc(d.error)}</span></div>` : ''}
+      ${d.error ? html`<div class="detail"><span class="err">${d.error}</span></div>` : ''}
     </div>`;
 }
 

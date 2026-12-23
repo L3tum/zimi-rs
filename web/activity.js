@@ -26,6 +26,11 @@
 //   - a hidden tab does no work at all (repo pattern, cf. index.js's
 //     `idleLibraryRefresh`), and catches up on the first click back.
 
+// Shared helpers from web/common.js (classic-script globals). The `var`
+// alias is load-bearing: a `const`/`let` alias of the same name collides
+// with common.js's function declaration in the shared global scope.
+var { html, fmtRelTime } = window;
+
 const PAGE_SIZE = 50;
 
 // What the status bar says while the log is healthy (render() restores it).
@@ -50,17 +55,10 @@ let loaded = false;
 const $ = (id) => document.getElementById(id);
 
 // Relative "when" (the log is mostly "how long ago did this happen?").
-// Beyond a week the absolute date is more useful than "8 days ago".
-function relTime(iso) {
-  const t = Date.parse(iso);
-  if (Number.isNaN(t)) return esc(fmtDate(iso));
-  const secs = Math.max(0, (Date.now() - t) / 1000);
-  if (secs < 45) return 'just now';
-  if (secs < 3600) return `${Math.round(secs / 60)} min ago`;
-  if (secs < 86400) return `${Math.round(secs / 3600)} h ago`;
-  if (secs < 7 * 86400) return `${Math.round(secs / 86400)} d ago`;
-  return esc(fmtDate(iso));
-}
+// Thin alias over the shared engine (web/common.js fmtRelTime): this page
+// uses the 'long' style — full words, and beyond a week the absolute date
+// is more useful than "8 days ago" (that cap is part of the style).
+function relTime(iso) { return fmtRelTime(iso, 'long'); }
 
 function detailCell(detail) {
   if (detail === null || detail === undefined) return '';
@@ -71,7 +69,7 @@ function detailCell(detail) {
     text = String(detail);
   }
   const short = text.length > 90 ? `${text.slice(0, 87)}…` : text;
-  return `<span class="l-detail" title="${esc(text)}">${esc(short)}</span>`;
+  return html`<span class="l-detail" title="${text}">${short}</span>`;
 }
 
 function render() {
@@ -80,14 +78,13 @@ function render() {
   for (const r of events) {
     const tr = document.createElement('tr');
     const status = r.status || 'ok';
-    tr.innerHTML =
-      `<td class="l-time" title="${esc(r.ts)}">${relTime(r.ts)}</td>` +
-      `<td><span class="l-cat">${esc(r.category)}</span></td>` +
-      `<td class="l-action">${esc(r.action)}</td>` +
-      `<td class="l-actor" title="${esc(r.addr || '')}">${esc(r.actor)}</td>` +
-      `<td class="l-target">${r.target ? esc(r.target) : ''}</td>` +
-      `<td><span class="pill pill-${esc(status)}">${esc(status)}</span></td>` +
-      `<td>${detailCell(r.detail)}</td>`;
+    tr.innerHTML = html`<td class="l-time" title="${r.ts}">${relTime(r.ts)}</td>`
+      + html`<td><span class="l-cat">${r.category}</span></td>`
+      + html`<td class="l-action">${r.action}</td>`
+      + html`<td class="l-actor" title="${r.addr || ''}">${r.actor}</td>`
+      + html`<td class="l-target">${r.target || ''}</td>`
+      + html`<td><span class="pill pill-${status}">${status}</span></td>`
+      + html`<td>${detailCell(r.detail)}</td>`;
     body.appendChild(tr);
   }
   $('logTable').hidden = events.length === 0;

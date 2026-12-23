@@ -4,6 +4,11 @@
 // How long the save-bar success/error message lingers before clearing (ms).
 const SAVE_MESSAGE_CLEAR_MS = 6000;
 
+// Shared helpers from web/common.js (classic-script globals). The `var`
+// alias is load-bearing: a `const`/`let` alias of the same name collides
+// with common.js's function declaration in the shared global scope.
+var { html, raw } = window;
+
 // Field metadata: label, description, input type. `int`/`float`/`password`/
 // `select` default to text. `config_only` settings render disabled with a 🔒
 // "environment (not runtime)" tag (the server marks them `locked`).
@@ -243,51 +248,53 @@ function inputFor(fullKey, info) {
   // stored server-side and the Test buttons work against it, so it neither
   // needs to be visible to be used nor may be overwritten from here.
   if (redacted) {
-    return `<input type="text" data-key="${esc(fullKey)}" disabled` +
-      ' placeholder="hidden — stored on the server"' +
-      ' title="The server hides endpoints from unauthenticated views. ' +
-      'Unlock with the admin password to reveal, or Test the connection ' +
-      'against the stored value.">'
-      + `<button class="show-pass" data-unlock="1">Unlock</button>`;
+    return html`<input type="text" data-key="${fullKey}" disabled${
+      raw(' placeholder="hidden — stored on the server"'
+        + ' title="The server hides endpoints from unauthenticated views. '
+        + 'Unlock with the admin password to reveal, or Test the connection '
+        + 'against the stored value.">')
+      }<button class="show-pass" data-unlock="1">Unlock</button>`;
   }
 
   if (typeof val === 'boolean') {
     const checked = val ? 'checked' : '';
     const disabled = locked ? 'disabled' : '';
-    return `<label class="toggle">`
-      + `<input type="checkbox" data-key="${esc(fullKey)}" ${checked} ${disabled}>`
-      + `<span class="slider"></span></label>`;
+    return html`<label class="toggle"><input type="checkbox" data-key="${fullKey}" ${checked} ${
+      disabled}><span class="slider"></span></label>`;
   }
   if (type === 'select') {
+    // opts is an array of html fragments — the ${opts} flatten joins with
+    // '' exactly like the old .join('') did.
     const opts = (meta.options || [String(val)])
-      .map(o => `<option ${o === String(val) ? 'selected' : ''}>${esc(o)}</option>`)
-      .join('');
-    return `<select data-key="${esc(fullKey)}" ${locked ? 'disabled' : ''}>${opts}</select>`;
+      .map(o => html`<option ${o === String(val) ? 'selected' : ''}>${o}</option>`);
+    return html`<select data-key="${fullKey}" ${locked ? 'disabled' : ''}>${opts}</select>`;
   }
   if (type === 'password') {
     // A locked secret is set elsewhere (env); never echo its value into the DOM.
     const shown = locked ? '' : val;
-    const ph = locked ? ' placeholder="locked (set via env)"'
-      : ' placeholder="•••••• (unchanged — type to replace)"';
+    // raw(): these placeholders carry markup quotes — the default escaper
+    // would turn " into &quot; (byte change, not an XSS fix).
+    const ph = locked ? raw(' placeholder="locked (set via env)"')
+      : raw(' placeholder="•••••• (unchanged — type to replace)"');
     const disabled = locked ? 'disabled' : '';
     // The server answers secret keys with the `***` marker, never the real
     // value: render an empty field meaning "keep the stored secret" (an
     // empty password is treated as unchanged by currentValue()).
     const v = shown === '***' ? '' : shown;
-    return `<input type="password" data-key="${esc(fullKey)}" value="${esc(v)}"${ph}`
-      + ` ${disabled} autocomplete="new-password">`
-      + `\n            <button class="show-pass" ${disabled}>show</button>`;
+    return html`<input type="password" data-key="${fullKey}" value="${v}"${ph} ${
+      disabled} autocomplete="new-password">
+            <button class="show-pass" ${disabled}>show</button>`;
   }
   if (meta.models) {
     // Free-text model name + a datalist populated by the Load models probe.
-    return `<input type="text" data-key="${esc(fullKey)}"` +
-      ` list="dl-${esc(fullKey)}" value="${esc(val)}" ${locked ? 'disabled' : ''}>`
-      + `<datalist id="dl-${esc(fullKey)}"></datalist>`;
+    return html`<input type="text" data-key="${fullKey}" list="dl-${fullKey}" value="${val}" ${
+      locked ? 'disabled' : ''}><datalist id="dl-${fullKey}"></datalist>`;
   }
   const itype = type === 'int' || type === 'float' ? 'number' : 'text';
-  const step = type === 'float' ? 'step="any"' : '';
-  return `<input type="${itype}" ${step} data-key="${esc(fullKey)}"`
-    + ` value="${esc(val)}" ${locked ? 'disabled' : ''}>`;
+  // raw(): the attribute fragment carries markup quotes (see ph above).
+  const step = type === 'float' ? raw('step="any"') : '';
+  return html`<input type="${itype}" ${step} data-key="${fullKey}" value="${val}" ${
+    locked ? 'disabled' : ''}>`;
 }
 
 function render() {
@@ -302,30 +309,28 @@ function render() {
       const tags = [];
       const lockedBy = info.locked_by || 'env';
       if (info.locked) {
-        const title = `Set via ${esc(info.locked_by || 'environment variable')}`;
-        tags.push(`<span class="tag lock" title="${title}">🔒 ${esc(lockedBy)}</span>`);
+        tags.push(html`<span class="tag lock" title="Set via ${
+          info.locked_by || 'environment variable'}">🔒 ${lockedBy}</span>`);
       }
       // Connection probes ride the field they test (the group's primary
       // field carries `meta.probe`; see FIELDS).
       const probeBtn = meta.probe
-        ? `<button class="show-pass" data-probe="${esc(meta.probe.path)}"` +
-          ` data-keys="${esc(meta.probe.keys.join(' '))}">` +
-          `${esc(meta.probe.label)}</button>`
+        ? html`<button class="show-pass" data-probe="${meta.probe.path}" data-keys="${
+          meta.probe.keys.join(' ')}">${meta.probe.label}</button>`
         : '';
       const modelsBtn = meta.models
-        ? `<button class="show-pass" data-models="1">Load models</button>`
+        ? html`<button class="show-pass" data-models="1">Load models</button>`
         : '';
-      const controls = tags.join('') + inputFor(fullKey, info)
-        + probeBtn + modelsBtn;
-      return `<div class="field" data-field="${esc(fullKey)}">
+      const controls = html`${tags}${inputFor(fullKey, info)}${probeBtn}${modelsBtn}`;
+      return html`<div class="field" data-field="${fullKey}">
         <div>
-          <div class="flabel">${esc(meta.label || key)}</div>
-          ${meta.desc ? `<div class="desc">${meta.desc}</div>` : ''}
+          <div class="flabel">${meta.label || key}</div>
+          ${meta.desc ? html`<div class="desc">${meta.desc}</div>` : ''}
         </div>
         <div class="fcontrol">${controls}</div>
       </div>`;
-    }).join('');
-    return `<div class="section"><h2>${esc(CAT_NAMES[cat] || cat)}</h2>${fields}</div>`;
+    });
+    return html`<div class="section"><h2>${CAT_NAMES[cat] || cat}</h2>${fields}</div>`;
   }).join('');
   bindChanges();
   updateSaveBtn();
@@ -412,7 +417,7 @@ async function loadModels(btn) {
     const models = r.models || [];
     const dl = document.getElementById('dl-embedding.model');
     if (dl) {
-      dl.innerHTML = models.map(m => `<option value="${esc(m)}"></option>`).join('');
+      dl.innerHTML = html`${models.map(m => html`<option value="${m}"></option>`)}`;
     }
     toast(models.length
       ? `Endpoint serves ${models.length} model${models.length > 1 ? 's' : ''}: `
@@ -609,6 +614,6 @@ document.getElementById('sections').addEventListener('click', (e) => {
 });
 
 load().catch(e => {
-  const msg = `<div class="sub">Failed to load settings: ${esc(e.message)}</div>`;
+  const msg = html`<div class="sub">Failed to load settings: ${e.message}</div>`;
   document.getElementById('sections').innerHTML = msg;
 });
