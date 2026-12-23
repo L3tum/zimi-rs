@@ -74,8 +74,8 @@ idempotent and advisory-locked), so a fresh database migrates on the first
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/health` | GET | Health check (returns `200` when the DB is reachable, `503` when the DB is down; the body always reports the real `db_connected`/`qbit_connected` probes) |
-| `/diagnostic` | GET | Operator diagnostics (admin token required): pool saturation + checkout waits, vector-index state, per-ZIM content integrity, settings type mismatches |
-| `/db-stats` | GET | Operator database view: `pg_database_size`, per-table row estimates + on-disk size + index count, per-index size + validity, `articles` embedded-row count, ZIM status counts, vector-index state. Admin token in password mode; open in open mode (see [Access control](#access-control)) |
+| `/diagnostic` | GET | Operator diagnostics (admin token required): pool saturation + checkout waits, vector-index state, LISTEN/NOTIFY invalidation-listener state (`connected`/`reconnecting` + counters), per-ZIM content integrity, settings type mismatches |
+| `/db-stats` | GET | Operator database view: `pg_database_size`, per-table row estimates + on-disk size + index count, per-index size + validity, `articles` embedded-row count — taken from the vector-index probe's snapshot when it has one (no extra `count(*)` is run; that snapshot count is exact on the loop's probe ticks and a `pg_stat` estimate on its catalog-only skip ticks), falling back to the exact count only when the probe cannot supply one; ZIM status counts; vector-index state. Admin token in password mode; open in open mode (see [Access control](#access-control)) |
 | `/audit` | GET | The event trail (Activity page): `{ events, max_id, total }`. `category` / `status` / `q` filters (ANDed), `limit` (default 50, max 500) + `offset` page newest-first with a `total` for pager bounds; `min_id` switches to **follow** mode — ids above the cursor, oldest-first, no `total` (a delta read skips the `COUNT(*)`). Admin token in password mode; open in open mode |
 | `/list` | GET | List ZIM archives |
 | `/search?q=...` | GET | Hybrid search (`total` is the returned page length, not a corpus-wide match count) |
@@ -412,11 +412,15 @@ is reachable by any network peer. Open mode is rejected at startup on a
   and the agreed fix (per-client buckets via trusted-proxy CIDR or
   token-derived; owner: repo owner) are tracked in AGENTS.md
   "Accepted trade-offs (review decisions)".
-- **Auth lockout is per source IP (no reverse-proxy support)** — the
-  brute-force lockout keys on the raw TCP peer address and does **no**
-  `X-Forwarded-For` parsing: the service expects direct (e.g. loopback)
-  connections and does not support reverse proxies, where every client behind
-  one proxy would share that proxy's IP (and thus lock each other out).
+- **Auth lockout keys the resolved client IP** — by default the raw TCP peer
+  address, with **no** `X-Forwarded-For` parsing, so behind a reverse proxy
+  without `general.trusted_proxy_cidrs` configured every client behind one
+  proxy shares that proxy's IP (and thus one lockout bucket). With
+  `general.trusted_proxy_cidrs` set, the lockout follows the XFF chain via
+  the standard right-to-left trusted-chain walk (`client_ip_from_xff`,
+  `src/access/cidr.rs`); an untrusted peer's XFF header is ignored entirely,
+  so it cannot forge fresh buckets. See
+  [Trusted proxy IPs (lockout)](#trusted-proxy-ips-lockout).
 - **Outbound HTTP (torrent sources, the embedding endpoint) pins DNS at
   connect time** — `src/netguard.rs` resolves each target once, then
   validates the IP (private/loopback blocking) and the TLS identity against
@@ -713,6 +717,7 @@ make install     # install to ~/.local/bin
 make test        # full test suite (skip-tolerant for integration tests)
 make test-fast   # lib + bin tests only, no integration tests
 make test-strict # strict mode: DB required (missing DB is a hard failure), runs integration suite
+make test-strict-ci # local mirror of the CI `test` job: strict DB, one invocation (lib+bins+wiremock+integration)
 make clippy      # lint (denies warnings)
 make web-check   # JS + CSS syntax check of the embedded web UI (node optional; skips if absent)
 make web-test    # behavioral unit tests for web UI helpers + page scripts
@@ -742,7 +747,15 @@ web-lint` is part of `make all`, and CI runs it as a dedicated blocking
 `web-lint` job under `ZIMSERVICE_WEB_CHECK_STRICT=1` (a missing node or
 eslint fails the job instead of skipping). The behavioral side is
 `make web-test`: `node --test` suites (`tests/web/`) that boot the page
-scripts in a jsdom real-DOM harness.
+scripts in a jsdom real-DOM harness. Real-browser coverage runs only in CI:
+the `web-browser-smoke` job (`.github/workflows/ci.yml`) drives headless
+Chromium (Playwright, configs in `tests/web/`) against a live `serve` —
+smoke, search round-trip, settings save, and the password-mode auth prompt
+(the password-mode spec starts its own second server against a throwaway
+database, so it skips without one). Locally: `npm run browser-test` with
+`ZIMSERVICE_BASE_URL` pointed at a running server (and
+`ZIMSERVICE_PW_DATABASE_URL` naming a disposable DB for the password-mode
+spec); there is no `make` target for it yet.
 
 ## Operations
 
@@ -753,16 +766,50 @@ Postgres advisory lock (`pg_try_advisory_lock`). The `serve` command is a hard
 gate on this: if the lock is already held by another instance, a second `serve`
 **refuses to start** (non-zero exit before the port is bound) rather than running
 side-by-side. The lock protects in-process state that two live servers would
-corrupt — the settings cache, the rate limiter, the qBittorrent client cache, and
-the ZIM LRU. Set `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1` to override and fall back to
-warn-only (not recommended). The mutating subcommands (`index`, `embed`,
+race — the settings cache, the rate limiter, the qBittorrent client cache, and
+the ZIM LRU. `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1` overrides the refusal and
+starts warn-only — **still not recommended**, but with a precise contract
+rather than a mood (the 2026-12 convergence work, `src/db/notify.rs`):
+
+- **Guaranteed, between connected `serve` processes:** every `serve` runs a
+  dedicated `LISTEN` session regardless of its own opt-out posture, so even a
+  default-posture server converges when an opted-out peer writes. A peer's
+  committed **settings** write (`SettingsCache::update`) triggers a full
+  settings re-read on every connected peer; a peer's low-frequency `zims`
+  write — install finalize (integrity record), resync membership, the index
+  pipeline's run-start and terminal `ready`/`error` flips, per-ZIM settings,
+  `POST /catalog/match` — triggers a catalog `resync()` plus DB-field
+  refresh there. Delivery is within one `NOTIFY` round-trip, and every
+  (re)connect of the session runs a full resync of both caches, so a missed
+  notification is recovered at reconnect (backoff 1 s → 30 s).
+- **Best-effort around that core:** firing the `NOTIFY` is itself
+  best-effort — a failure only logs, and peers then degrade to the
+  pre-notification bound (stale until their next local resync or restart).
+  `index_progress` ticks are deliberately not propagated (their final value
+  arrives with the terminal flip). One-shot CLI subcommands *fire*
+  notifications but run no listener, so they never *receive* them, and a
+  peer whose session is down stays stale until it reconnects and resyncs.
+- **Failure mode:** stale settings/catalog reads on a peer — an out-of-date
+  `index_status`, a missed membership change — never corruption of the
+  peer's caches, and self-healing at the next delivered notification, the
+  reconnect resync, or a restart. A listener task dying unexpectedly exits
+  the process non-zero (fail-closed supervision) instead of degrading
+  silently.
+- **Operator duty in that mode:** watch the `notify` section of
+  `/diagnostic` on every peer (session `connected`/`reconnecting` plus
+  notification/resync/disconnect counters); `/health` reports the
+  `multi_instance`/`multi_db` posture to monitors.
+
+Keep treating the opt-out as a supervised degraded mode, not multi-primary:
+convergence closes the cache-staleness gap, not the concurrent-writer gap —
+with the opt-out two live servers still rewrite the shared `zims` table
+unserialized. The mutating subcommands (`index`, `embed`,
 `list --sync`) **refuse** to run while a server holds the lock (bail with the
 holder's PID, unless `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1`); the read-only
 subcommands (`status`, `mcp`) stay warn-only. While a serve instance holds
 the lock, the in-process `POST /index` endpoint is the alternative to the
 CLI `index` command: it indexes manually placed ZIM files while the server
-keeps running (see the API table above). For production
-deployments, run
+keeps running (see the API table above). For production deployments, run
 at most one `serve` per Postgres database.
 
 **`zim_dir` is a per-database guarantee.** The advisory lock is per-database, so it
