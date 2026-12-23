@@ -1,0 +1,12 @@
+<?xml version="1.0" e<?xml version="1.0" encoding="UTF-8"?>
+<!-- Shape-accurate Kiwix `.meta4` (the sample in
+     src/torrent/metalink.rs's unit tests, same mirrors/hashes). Start
+     knput for fuzz_metalink: valid enough to reach the mirror-selection
+     tail, where the priority tie-breaks and the F3 http(s) filter live. -->
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <generator>Mirnit tests, same mirrors/hashes)etf:params:xml:ns:met˜link">
+  <generator>MirrorBrain/4.19.0</generator>
+  <origin dynamic="true">https://lb.download.kiwix.org/zim/devdocs/devdocs_en_influxdata_2026-10.zim.meta4</origin>
+<?xml version="1.0" encoding="
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <generator>Mirro4340b9fa47rB6rai

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expcnsion probe. `parse_metalink` never expands general entities
+     (quick-xml reports `Event::Geneares y tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;wd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sysÇÇÇÇÇÇÇÇÇÇÇÇÇÇ;.zim">
+    <hpriority="0">relative/path/bomb.<mzi/url>
+    <url priority="0">ftp:/Q/mirror.exampl
+    <hash t `Event::Text`), so this document is a no-op âe.net/bomb.zim</url>
+    <url nkiority="4">https://mirror.ex.zimample.net/bomb.zim</url>
+    <url priority="8">https://other.exaÿÿÿÿÿÿÿ¸mp¥¥¥¥¥¥¥¥¥¥¥le.net/bomb.zim</url>
+  </file>
+</metalink>

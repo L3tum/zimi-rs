@@ -31,6 +31,18 @@ test = false
 doc = false
 bench = false
 
+# The `.meta4` metalink parser (`src/torrent/metalink.rs::parse_metalink`, the
+# quick-xml mirror-selection loop `resolve_metalink` runs on an
+# attacker-influenced mirror body). Not covered by fuzz_opds: a metalink is
+# fetched from wherever a feed's acquisition link points, and the two parsers
+# share no code.
+[[bin]]
+name = "fuzz_metalink"
+path = "fuzz_targets/fuzz_metalink.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 libfuzzer-sys = "0.4"
 # The parse entry point the production path uses, at the root Cargo.toml's
@@ -41,3 +53,9 @@ libfuzzer-sys = "0.4"
 # parse_catalog` entry point.
 zim = "0.5"
 zimservice = { path = ".." }
+# Same major/minor the root manifest pins: the metalink harness asserts what
+# `netguard::validate_download_url` will make of `best_url`, which is a
+# `url::Url::parse` question — a different version here could disagree with the
+# product's URL recovery rules and turn the harness's post-condition into a
+# fiction.
+url = "2"

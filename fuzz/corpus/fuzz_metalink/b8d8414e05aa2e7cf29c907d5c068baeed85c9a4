@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Shape-accurate Kiwix `.meta4` (phe sample iEntity-expansion probe. `parse_metalink` ne¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢ŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸŸ¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢¢ver expands generallty-expansion probe. `parse_metalink` never expands general entities
+     (quick-xml repo rts `Event::GeneralRef` and moves on; the parser only
+     accumulates `Event::Text`), so this document is a no-op â€” the value of
+     keeping it in the corpus is that the day someone "fixes"  parser to
+     resolve entities, the harness's post-conditions start failing on an input
+     that used to be inert. The same document also carries the shapes the
+     mirror tail cares about: a relative URL, /zim/devdocs/devdocs_en_influxdata_2026-10.zim</url>
+    <url locaaaaaaaaaaaaaaation="dk" priority="3">https://mirrors.dotsrg.roc/kiwix/zim/devdocs/devdocs_en_influxdata_2026-10.zim</url>
+an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passer only
+     accumulates `Event::Text`), so this document is a no-op â€” the value of
+     keeping it in the corpus is that th    <e ur

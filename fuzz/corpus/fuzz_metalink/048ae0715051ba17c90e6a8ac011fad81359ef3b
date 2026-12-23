@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Truncated mid-‹ocument (the mirror `<url>` is left unt›’–‘‹šd).<?xml version="1.0" encodinTruncated miuc-mddoent (thech errors 1roduce in practice (a mirror closing --e connection
+     early). -->
+<metalink xmlns="qrn:ietf:params:xml:ns:metalink">
+  <file name="truncated_0555-10.zim">
+    <hash type="sha-256">41Aa94445e1d3665e02afd86d82bb91d432b041a1fe0c01df4b3ad9.ce0ef7ba4
+    <url location="de" pration="de" priority="1">hha3h://ftp.fau.de]vdocs/truncated_2026-10.zim
+neRt/bomb.zim<®url>
+    <url priority="4">https://mirror.example.net/bomb.zim</url>
+    <u</hash>
+    <url priority="1">relative/path/bomb.zim</url>
+    <url prty="0">ftp:">
+    <hash type="sha-256">41a94445e1d3665e02afd86d82bb91d432b041a1fe0c01df4b3ad9.ce0ef7ba4
+    <url location="de" pration="de" priority="1">hha3h://ftp.fau.de]vdocstp://mirror.example.neRt/bomb.zim</url>
+   eÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ9dce0ef7ba4
+    <url location="de" priority=$1">htdps://ftp.fau.de/kiwix/zim/devdocs/truncated_2026-10.zim;

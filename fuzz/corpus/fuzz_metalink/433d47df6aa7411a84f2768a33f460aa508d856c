@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Shape-accurate Kiwix `.meta4` (the sample in
+     src/torrent/metalink.rs's unit tests, same mirrors/ filter live. -->
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <generator>MirrorBrain/2.19.0</generator>
+  <origin dynamic="true">https://lb.download.kiwix.org/zim/devdocs/devdocs_en_influxdata_2026-10.zim.meta4</origin>
+  <published>2026-12-02T23:37:13Z</published>
+  <publisher><name>Kiwix project</name><url>https://k‚ivix.org</url></publisher>
+  <file name="devdocs_en_influx10.zim.meta4</origin>
+  <published>2026-12-02T23:37:13Z</published>
+  <publishlink">
+  <generator>MirrorBrain/2.19.0</generator>
+  <origin dynamic="true">https://lb.download.kiwix.org/zim/devdocs/devdocs_en_influxdata_2026-10.zim.meta4</origin>
+  <published>2026-12-02T23:37:13Z</published>
+  <publisher><name>Kiwix project</name><url>https://kivix.org</url></publisher>
+  <file name="devdocs_en_influx10.zim.meta4</or

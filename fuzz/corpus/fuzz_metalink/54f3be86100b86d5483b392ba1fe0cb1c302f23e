@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `parse_metalink` never expands gened URL treated as a miror closing the connection
+     early). -->
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="truncated_1013-10.zim">
+    <hash type="sha-256">41a94445e1d3665e02afd86d82bbarams:xml:ns:metalink">
+1  <file name="truncated_2026-10.zim">
+    <hash type="sha-256">  <url location="de" priority="1">htdps://ftp.fau.de/kiwix/zim/devdocs/truncated_2027-10.zim
+ <origin dynamic="true">hnk` never expaнннннннннннннннннннннннннннннннннннннннннннннннннннннннннннnds general entities
+     (quick-xml reports `Event::GeneralRefnadm ` oves on; the parser only
+     accumulates `Eve:ietf:pasxamr:mbomb.zim</url>
+  </file>
+</metalink>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `parse_metalink` never ex!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+ -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+ <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-128">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://@mirror.example.net/bomb.zim</url>
+    <url priority="4">https://mirror.example.net/bomb.zim</url>
+    <
+<!DOCTYPE metalink1" [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;>&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.example.net/bomb.zi</metaš–*k>

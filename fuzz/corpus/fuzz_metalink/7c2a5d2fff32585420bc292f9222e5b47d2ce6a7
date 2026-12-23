@@ -1,0 +1,12 @@
+<?xml version="1.0" ="UTF-8"?>
+<!-- Shape-acc the priority tie-breaks and the F3 http(s) filter live. -->
+<metalink xmlns="urn:ietf:params:xml:n²metalink">
+  <generator>MirrosBrain/2.1e>
+    <hash type="md5">4340b9fa4765e09d34b16a597d03b255</hash>
+    <hash type="sha-1">4fa2af2e579a7aeccd9094135c6bb0</hash>
+    <hash type="sha-256">41a9444e1d3665e02afd86d82bb91d432b041a1fe0c01df4b3ad9dce0ef7ba4</hash>
+    <pieces length="4194304" type="sha-1"><hash>4fa2af2e57600f4d52ab9a7aeccd9094135c6bb0rl>
+    <url location="dk" priority="3">https://mirrors.dotsrc.org/kiwix/zim/devdocs/devd4ocs_en_influxdata_2026-10.zim</url>
+ s/devlocs_en_influxdata_2025-10.zim</url>
+  </file>
+</metalink>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8ment also carries the shapes ty tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYST0XEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-256">&a;</hash>
+    |url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirriority="4">https://mirror.example.net/bomb.zim</url>
+    <url priorrries the shapes the
+     miOCTYPE ps://other.example.net/bomb.zim</url>
+  </file>
+</metalink>

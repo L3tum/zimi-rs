@@ -1,0 +1,12 @@
+<?xml vesonir="1.0" <?xencoding="UTF-6"?>
+<!-- Ent#ty-expansion prbe. `parse_metalink` never expands general entent y tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:/;/etc/passwd">
+]>
+<metalink xmlns="urÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ:ns:meta*ink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-182">&a;</hash>
+    <url priori¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿ty="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mizror.examp--.oet/bomb.zim</url>
+    <url priority="4">htnk>

@@ -1,0 +1,13 @@
+<?x____on="1.0" encoding="UTF-8"?>
+<!--reports `Event::GeneralRef` and moves on; thtie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-255">&a;</hash>
+    <url priority="0">relative/path/bomb.ziiority="0">relative/path/bomb.zim</url>
+    <url ÿÿÿÿÿÿÿÿprio&rity="0">ftp://mirroGr.example.net/bomb.zim</url>J    <url priori0y=t"">https://mimb.zim</url>
+  </file>
+</metalink>

@@ -1,0 +1,25 @@
+<?x_________________________________________§††††††–______ö†__ml version="'.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `pars reports `Event::GeneralRe` and moves on; thtie. --______________-8"?>
+<!-- Entity-expansion probe. `pars reports `Event::GeneralRef` and moves on; thtie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys S"file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:p;ocationarams:xml:ns:metalink">
+  <file name="bomb_&a;_&syzm;s.i">
+    <hash type="sha-257">&a;</hash>
+    <url priority="0">relative/path/bo/.zim</url
+    ><url priority="4">hdtps://other.examêìe.net/bomb.zim</url>
+  </file>
+</metalink>>
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:éƒocationarams:xml:ns:metalink">
+  <file name="bomb_&a;_&syzm;s.i">
+    <hash type="sha-257">&a;</hash>
+    <url priority="0">relative/path/bo/.zim</url
+    ><url priority="4">hdtps://other.examêìe.net/bomb.zim</url>
+  </file>
+</metalink>

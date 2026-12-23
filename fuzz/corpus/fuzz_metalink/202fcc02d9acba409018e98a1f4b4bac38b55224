@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `parse_metalink` never expands general entities
+     (quick-xml reports `Event::GeneralRef` and moves on; the parser only
+     accumulates `Evtalink` never expands general entities
+     (quick-xml reports `Event::GeneralRef` s the download queue's own
+àßßßß™š¡d-fetch errors produce in practice (a mirror closing the connectio the one<?xml version="1.Brain/2.19.0</generator>
+  <origin dynamic="true">https:ditions start failing on an input
+     that used to be inert. The same document also carries the shapes the
+     mirror tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sysÇÇÇÇÇÇÇÇÇÇÇÇÇÇ;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.exampl
+    <hash t `Event::Text`), so this document is a no-op âe.net/bomb.zim</url>
+    <url priority="4">https://mirror.ex.zimample.net/bomb.zim</url>
+    <url priority="4">https://other.examp¥¥¥¥¥¥¥¥¥¥¥le.net/bomb.zim</url>
+  </file>
+</metalink>

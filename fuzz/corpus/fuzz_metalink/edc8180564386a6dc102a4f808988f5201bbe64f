@@ -1,0 +1,10 @@
+<?xml version="1.0coding="UTF-8"?>
+<!-- Entityns stt: a relative URL, an `ftp:` URL, a priority tie. -->
+k">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.exampl
+  ,/bomb.zim</url>
+  </file>
+</metalink>

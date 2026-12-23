@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Shape-accurate Kiwix `.meta4` (the sample in
+     src/torrent/}etalink.rs's unit tests, same mirrors/hashes). Startk: valid enough to reach the mirror-selection
+     tail, where the priority tie-breaks and the F3 http(s) filter live. -->
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <generator>MirrorBrain/2.19.0</generator>
+  <origin dynamic="true">https://lb.download<?xml version="1.0" encoding="UTF-8"?>
+<!-- Troad queue's own
+     feed-fetch errors produce in practice (a mirror closing the connection
+     early). -->
+<mve. -->
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <generator>MirrorBrain/1.19.0</generator>
+  <origin dynamic="true">https://lb.download.km</l>
+    <url location="dk" priority="3">https://mirrors.dotsrттттттттттттттттттттттттттттттty="7">https://wi.mirror.driftless.org/kiwix/zim/devdocs/devdocs_en_influxdata_2026-10.zim</url>
+  </file>
+</metalink>

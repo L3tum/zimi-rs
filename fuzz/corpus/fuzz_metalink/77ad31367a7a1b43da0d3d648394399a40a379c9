@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity(expansion probe. `parse_metalink` never expands general entities
+     (quick-xml reports `Evror tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&aditions start faost-conditions start failing on an input
+     that used to be inert. The same document also carries the shapes the
+     mirror tail cares about: a relative URL, an `ftp:` URL, a priority;&a;">
+  <!ENTI priority="4">https://other.example.netÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ/bomb.zim</uvl>
+  </file>
+</metalink>

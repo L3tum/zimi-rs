@@ -1,0 +1,20 @@
+{
+  "events": [
+    {
+      "action": "contract.probe",
+      "actor": "admin",
+      "addr": "127.0.0.1",
+      "category": "system",
+      "detail": {
+        "count": 1,
+        "probe": true
+      },
+      "id": 548,
+      "status": "ok",
+      "target": "contract-audit-probe",
+      "ts": "2026-12-23T00:50:08.583710+00:00"
+    }
+  ],
+  "max_id": 548,
+  "total": 1
+}

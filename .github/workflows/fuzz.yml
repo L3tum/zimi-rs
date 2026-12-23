@@ -11,10 +11,10 @@ on:
       - "Cargo.lock"
       - "src/torrent/opds.rs"
       # Metalink XML (src/torrent/metalink.rs) is the same class of
-      # untrusted parse input as the OPDS feed and .zim archives (2026-12
-      # review): edits to it must trigger this gate even before a dedicated
-      # fuzz_metalink target exists (a fuzz target for it is tracked
-      # separately).
+      # untrusted parse input as the OPDS feed and .zim archives: the bytes
+      # come from an attacker-influenced mirror and are parsed in-process.
+      # fuzz_metalink covers it (added by the 2026-12 review, along with this
+      # path so edits to the parser trigger the gate).
       - "src/torrent/metalink.rs"
       - "src/zim/index.rs"
       # Self-validation: an edit to this file is a deliberate change to the
@@ -33,8 +33,8 @@ on:
 # feed parsing (src/torrent/opds.rs) are code-execution-adjacent surface
 # that RUSTSEC's advisory DB cannot see (the ci.yml audit job's note).
 # This is the CI gate for the `fuzz/` cargo-fuzz workspace (fuzz_zim +
-# fuzz_opds targets; see fuzz/README.md) — local runs stay the fast
-# iteration path between gate runs.
+# fuzz_opds + fuzz_metalink targets; see fuzz/README.md) — local runs stay the
+# fast iteration path between gate runs.
 # Runner notes (self-hosted, act-based):
 # - Why nightly: cargo-fuzz requires a nightly toolchain (the harnesses
 #   build with -Zsanitizer=address, a nightly-only rustc flag). The job
@@ -53,7 +53,7 @@ on:
 #   run scheduled workflows); the paths trigger above still fires on the
 #   push events that touch the fuzzed surface, and workflow_dispatch
 #   remains the manual escape hatch.
-# - No Postgres service: both targets are pure parse harnesses.
+# - No Postgres service: all three targets are pure parse harnesses.
 jobs:
   fuzz:
     runs-on: ubuntu-latest
@@ -99,3 +99,4 @@ jobs:
           cd fuzz
           cargo fuzz run fuzz_zim -- -max_total_time=120
           cargo fuzz run fuzz_opds -- -max_total_time=120
+          cargo fuzz run fuzz_metalink -- -max_total_time=120

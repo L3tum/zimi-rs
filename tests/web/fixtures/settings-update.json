@@ -1,0 +1,170 @@
+{
+  "errors": [
+    "general.log_level: expected a string"
+  ],
+  "settings": {
+    "access": {
+      "admin_password": {
+        "locked": true,
+        "locked_by": "set via environment at startup",
+        "value": ""
+      },
+      "mode": {
+        "locked": true,
+        "locked_by": "set via environment at startup",
+        "value": "open"
+      },
+      "rate_limit_burst": {
+        "value": 200
+      },
+      "rate_limit_rps": {
+        "value": 100
+      },
+      "read_only_token": {
+        "locked": true,
+        "locked_by": "set via environment at startup",
+        "value": ""
+      },
+      "require_auth_for_reads": {
+        "value": false
+      }
+    },
+    "downloads": {
+      "allow_private_networks": {
+        "value": false
+      },
+      "max_bytes": {
+        "value": 549755813888
+      }
+    },
+    "embedding": {
+      "api_key": {
+        "value": ""
+      },
+      "batch_size": {
+        "value": 64
+      },
+      "dimension": {
+        "value": 768
+      },
+      "enabled": {
+        "value": false
+      },
+      "endpoint": {
+        "redacted": true,
+        "value": "[redacted]"
+      },
+      "hnsw_threshold": {
+        "value": 1000000
+      },
+      "max_concurrency": {
+        "value": 4
+      },
+      "model": {
+        "value": "nomic-embed-text"
+      },
+      "timeout_secs": {
+        "value": 60
+      }
+    },
+    "general": {
+      "cors_origins": {
+        "locked": true,
+        "locked_by": "environment (not runtime)",
+        "value": ""
+      },
+      "host": {
+        "locked": true,
+        "locked_by": "environment (not runtime)",
+        "value": "127.0.0.1"
+      },
+      "log_level": {
+        "locked": true,
+        "locked_by": "environment (not runtime)",
+        "value": "info"
+      },
+      "port": {
+        "locked": true,
+        "locked_by": "environment (not runtime)",
+        "value": 8899
+      },
+      "trusted_proxy_cidrs": {
+        "locked": true,
+        "locked_by": "environment (not runtime)",
+        "value": ""
+      },
+      "zim_dir": {
+        "locked": true,
+        "locked_by": "environment (not runtime)",
+        "redacted": true,
+        "value": "[redacted]"
+      }
+    },
+    "search": {
+      "default_limit": {
+        "value": 10
+      },
+      "fts_weight": {
+        "value": 0.6
+      },
+      "max_limit": {
+        "value": 50
+      },
+      "trgm_threshold": {
+        "value": 0.3
+      },
+      "trgm_weight": {
+        "value": 0.4
+      },
+      "vector_weight": {
+        "value": 0.5
+      }
+    },
+    "torrent": {
+      "allow_private_networks": {
+        "value": false
+      },
+      "auto_update": {
+        "value": false
+      },
+      "category": {
+        "value": "zimservice"
+      },
+      "enabled": {
+        "value": false
+      },
+      "file_strategy": {
+        "value": "hardlink"
+      },
+      "keep_completed": {
+        "value": true
+      },
+      "max_active": {
+        "value": 4
+      },
+      "opds_url": {
+        "redacted": true,
+        "value": "[redacted]"
+      },
+      "password": {
+        "value": ""
+      },
+      "poll_secs": {
+        "value": 5
+      },
+      "save_path": {
+        "value": "/downloads"
+      },
+      "seed_ratio": {
+        "value": 2.0
+      },
+      "url": {
+        "value": ""
+      },
+      "username": {
+        "value": ""
+      }
+    }
+  },
+  "updated": 1
+}
