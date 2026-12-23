@@ -256,7 +256,9 @@ continuation's emitted text. A bulk "strip trailing whitespace" pass (editor
 setting, `sed -i 's/ $//'`, formatter) will **silently corrupt** SQL and log
 strings by deleting spaces inside the literal. `cargo fmt` does not touch it
 and eslint does not flag the web side — this is intentional, not sloppiness.
-If a diff removes a space before a `\` continuation, restore it.
+If a diff removes a space before a `\` continuation, restore it. The repo's
+`.editorconfig` sets `trim_trailing_whitespace = false` as the preventive
+guard; editors that ignore `.editorconfig` need trimming turned off by hand.
 
 ## Convention: recording an audit event (and where SQL is allowed to live)
 
@@ -281,11 +283,21 @@ The event trail is `audit_log` (migration 020), written through
   not be able to fail a request. Retention-failure detail is deliberately kept
   in-process (see `src/audit.rs`: Postgres logs the failed statement's text
   with its bound parameters into the journald whose disk the prune protects).
-- **SQL only in `src/db/`.** `scripts/check-boundaries.sh` rejects a SQL string
-  literal anywhere under `src/serve/` or `src/mcp/` (P2) and a `db::raw::*` /
-  `raw::*` call site under `src/serve/` (P4), so a new endpoint takes its data
-  through a named `src/db/<domain>.rs` helper — `handlers/audit.rs` +
-  `db/audit_log.rs` and `db_stats.rs` + `db/stats.rs` are the pairs to copy.
+- **Where SQL actually lives (gate vs. convention).** Do not record "SQL
+  confined to `src/db/`, gated" — that is false. What the scripts enforce:
+  `scripts/check-boundaries.sh` rejects a SQL string literal under
+  `src/serve/` and `src/mcp/` (P2) and an unmarked `db::raw::*` / `raw::*`
+  call site in serve-layer files outside `src/serve/handlers/` (P4);
+  `scripts/check-raw-sql.sh` requires a `// RAW-OK: <reason>` marker on
+  every direct `sqlx::query*` call site outside `src/db/` (rule 1) and
+  rejects unmarked `db::raw::*` sites in `src/serve/handlers/` (rule 2).
+  Background layers (`src/torrent`, `src/zim`, `src/search`, `src/embed`,
+  `src/startup`) call `db::raw::*` by design — that is the intended path.
+  "Application SQL lives in `src/db/`" is the convention, stated in
+  ARCHITECTURE.md ("Persistence layer" → Raw-SQL policy), not a gate. For
+  new endpoints it is binding anyway: take the data through a named
+  `src/db/<domain>.rs` helper — `handlers/audit.rs` + `db/audit_log.rs`
+  and `db_stats.rs` + `db/stats.rs` are the pairs to copy.
 
 ## Convention: a stored credential may only travel to the destination it is stored for
 

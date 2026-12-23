@@ -73,10 +73,46 @@ pub fn redact_url(url: &str) -> String {
     url.to_string()
 }
 
+/// Bytes → lowercase hex (digests, fingerprints — no `hex` dependency).
+/// The crate's single bytes→hex implementation; the `sha2:` legacy hash
+/// format and the qBittorrent fingerprint go through here.
+pub(crate) fn hex_encode(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for byte in b {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{byte:02x}");
+    }
+    s
+}
+
+/// Current unix seconds (0 when the system clock is pre-epoch — never in
+/// practice). The crate's single wall-clock `now()` in seconds; backoff
+/// windows and snapshot TTLs stamp through here.
+pub(crate) fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{escape_like, redact_url, sanitize, SANITIZE_MAX_CHARS};
+    use super::{escape_like, hex_encode, now_unix_secs, redact_url, sanitize, SANITIZE_MAX_CHARS};
+
+    #[test]
+    fn hex_encode_is_lowercase_padded() {
+        assert_eq!(hex_encode(&[]), "");
+        assert_eq!(hex_encode(&[0x00, 0x0a, 0xff]), "000aff");
+        assert_eq!(hex_encode(b"abc"), "616263");
+    }
+
+    #[test]
+    fn now_unix_secs_is_epoch() {
+        // Must be a plausible unix clock (well past 2020), not a monotonic
+        // counter — the backoff windows compare it against DB timestamps.
+        assert!(now_unix_secs() > 1_577_836_800);
+    }
 
     #[test]
     fn sanitize_strips_control_chars_and_clamps() {
