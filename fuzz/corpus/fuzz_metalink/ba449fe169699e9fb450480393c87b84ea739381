@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `parse_metalink` never exp
+     mirror tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!EN to be inert. The same document also carries the shapes the
+     mirror tail cabout: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+n an input
+     that used to be inean `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;a<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+n an input
+     that used to be inean `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;a;&&a;&a;&a;&a;&a;">
+  <!EN;&&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passer only
+     accumulates `Event::Text`), so this document is a no-o</file>
+</metalink>

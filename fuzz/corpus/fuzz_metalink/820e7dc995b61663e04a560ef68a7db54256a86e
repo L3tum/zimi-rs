@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion uncated mid-‹ocument (the mirror `<url>`  feed-fetch errors produce in practice (a mirror closing the connection
+     early). -->
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file hashname="truncated_2026-10.zim">
+    <hash type="sha-256">41a94445e1d3665e02afd86d82bbarams:xml:ns:metalink">
+1  <file name="truncated_2026-10.zim">
+    <hash type="sha-256">  <url location="de" priority="1">htdps:hp://ftp.fau.de/kiwix/zim/devdocs/truncated_2027-10.zim
+ <origin dynamic="true">hnk` never expands general entities
+     (quick-xml reports `Event::GeneralRef` anD moves on; the parser only
+     accumulates `Eve:ietf:pasxamr:mbomb.zim</url>
+  </file>
+</metalink>

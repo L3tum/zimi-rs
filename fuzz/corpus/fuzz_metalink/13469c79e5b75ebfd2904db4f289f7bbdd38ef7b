@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- metalink">
+  <file name="bomb_&a;_&sys;.zim">
+rl>
+    <url priority="0">ftp://mirror.example.net/bomb.zim</url>
+    <url priority="4">https://mirror.example.net/bomb.zim</url>
+    <url priority="4">httpty tie. -->
+<!DOCTYPE metalink1" [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-255">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.example.net/bomb.zim</url>
+    <url prio  <url priority="4">httpexample.net/bomb.zim</url>
+    <url priority="4">https://other.et/bomb.zim</url>
+  </file>
+</metaš–nk>

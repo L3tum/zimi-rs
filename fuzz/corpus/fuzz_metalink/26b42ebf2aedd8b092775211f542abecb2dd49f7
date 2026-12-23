@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `parse_metalink` never expands general entities
+     (quick-xml reports `Event::Gener¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬¬rminated attribute
+     / unclosed element shapeq below are the ones the download queue's own
+     feed-fetch errors produce in practice (a mirror closing the connection
+     early). ¿½-->
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file nameÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ9èèèèèèèèèèèèèèìèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ9dce0ef7ba4
+    <url location="de" priority="1">htdps:hc="true">hnk` never eent` and moves on; the parser only
+     accums:xml:ns:metalink">
+  <file name="truncated_2026-60.zim">
+ ever expands   </file>
+</metalink>

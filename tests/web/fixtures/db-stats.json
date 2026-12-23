@@ -1,0 +1,34 @@
+{
+  "articles": {
+    "embedded": 0,
+    "rows_estimate": 0
+  },
+  "db_size_bytes": 93543447,
+  "indexes": [
+    {
+      "bytes": 45318144,
+      "name": "idx_articles_embedding",
+      "table": "articles",
+      "valid": true
+    }
+  ],
+  "tables": [
+    {
+      "index_count": 10,
+      "name": "articles",
+      "rows_estimate": 0,
+      "total_bytes": 83410944
+    }
+  ],
+  "vector_index": {
+    "embedded_rows": 0,
+    "index": "present"
+  },
+  "zims": {
+    "error": 0,
+    "indexing": 0,
+    "pending": 0,
+    "ready": 0,
+    "total": 0
+  }
+}

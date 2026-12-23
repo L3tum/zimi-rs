@@ -7,8 +7,8 @@
 // tests/web/index.test.mjs.
 //
 // Data shape (GET /catalog, src/serve/handlers/catalog.rs):
-//   { configured, fetched_at, count,
-//     entries: [{ name, title, updated, download_url, downloaded }] }
+//   { configured, fetched_at, entries: [{ name, title, updated, download_url,
+//                    downloaded }] }   (the captured contract: tests/web/fixtures/catalog.json)
 //
 // Run: node --test tests/web/catalog.test.mjs   (or: make web-test)
 
@@ -46,7 +46,7 @@ function catalogFetch({ entries = ENTRIES, downloads = [] } = {}) {
         status: 200, ok: true,
         json: async () => ({
           configured: true, fetched_at: '2026-01-01T00:00:00Z',
-          count: entries.length, entries,
+          entries,
         }),
       });
     }
@@ -70,7 +70,7 @@ test('catalog: unconfigured state shows the not-configured panel, no table', asy
     if (url === '/catalog') {
       return Promise.resolve({
         status: 200, ok: true,
-        json: async () => ({ configured: false, fetched_at: null, count: 0, entries: [] }),
+        json: async () => ({ configured: false, fetched_at: null, entries: [] }),
       });
     }
     throw new Error('unexpected fetch: ' + url);
@@ -282,7 +282,7 @@ test('catalog: Download click POSTs /downloads {url} and re-renders Queued…', 
         status: 200, ok: true,
         json: async () => ({
           configured: true, fetched_at: '2026-01-01T00:00:00Z',
-          count: ENTRIES.length, entries: ENTRIES,
+          entries: ENTRIES,
         }),
       });
     }
@@ -356,7 +356,7 @@ test('catalog: configured but empty feed hides the table without a no-match mess
         status: 200, ok: true,
         json: async () => ({
           configured: true, fetched_at: '2026-01-01T00:00:00Z',
-          count: 0, entries: [],
+          entries: [],
         }),
       });
     }
@@ -391,7 +391,7 @@ test('catalog: POST /downloads failure → error toast + Download button restore
         status: 200, ok: true,
         json: async () => ({
           configured: true, fetched_at: '2026-01-01T00:00:00Z',
-          count: ENTRIES.length, entries: ENTRIES,
+          entries: ENTRIES,
         }),
       });
     }
@@ -439,7 +439,7 @@ test('catalog: queue draining re-derives downloaded flags from GET /list', async
         status: 200, ok: true,
         json: async () => ({
           configured: true, fetched_at: '2026-01-01T00:00:00Z',
-          count: ENTRIES.length, entries: ENTRIES,
+          entries: ENTRIES,
         }),
       });
     }
@@ -497,7 +497,7 @@ test('catalog: open mode — redacted row keeps our queued entry Queued… via i
         status: 200, ok: true,
         json: async () => ({
           configured: true, fetched_at: '2026-01-01T00:00:00Z',
-          count: entries.length, entries,
+          entries,
         }),
       });
     }
@@ -542,7 +542,7 @@ test('catalog: open mode — redacted queued rows never claim an entry', async (
         status: 200, ok: true,
         json: async () => ({
           configured: true, fetched_at: '2026-01-01T00:00:00Z',
-          count: entries.length, entries,
+          entries,
         }),
       });
     }
@@ -589,7 +589,7 @@ test('catalog: open mode — our row reaching a terminal status drops out', asyn
         status: 200, ok: true,
         json: async () => ({
           configured: true, fetched_at: '2026-01-01T00:00:00Z',
-          count: entries.length, entries,
+          entries,
         }),
       });
     }

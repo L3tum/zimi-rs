@@ -1,0 +1,14 @@
++<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `parse_metalink` never expands general entities
+     (quick-xml reports `Event::GeneralRef` and moves o   that used to be inert. The same document also carries the shapes the
+     mirror tail cares about: a relative URL, an `ftp:` URL, a prioiity tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+   ut must yield <hash type="sha-512">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url > <  
+url priority the `<fi="0">ftp:/le>` name/mirror.exampl
+   

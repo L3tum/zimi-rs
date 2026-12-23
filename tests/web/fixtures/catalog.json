@@ -1,0 +1,13 @@
+{
+  "configured": true,
+  "entries": [
+    {
+      "download_url": "https://download.invalid.test/zim/tiny_2026-01.zim",
+      "downloaded": false,
+      "name": "tiny_2026-01",
+      "title": "Tiny (contract entry)",
+      "updated": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "fetched_at": "2026-12-22T23:55:22Z"
+}

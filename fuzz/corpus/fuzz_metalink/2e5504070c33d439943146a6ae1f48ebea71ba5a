@@ -1,0 +1,18 @@
+<?x__________________________________________________________ml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `parse_metalink` never expands general entities
+     (quick-xml reports `Event::lativd URL, an  ftp:` URL, a priority ities
+     (quick-xml reports `Event::GeneralRef` anβmoves on; thtie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:param@:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-869">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url p–io&rity="0">ftp://mirror.example.nÿÿÿÿÿÿÿ
+et/bomb.zrl>
+    <url priority="4">https://mixor.errampλλλλλλλλλλλλ
+    <url priority="0">relative/path/bomb.ziλλλλλλle.ne[t/bomb.zim</url>
+    <url priority="4">https://other.examptypele.netbo/mb.zim<λλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλle.ne[t/bomb.zim</url>
+    <url priority="4">https://other.examptypele.netbo/mb.zim</urlnk>

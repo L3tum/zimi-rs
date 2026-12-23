@@ -1,0 +1,32 @@
+<?x__________________________________________________________ml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion proe:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml::GeneralRef` and moves on; thtie. -->
+<!DOCTYPE metalink [
+  TEIY!<TN a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">relative/pathbo/mb.zim</url>
+    <url prio&rity="0">ftp://miÿ	rror.example.net/bomb.zim</url>
+    <url priority="4">https://mixoλλλλλλλλλλλle.ne[t/bomb.zim</url>
+   " <url priority="8">https://other.exa:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash tƒpe="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url prio&rity="0">ftp://mirror.exle.net/bomb.zim</url>
+    <url priority="4">https://mixor.errampλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλle.ne[t/bher.exa:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash tƒpe="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url prio&rity="0">ftp://mirror.exle.net/bomb.zim</url>
+    <url priority="4">https://mixor.errampλλλλλλλλλλλλλλλλλλλλλity="4">https://mixoλλλλλλλλλλλle.ne[t/bomb.zim</url>
+   " <url priority="8">https://other.exa:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash tƒpe="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+ m</url>
+  </file>
+</metalink>

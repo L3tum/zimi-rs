@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `parse_metalink` never expands general entities
+     (quick-xml reports `Event::GeneralRef` and moves on; the parser only
+     accumulates `Event::Text`), so this document is a no-op â€” the value of
+     keeping it in the corpus is that the day someone "fixes" the parser to
+     resolve entities, the harness's post-conmetalink">
+  <generator>MirrorBrain/2.19.0</generator>
+  <origin dynamic="true">https:ditions start failing on an input
+     that used to be inert. The same document also carries the shapes the
+     mirror tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sysÇÇÇÇÇÇÇÇÇÇÇÇÇÇ;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.exampl
+    <hash t `Event::Text`), so this document is a no-op âe.net/bomb.zim</url>
+    <url priority="4">https://mirror.example.net/bomb.zim</url>
+    <url priority="4">https://other.examp¥¥¥¥¥¥¥¥¥¥¥le.net/bomb.zim</url>
+  </file>
+</metalink>

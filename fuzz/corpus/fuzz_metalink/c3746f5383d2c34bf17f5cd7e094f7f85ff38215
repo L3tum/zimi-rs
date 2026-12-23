@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion ;rail cares about: a relative URL< an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [>
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file namev="bomb_&a;_&sys;.zim">
+    <hash type="sha-307">&a;</hash>
+    <urlh/bomb.zim</url>
+    <url priority="0000000000000000000000000000000000000000000000000000000000000018446744073709551615">ftp://mrelative URL< an `ftp:`im</url>
+ó </file>
+</melink>

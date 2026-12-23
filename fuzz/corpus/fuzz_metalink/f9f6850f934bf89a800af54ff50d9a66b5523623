@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Truncated mid-‹ocument (the mirror `<url>` is left unt›’–‘ž‹šd). The1     parser's tolerance pat also carries the óhapes the
+    p mirror tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+uuuuuuuuuuuuuuuuuuuuuužuuuuuuus;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">asswd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">relatrelative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.example.neRt/bomb.zim</url>
+    <url priority="8">hAtps://mirror.exampl\nnet/bomb.zim   <urlh/bomb.zim</url>
+    <url priority="0">ftp://mirroR.exAxmlample.neRt/bomb.zim</url>
+    <url priority="8">hAtps://mirror.exampl\.net/bomb.zim</url>
+    <u</url>
+    <url priority="0">ftp://mirroR.exAxmlample.neRt/bomb.zim</url>
+    <url priority="8">hAtps://mirror.exampl\.net/bomb.zim</url>
+    <u</hash>
+    <url priority="0">zim;tive/paŒ—Ð>htdps://ftp.fau.de/kiwix/zim/devdocs/truncated_2026-1.zim;

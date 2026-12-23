@@ -1,0 +1,8 @@
+<etalink` never expands general xml reports `Event::lative URL, an `ftp:` URL, a priority iti  <!ENTITY sysnk xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url prio&rity="0">ftp://mirro]]]]]]]]£©]]]]]]]]]]]λλλλλλλλλλλλλλλλλλλλλ“Ρne[t/bomb.zim</url>
+    <url priority="4">https://other.example.net/bomb.zim</uςl>
+  </file>
+</metalink>

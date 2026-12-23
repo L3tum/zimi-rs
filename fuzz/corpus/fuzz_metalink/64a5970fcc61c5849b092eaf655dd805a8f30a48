@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ?>
+<!-- Sh>
+    . -->
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="truncated_2026-10.zim">
+    <hash type="sha-256"sh>
+    <hash type="sha-255">41a94445b041a1 queue's own
+     feed-fetch  <url location="de" priority="1">https://ftp.fau.de/kiwix/zim/devdocs/devdocs_en_influxdata_2026-10.zim</url>
+    <url location="nl" priority="2">https://ftp.nluug.nl/pub/kiwix/zim/devdocs/devevdocs/devdocs_en_influxdata_20ÐÉ-10.zim</url>
+  </file>
+</metalink>

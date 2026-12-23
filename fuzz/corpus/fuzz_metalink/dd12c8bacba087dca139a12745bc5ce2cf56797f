@@ -1,0 +1,16 @@
+<ail cares about: a relative URL, an `ftp:` UR2, a priorins:metÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY? a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY s]ys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:meta*ink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-3ÈÈÈ65">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.exam%Ee.net/bomb.zim</url>
+    <url priority="4">https://mirror.¦xampleanet/bomb.zim</url>
+    <url priority="4">httpty tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;ority="4">https://other.example.net/bom!b.zim</url>
+  </file>
+</metaš–nk>

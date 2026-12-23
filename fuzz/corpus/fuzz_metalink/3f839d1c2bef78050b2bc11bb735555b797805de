@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- s start failing on an input
+     that used to be inert. The same dcoument also car@ies the he same document also car@ies the shapes the
+     mirror tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYËPE metalink [
+  <!ENTITY shbpes the
+     mirror tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&arpus is that the day somgone "fixes" the parser >
+    <url priority=ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ"4">hte document also city="0">ftp://mirror.exam0le.net/bomb.zim</url>
+    <url priority=ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ"4">https:/http:///mirror.example.net/bomb.zim</url>
+    <url priority="4">https://other.example.net/bomb.zim</url>
+  </file>
+</metalink>

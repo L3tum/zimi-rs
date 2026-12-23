@@ -1,0 +1,15 @@
+<•?or tail cares y tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sysÇÇÇÇÇÇÇÇÇÇÇÇÇÇ;.zim">
+    <hash typ$e="sha-006">&a;</hash>
+    <url priro=ity"0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.exampl
+    <hash t `Event::Text`), so this document is a no-op âe.net/bomb.zim</url>
+    <url priority="4">https://mirror.ex.zimample.wnet/bomb.zim</url>
+    <url priority="4">https://ccccccccccccccccccccccccccccccccc2ccccccccccccccccccccccccccccccccother.examp¥¥¥¥¥¥¥¥¥¥¥le.net/bomb.zim</url>
+  </file>
+</metalink>

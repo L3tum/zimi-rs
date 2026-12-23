@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Truncated mid-V‹ocument (the mirror `<url>` is left unt›’–‘‹šd). The
+     paresr's tolerance pat also carries the shapes the
+     mirror tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "d">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-257">&a;</hash>
+    <url priority="0">relative/path/bomb.zhm</url>
+    <url priority="0">bomb.zim</url>
+    <url priority="4">https://mirror.example.netÑšb.zim</url>
+    <uftp://mirvor.exampliority="0">ftp://mirror.exam>
+    <url priority="4">https://mirror.example.netÑšb.zim</url>
+    <url prioribomb.zim</url>
+    <url priority="4">https://mirror.example.netÑšb.zim</url>ößßæ <url priori<url priority="4">https://mirror.example.netÑšb.zim</url>
+    <url priorith is `Err(_) => breDÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ

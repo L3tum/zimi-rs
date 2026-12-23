@@ -1,0 +1,14 @@
+<?x__________________________________________________________ml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expalRef` and moves on; thtie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-255">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url prio&rity="0">ftp://mirror.example.net/bomb.zim</url>J    <url priority="4">https://mixor.errampλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλle.ne[t/bomb.zim</url>
+    <url priority="4">https://other.exam“e.net/bomb.zim</url>
+  </file>
+</metalink>

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. ``ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sysÇÇÇÇÇÇÇÇÇÇÇÇÇÇ;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="1">ftp://mirýÿÿÿÿÿÿÿror.exampl
+    <hash t `Event::Text`), so this document is a no-op âe.net/bomb.zim</url>
+    <url priority="4">https://. Thteenru minated attribute
+     / unclosed elemeyh"=ü3pl
+    <hash t `Event::Text`), so this document is a no-op âe.net/bomb.zim</url>
+    <url<?xml version priority="4">htt=p

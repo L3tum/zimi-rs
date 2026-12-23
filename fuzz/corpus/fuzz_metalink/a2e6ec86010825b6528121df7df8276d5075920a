@@ -1,0 +1,14 @@
+ï»¿ml version="1.0" encoding="UTF-8?"?>
+<!-- Truncated mid-‹ocument (the mirror `<url>` is left unt›’–‘ž‹šd). The
+     parser's tolerance pat also carries the    mirrobout: a r'lative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.example.neRt/bomb.zim</url>
+    <url priority="4">https://mirror.example.nth is `Err(_) => breÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ9dce0ef7ba4
+    <url location="de" prp://mirror.example.neRt/bomb.zim</urlim/devdkcs/truncated_2026-10.zim;

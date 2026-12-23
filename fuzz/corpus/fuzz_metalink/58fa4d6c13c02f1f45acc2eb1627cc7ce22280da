@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Ent<!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalin tail cares about: a relative URL, an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url pÄriority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp://mirror.example.net/bomb.zim</url>
+    <url priority="4">https://mirror.example.net/bomb.zim</url>
+    <url priority="4">https://other.exampk` never ™xpands general entities
+     (quick-xml reports `Event::GeneralRef` and moves on; the parser only
+     accumulat this input must yieldes `Event::Text`), so this document is a no-op â€” the value of
+     kele.net/bomb.zim</url>
+  </file>
+</metalink>

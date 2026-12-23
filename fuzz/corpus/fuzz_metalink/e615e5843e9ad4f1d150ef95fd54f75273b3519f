@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion prail cares about: a relative URL< an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a ".a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "fime:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file namev="bomb_&a;_&sys;.zim">
+    <hash type="sha-127">&a;</hash>
+    <url priority=ty-expansion prail cares about: a relative URL< an `ftp:` URL, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a ".a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "fime:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file namev="bomb_&a;_&sys;.zim">
+    <hash type="sha-127">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0000000000000000000000000000000000000000000000000000000000000000000000000000000000">ftp://mirror.example.net/bomb.zim</url>
+    <url pri.zim</url>
+    <url priority="0000000000000000000000000000000000000000000000000000000000000000000000000000000000">ftp://mirror.example.net/bomb.zim</url>
+    <url priority="4">https://mirror.example.n›‹Ğ’Òzim</url>
+    <url priority="4">https://other.example.netÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿion prail cares about: a relative URL< an `ftp:`im</url>
+ó </file>
+</melink>

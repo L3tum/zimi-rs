@@ -162,7 +162,11 @@ fn check_metalink_budget(declared: Option<u64>, actual: usize) -> Result<()> {
     Ok(())
 }
 
-/// Parse a metalink document (pure — the network path's test seam).
+/// Parse a metalink document (pure — the network path's test seam, and the
+/// fuzz target's entry point (`fuzz/fuzz_targets/fuzz_metalink.rs`): `pub` for
+/// the same reason [`super::opds::parse_catalog`] is `pub` — the bytes come
+/// from an attacker-influenced mirror, and the fuzz target must reach the
+/// parser without a network).
 ///
 /// Returns `Err` when the document has no `<file>` element or no `<url>`
 /// whose text ends in `.zim` (case-insensitive) — such a document is not
@@ -170,7 +174,7 @@ fn check_metalink_budget(declared: Option<u64>, actual: usize) -> Result<()> {
 /// **lowest numeric `priority`** attribute; ties keep document order, and
 /// a missing/unparseable `priority` is treated as `i64::MAX` (lowest
 /// precedence, so mirrors that declare a priority always win).
-fn parse_metalink(xml: &str) -> Result<MetalinkInfo> {
+pub fn parse_metalink(xml: &str) -> Result<MetalinkInfo> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
     let mut filename: Option<String> = None;
@@ -521,6 +525,118 @@ mod tests {
         assert_eq!(info.best_url, "https://x/inside.zim");
     }
 
+    /// Entity declarations and references must not change what the parser
+    /// accepts or the values it extracts — the fuzz corpus carries an
+    /// `entity-bomb.meta4` seed for the same reason, and this is its
+    /// non-hermetic twin (see `fuzz/README.md`).
+    ///
+    /// The property that makes the metalink path safe against the classic XML
+    /// attacks is that **general entities are never resolved**: quick-xml's
+    /// event reader (`Reader::from_str` + `read_event_into`) reports entity
+    /// references without substituting anything, and this parser only
+    /// accumulates `Event::Text`. A billion-laughs document therefore cannot
+    /// expand into the allocation that kills a download worker, and a `SYSTEM`
+    /// `file:///etc/passwd` entity cannot exfiltrate a file into
+    /// `filename`/`best_url` — the reference stays literal text. The
+    /// assertions pin exactly that: the parse terminates, nothing was
+    /// expanded, and the chosen mirror is the real http(s) candidate rather
+    /// than anything entity-derived.
+    ///
+    /// If a future change resolves entities here, the `!contains("AAAA")` and
+    /// "no checksum" assertions fail — and the fuzz target's post-conditions
+    /// start firing on its previously inert seed.
+    #[test]
+    fn parse_metalink_never_resolves_entities() {
+        // `&a;` self-nests (the billion-laughs shape), `&sys;` names an
+        // external file, `&amp;` is the predefined entity. All three must stay
+        // literal.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE metalink [
+  <!ENTITY a "AAAA&a;AAAA">
+  <!ENTITY sys SYSTEM "file:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="&a;&sys;&amp;.zim">
+    <hash type="sha-256">&a;</hash>
+    <url priority="9">https://mirror.example.net/bomb.zim</url>
+  </file>
+</metalink>"#;
+        let info = parse_metalink(xml).expect("entities must not break the parse");
+
+        let name = info.filename.expect("the <file> name is present");
+        assert!(
+            !name.contains("AAAA"),
+            "an internal entity was expanded into the filename: {name:?}"
+        );
+        assert!(
+            !name.contains("root:") && !name.contains("/etc/passwd"),
+            "an external entity was resolved into the filename: {name:?}"
+        );
+        // The hash slot holds raw reference text, which is not hex → no
+        // checksum, rather than an expanded/absurd one.
+        assert_eq!(
+            info.sha256, None,
+            "entity text must not normalize into a checksum"
+        );
+        assert_eq!(info.best_url, "https://mirror.example.net/bomb.zim");
+    }
+
+    /// Malformed and truncated documents are the fuzz target's bread and
+    /// butter; this is the unit twin of the two documented tolerances: a
+    /// truncated tail keeps what parsed (`Err(_) => break`), and a document
+    /// with no usable `<file>`/`.zim` mirror is a rejection rather than a
+    /// success with a garbage URL.
+    #[test]
+    fn parse_metalink_tolerant_of_truncated_and_incomplete_documents() {
+        // Truncated mid-document: the `<file>` and its mirror already parsed.
+        let truncated = r#"<?xml version="1.0"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="half.zim">
+    <url priority="1">https://mirror.example.net/half.zim"#;
+        let info = parse_metalink(truncated).expect("a truncated tail keeps what it read");
+        assert_eq!(info.filename.as_deref(), Some("half.zim"));
+        assert_eq!(info.best_url, "https://mirror.example.net/half.zim");
+
+        // No `<file>` at all; a `<file>` whose only mirror is un-fetchable
+        // (F3: `ftp:` is outside the pinned-GET scheme gate); an attribute-only
+        // name. All rejections, none a panic.
+        assert!(parse_metalink("<metalink></metalink>").is_err());
+        assert!(parse_metalink(
+            "<metalink><file name=\"a.zim\"><url>ftp://x/a.zim</url></file></metalink>"
+        )
+        .is_err());
+        assert!(
+            parse_metalink("<metalink><file><url>https://x/a.zim</url></file></metalink>").is_err()
+        );
+    }
+
+    /// The production decode is `String::from_utf8_lossy` (in
+    /// `resolve_metalink_pinned`), so a hostile mirror's invalid bytes reach
+    /// the parser as U+FFFD rather than as raw bytes — the shape the fuzz
+    /// target generates and the shape this pins: the parse still terminates and
+    /// the mirror selection is unaffected, while the garbage `name` survives as
+    /// replacement characters.
+    ///
+    /// Pinned because it is the load-bearing detail two layers away: the
+    /// replacement-char name is NOT what reaches the filesystem — `add_download`
+    /// rejects any name with separators/`..`/leading dot via
+    /// `files::validate_download_name` (`meta4_name` flows through the same
+    /// check), so a metalink cannot steer the `.part` path. If a future change
+    /// ever drops that check, this test is the record that the metalink
+    /// document — not the operator — supplied the name.
+    #[test]
+    fn parse_metalink_survives_the_lossy_decode_of_binary_bodies() {
+        let binary = b"<?xml version=\"1.0\"?>\n<metalink>\n  <file name=\"\xff\xfe\">\n    <url priority=\"1\">https://mirror.example.net/x.zim</url>\n  </file>\n</metalink>";
+        let xml = String::from_utf8_lossy(binary);
+        let info = parse_metalink(&xml).expect("binary bytes are tolerated, not fatal");
+        assert_eq!(
+            info.filename.as_deref(),
+            Some("\u{fffd}\u{fffd}"),
+            "the lossy decode must reach the parser as replacement chars"
+        );
+        assert_eq!(info.best_url, "https://mirror.example.net/x.zim");
+    }
+
     #[test]
     fn metalink_budget_rejects_oversized_bodies() {
         // Pre-read check on a lying Content-Length.
@@ -558,6 +674,49 @@ mod tests {
         assert!(!is_fetchable_mirror_url("ftp://ftp.fau.de/x/a.zim"));
         assert!(!is_fetchable_mirror_url("file:///var/a.zim"));
         assert!(!is_fetchable_mirror_url("not a url at all.zim"));
+    }
+
+    /// F3's gate is `url::Url::parse` + a scheme test, and the `url` crate
+    /// implements the WHATWG recovery for a special scheme whose `//` is
+    /// missing: `https:/evil.com/a.zim` (one slash) and `https:evil.com/a.zim`
+    /// (none) both parse as `https://evil.com/a.zim`. So both survive F3 —
+    /// pinned here because the consequence is visible two layers up:
+    ///
+    /// - `best_url` carries the document's RAW spelling, not the normalized
+    ///   form, so the download row's URL/dedup key is what the mirror wrote.
+    ///   The same object can therefore hold two live rows
+    ///   (`https://host/a.zim` and `https:host/a.zim`) — the BUG-3 dedup
+    ///   invariant is per-text, not per-parsed-URL.
+    /// - What the download path enforces on is the parse, not the text: the
+    ///   host `netguard` checks is the host reqwest dials (same crate), so
+    ///   this recovery cannot smuggle a host past the SSRF gate. A
+    ///   `000000000000` host literal is the sharp edge — it parses to
+    ///   `0.0.0.0`, which the gate then judges like any other address.
+    ///
+    /// If the F3 gate ever becomes a textual prefix test, the first assertion
+    /// fails and the second documents what the replacement must preserve.
+    #[test]
+    fn parse_metalink_f3_accepts_url_crate_recovered_scheme_spellings() {
+        let xml = |u: &str| {
+            format!(
+                "<metalink><file name=\"a.zim\"><url priority=\"1\">{u}</url></file></metalink>"
+            )
+        };
+        for raw in ["https:/evil.com/a.zim", "https:evil.com/a.zim"] {
+            let info = parse_metalink(&xml(raw))
+                .unwrap_or_else(|_| panic!("{raw:?} must survive F3 (it parses as https)"));
+            assert_eq!(info.best_url, raw, "best_url keeps the raw spelling");
+            let parsed = url::Url::parse(&info.best_url).expect("the download path can parse it");
+            assert_eq!(parsed.scheme(), "https");
+            assert_eq!(
+                parsed.host_str(),
+                Some("evil.com"),
+                "the host netguard checks is the host the client dials"
+            );
+        }
+        // The recovered shape is still a *documented* rejection when it is not
+        // http(s) at all.
+        assert!(parse_metalink(&xml("ftp:/evil.com/a.zim")).is_err());
     }
 
     /// F3: a schemeless (relative) mirror candidate at the BEST priority

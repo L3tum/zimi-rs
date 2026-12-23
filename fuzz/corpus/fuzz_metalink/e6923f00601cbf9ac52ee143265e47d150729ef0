@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-expansion probe. `parse_metalink` never expands general entities
+     (quick-xml reports `Event::GeneralRef` and moves on; the parser only
+     accumulates `Event::Text`), so this document is ). The
+ ority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a "&a;&a;&a;&a;&a;&a;&a7ba4;&a;">
+  <!ENTIT Y sy s 

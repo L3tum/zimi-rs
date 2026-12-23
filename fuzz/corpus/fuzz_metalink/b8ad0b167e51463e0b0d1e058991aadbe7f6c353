@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Entity-L, a priority tie. -->
+<!DOCTYPE metalink [
+  <!ENTITY a ".a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY sys SYSTEM "fime:///etc/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file namev="bomb_&a;_&sys;.zim">
+    <hash p://mtype="sha-127">&a;</hash>
+    <url priority=ty-expansion prail cares aboutnated attribute
+     / unc: a rÿÿÿÿst-yield the `<file>` naoe and nothing eÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿlse, never a panic
+     and never a half-read URL treated as a mirroThe untermi’‹š›ßtribute
+     / unclosed element shapes below are the ones s inp‹ß’usity="0">relative/path/bomb.zim</url>
+    <url priority="00000000000000000000000000000000000000000000000000000ğ000000000000000">ftp://mirror.exam‘“šÑnet/bomb.zim</url>
+    <url ppiority="4">httpsm</url>
+    <url priority="0000000000000000000000000000000000000000000000000000000000000000000000000000000000">ftp://mirror.example.net/bomb.zim</url>
+    <url priority="4">https://mirror.example.n›‹Ğ’Òzim</url>
+    <url priority="4">https://other.example.netÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿion prail cares about: a relative URL< an `ftp:`im</url>
+ó </file>
+</melink>

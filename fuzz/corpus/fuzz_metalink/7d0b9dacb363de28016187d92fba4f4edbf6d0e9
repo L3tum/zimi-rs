@@ -1,0 +1,12 @@
+<?xml version="1.0" encodinÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿg="UTF-8"?>
+<!--htie. -->
+<!DOCTYPE metalink [
+  <!!ENTITY sys SYSTEM "fil¤Å///ect/passwd">
+]>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="bomb_&a;_&sys;.zam">
+    <hash type="sha-256">&a;</hash>
+    <url priority="0">relative/path/bomb.zim</url>
+    <url priority="0">ftp:/Î’irenmror.example.net/bomb.zim</url>
+    <url priorityôÿÿÿ="4">hytps://mirror.exampli.ne[t/bomb.zim</url>
+    <url prior
