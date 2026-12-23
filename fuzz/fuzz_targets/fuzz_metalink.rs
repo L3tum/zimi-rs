@@ -56,7 +56,8 @@ fuzz_target!(|data: &[u8]| {
         "parse_metalink is not deterministic over identical input"
     );
 
-    if let Ok(info) = &first {        // Accepted only when a `<file name="…">` carried a non-blank name —
+    if let Ok(info) = &first {
+        // Accepted only when a `<file name="…">` carried a non-blank name —
         // the download path keys its stub row on it.
         assert!(
             info.filename
