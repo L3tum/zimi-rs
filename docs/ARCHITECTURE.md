@@ -44,7 +44,13 @@ hardlink-based file sharing, an OpenAI-compatible embedding pipeline, and an MCP
   `audit_log.rs` (the `GET /audit` page/follow query — the *write* side and the
   retention prune live in `src/audit.rs`, where the background callers are),
   `stats.rs` (the `pg_stat_user_tables` / `pg_index` introspection behind
-  `GET /db-stats`, run as one `tokio::join!`).
+  `GET /db-stats`, run as one `tokio::join!`; the exact embedded-row
+  `count(*)` is issued only when the vector-index probe cannot supply its
+  snapshot count as a hint — see `snapshot`'s `embedded_hint`), and
+  `notify.rs` (cross-process cache invalidation over Postgres `LISTEN`/
+  `NOTIFY`: the settings and catalog channels with their producer
+  inventory, reconnect-with-full-resync, and fail-closed listener
+  supervision — see "Single-instance invariant").
 
 - **`src/zim/`** — `ZimManager` (`mod.rs`): on-disk discovery, per-file
   (mtime, size) snapshots for resync early-out, an LRU cache of open ZIM
@@ -241,7 +247,7 @@ through `src/content.rs`; search handlers run the `SearchEngine` branch merge.
 
 zimservice is designed as a single instance per database *and* per `zim_dir`.
 A second `serve` must fail before binding the port because two live servers
-would corrupt the shared in-process state — the settings cache, the rate
+would race over the shared in-process state — the settings cache, the rate
 limiter, the qBittorrent client cache, and the ZIM LRU (`src/main.rs` bail,
 `README.md` "Single-instance deployment").
 
@@ -279,11 +285,32 @@ Enforcement (`src/startup/`):
    (read-only subcommands, opt-outs).
 5. **Mutating-CLI guard.** `index`, `embed`, and `list --sync` take the same
    advisory lock via `MutatingGuard` *before* any mutation and refuse when a
-   running server holds it: a server refreshes its in-memory caches at the
-   startup resync and on `LISTEN`/`NOTIFY` invalidation (covering settings
-   writes and catalog-membership changes), but a mutating CLI's index/embed
-   status updates are not invalidation sources, so the server would keep
-   serving its stale copy (and race the CLI's `zims` table rewrites).
+   running server holds it. The refusal is about writer serialization, not
+   staleness any more: the CLI runs the same pipeline code as `POST /index`,
+   whose run-start and terminal `index_status` flips fire the catalog
+   invalidation channel (`src/zim/index.rs`), so a connected peer converges
+   on them like on any other low-frequency `zims` write (`embed` writes
+   `articles.embedding` only, which invalidates nothing and needs no
+   invalidation — search reads `articles` live, and each process's
+   vector-index snapshot refreshes in its own loop). What the lock still
+   buys is serialization of the `zims` DELETE/INSERT resync cycle against
+   the server's own membership writes and against concurrent mutating runs
+   ("resyncs must not interleave", `cmd_index`), which the advisory lock is
+   the only mechanism for — the CLI itself runs no listener, so during a
+   long opted-out overlap its *own* view is what goes stale.
+6. **Cross-process convergence (the opt-out's mitigation, not an
+   enforcement).** The `LISTEN`/`NOTIFY` machinery in `src/db/notify.rs`
+   gives the opted-out deployment a contract: every `serve` spawns its
+   listener regardless of its own opt-out posture (the env var describes
+   *this* process's lock posture, not whether peers write — D1, 2026
+   project-wide review), so a connected peer's settings commits and
+   low-frequency `zims` writes converge within one notification round-trip,
+   every (re)connect re-runs a full resync of both caches, and a
+   notification that never lands degrades to the pre-`NOTIFY` bound (stale
+   until the peer's next local resync or restart) rather than corrupting
+   anything. The README "Single-instance deployment" section states the
+   full guarantee / best-effort / failure-mode / operator-visibility
+   contract (`/diagnostic`'s `notify` section is the operator's signal).
 
 Opt-outs: `ZIMSERVICE_ALLOW_MULTI_DB=1` keeps the PID lock but makes the
 advisory lock best-effort (different-database deployments sharing a `zim_dir`);
@@ -504,14 +531,22 @@ Explicitly declared out of scope:
 - **wiremock.** `tests/wiremock.rs` exercises the qBittorrent client against
   `MockServer` instances on loopback (the SSRF guard admits loopback for
   this); no real qBittorrent is needed.
-- **CI mirror.** `make test-strict-ci` is the local twin of the CI `coverage`
-  job's strict-integration selection; the Makefile requires the two
-  selections to stay in sync.
-- **Coverage ratchet.** The CI `coverage` job — the single DB-backed CI job
-  (merged from the former `test-db` job) — runs `cargo llvm-cov` against a
-  Postgres service (`.github/workflows/ci.yml`) over its lib/bins/wiremock
-  plus integration selection with `ZIMSERVICE_REQUIRE_DB=1`, so DB-gated code
-  counts toward the line-coverage floor in `.github/coverage_floor.txt`. The
-  floor can only effectively rise: the job fails if measured coverage drops
-  below it, so it should be bumped to the newly measured value after coverage
-  gains land.
+- **CI mirror.** `make test-strict-ci` is the local twin of the CI `test`
+  job's DB-backed selection (one `cargo test` invocation over
+  lib/bins/wiremock/integration with `ZIMSERVICE_REQUIRE_DB=1` and
+  `ZIMSERVICE_LOOP_TEST_BUDGET_SECS=300`); the Makefile requires the two
+  selections to stay in sync. The `test` job is a two-leg matrix that runs
+  the suite with `ZIMSERVICE_ALLOW_MULTI_INSTANCE`/`ZIMSERVICE_ALLOW_MULTI_DB`
+  set to `"0"` and to `"1"`, so both arms of the live opt-out readers
+  (`src/process.rs`) — including the guard refusal test, which self-skips
+  on the opt-out leg — are exercised on the gate.
+- **Coverage ratchet.** The CI `coverage` job is the ratchet-only
+  instrumented companion of the uninstrumented `test` regression gate (an
+  llvm-cov/infra failure there cannot vacate DB-backed regression
+  coverage): it runs `cargo llvm-cov` against a Postgres service
+  (`.github/workflows/ci.yml`) over its lib/bins/wiremock plus integration
+  selection with `ZIMSERVICE_REQUIRE_DB=1`, so DB-gated code counts toward
+  the line-coverage floor in `.github/coverage_floor.txt`. The floor can
+  only effectively rise: the job fails if measured coverage drops below it,
+  so it should be bumped to the newly measured value after coverage gains
+  land.
