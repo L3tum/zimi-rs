@@ -21,6 +21,14 @@ runs:
   steps:
     - name: "Install Rust ${{ inputs.toolchain }}"
       shell: bash
+      # env-indirection: composite inputs are repo-pinned literals at every
+      # call site today, but a `${{ }}` inside a `run:` body is substituted
+      # BEFORE the shell sees it — keeping the values in env vars means a
+      # future caller passing a dynamic input cannot turn this step into
+      # shell injection (same rule as the release.yml release-tag guard).
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
       run: |
         export PATH="$HOME/.cargo/bin:$PATH"
         if ! command -v rustup >/dev/null 2>&1; then
@@ -29,11 +37,14 @@ runs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --profile minimal --default-toolchain none
         fi
-        rustup toolchain install "${{ inputs.toolchain }}" --profile minimal
-        for c in ${{ inputs.components }}; do
-          rustup component add "$c" --toolchain "${{ inputs.toolchain }}"
+        rustup toolchain install "$TOOLCHAIN" --profile minimal
+        # COMPONENTS is space-separated by contract: UNQUOTED on purpose for
+        # word splitting (an empty COMPONENTS expands to zero words, so the
+        # loop runs zero times — same as the old empty interpolation).
+        for c in $COMPONENTS; do
+          rustup component add "$c" --toolchain "$TOOLCHAIN"
         done
-        rustup default "${{ inputs.toolchain }}"
+        rustup default "$TOOLCHAIN"
         # A fresh install lands in $HOME/.cargo/bin — expose it to the
         # job's later steps (a no-op if it is already on PATH).
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"

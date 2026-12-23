@@ -15,10 +15,7 @@ fuzz_target!(|data: &[u8]| {
     // production entry point on it. The Result is intentionally ignored —
     // a clean Err is the desired behavior for a malformed archive; the
     // harness catches crashes/panics/UB instead.
-    let path = std::env::temp_dir().join(format!(
-        "zimservice-fuzz-zim-{}.zim",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("zimservice-fuzz-zim-{}.zim", std::process::id()));
     let _ = std::fs::write(&path, data);
     let _ = zim::Zim::new(&path);
     let _ = std::fs::remove_file(&path);

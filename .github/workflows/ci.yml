@@ -53,7 +53,11 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with: { toolchain: "1.96.0", components: "clippy rustfmt" }
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
+      # `--all-features` aligns this with the docs job (cargo doc
+      # --all-features, 2026-12 review): without it, feature-gated code
+      # (the `testing` feature's paths) is compiled and linted by nothing
+      # that blocks a merge. Verified green locally with the exact command.
+      - run: cargo clippy --all-targets --all-features -- -D warnings
       # Doctests live here (moved out of the `test` job).
       - run: cargo test --doc
       # M2: raw-SQL boundary lint — two rules: (1) sqlx::query* call sites
@@ -94,7 +98,9 @@ jobs:
           ZIMSERVICE_WEB_CHECK_STRICT: "1"
   # Real JS lint (eslint) of the embedded web UI: every web/*.js (common.js
   # + the page scripts, by GLOB so a new page can never ship unlinted the way
-  # web/activity.js did), web/check-css.mjs, and tests/web/*.mjs. Kept as
+  # web/activity.js did), web/check-css.mjs, and everything under tests/web/
+  # (passed as a DIRECTORY so nested suites cannot escape the eslint config's
+  # tests/web/**/*.mjs contract). Kept as
   # a separate job (not folded into `lint`) because it needs `npm install`
   # before `make web-lint`; it runs with ZIMSERVICE_WEB_CHECK_STRICT=1, so
   # any lint finding fails this job and therefore the PR — a full blocking
@@ -143,19 +149,14 @@ jobs:
       # if the runner can't apt (system deps may already be present).
       - run: npx playwright install --with-deps chromium || npx playwright install chromium
       - run: cargo build --release --bin zimservice
+      # Postgres: the runner-managed service on this job's per-job network
+      # (note at top) — wait for it by name via the shared pg-ready
+      # composite (identical /dev/tcp poll to the one the run step below
+      # used to inline).
+      - uses: ./.github/actions/pg-ready
+        with: { label: "web-browser-smoke" }
       - run: |
           set -euo pipefail
-          # Postgres: the runner-managed service on this job's per-job
-          # network (note at top) — wait for it by name.
-          for i in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null \
-            || { echo "web-browser-smoke: postgres:5432 never opened" >&2; exit 1; }
-
           # Dedicated throwaway database for the password-mode flow spec:
           # access.mode / access.admin_password are seeded from the
           # environment only on first settings load, and the spec's prompt
@@ -214,9 +215,28 @@ jobs:
             sleep 1
           done
           curl -sf http://127.0.0.1:8877/health
-          ZIMSERVICE_BASE_URL=http://127.0.0.1:8877 \
-          ZIMSERVICE_PW_DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice_pw \
-            npx playwright test --config tests/web/playwright.config.mjs
+          # No vacuous green (repo policy; cf. the bench job's "BENCH
+          # SKIPPED" gate): password-auth-flow.spec.mjs calls test.skip()
+          # when ZIMSERVICE_PW_DATABASE_URL is absent, so workflow drift
+          # that dropped the var used to yield a GREEN job with the auth
+          # flow silently never run. Two guards: the :? expansion fails the
+          # step if the export above is ever removed, and the skipped-count
+          # grep fails it even if a future edit reintroduces the drift some
+          # other way (no spec may skip in this job). ZIMSERVICE_WEB_CHECK_
+          # STRICT=1 makes the make target hard-fail without node/
+          # playwright instead of skipping — same web-gate policy as
+          # web-check/web-test/web-lint in the lint jobs above.
+          export ZIMSERVICE_BASE_URL=http://127.0.0.1:8877
+          export ZIMSERVICE_PW_DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice_pw
+          : "${ZIMSERVICE_PW_DATABASE_URL:?the password-auth spec skips without this URL — a green run would be vacuous}"
+          pw_out=$(mktemp)
+          ZIMSERVICE_WEB_CHECK_STRICT=1 make web-browser-test 2>&1 | tee "$pw_out"
+          if grep -Eq '[0-9]+ skipped' "$pw_out"; then
+            echo "::error::playwright reported skipped specs — nothing may skip here (the password-auth spec skips only when ZIMSERVICE_PW_DATABASE_URL is missing)" >&2
+            rm -f "$pw_out"
+            exit 1
+          fi
+          rm -f "$pw_out"
           kill "$SERVER_PID" 2>/dev/null || true
   # MSRV gate: fail CI if the code silently requires a newer toolchain than
   # the declared `rust-version` (1.94). Runs the DB-less unit tests (not just
@@ -259,17 +279,12 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with: { toolchain: "1.94" }
       # Postgres: the runner-managed service on this job's per-job network
-      # (note at top) — wait for it by name, then run the DB-backed suite.
+      # (note at top) — wait for it by name via the shared pg-ready
+      # composite (identical poll to the one this step used to inline).
+      - uses: ./.github/actions/pg-ready
+        with: { label: "msrv-db" }
       - run: |
           set -euo pipefail
-          for i in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null \
-            || { echo "msrv-db: postgres:5432 never opened" >&2; exit 1; }
           ZIMSERVICE_REQUIRE_DB=1 \
           DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \
           cargo test --lib --bins --test wiremock --test integration
@@ -330,17 +345,13 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with: { toolchain: "1.96.0" }
       # Postgres: the runner-managed service on this job's per-job network
-      # (note at top) — wait for it by name, then run the DB-backed suite.
+      # (note at top) — wait for it by name via the shared pg-ready
+      # composite (identical poll to the one this step used to inline), then
+      # run the DB-backed suite.
+      - uses: ./.github/actions/pg-ready
+        with: { label: "test" }
       - run: |
           set -euo pipefail
-          for i in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null \
-            || { echo "test: postgres:5432 never opened" >&2; exit 1; }
           ZIMSERVICE_REQUIRE_DB=1 \
           DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \
           cargo test --lib --bins --test wiremock --test integration
@@ -462,17 +473,13 @@ jobs:
       # lock in the gain — the job fails if measured coverage drops below it,
       # so the floor can only effectively rise.
       # Postgres: the runner-managed service on this job's per-job network
-      # (note at top) — wait for it by name, then run the instrumented suite.
+      # (note at top) — wait for it by name via the shared pg-ready
+      # composite (identical poll to the one this step used to inline), then
+      # run the instrumented suite.
+      - uses: ./.github/actions/pg-ready
+        with: { label: "coverage" }
       - run: |
           set -euo pipefail
-          for i in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null \
-            || { echo "coverage: postgres:5432 never opened" >&2; exit 1; }
           ZIMSERVICE_REQUIRE_DB=1 \
           DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \
           cargo llvm-cov --lib --bins --test wiremock --test integration \
@@ -558,18 +565,13 @@ jobs:
       # failure, same as the health poll; the curls use `-s -o /dev/null
       # -w '%{http_code}'` with `|| true` so a transport failure (000/
       # empty) falls into the failure branch instead of tripping set -e.
+      # Postgres: the runner-managed service on this job's per-job network
+      # (note at top) — wait for it by name via the shared pg-ready
+      # composite (identical poll to the one this step used to inline).
+      - uses: ./.github/actions/pg-ready
+        with: { label: "e2e" }
       - run: |
           set -euo pipefail
-          # Postgres: the runner-managed service on this job's per-job
-          # network (note at top) — wait for it by name.
-          for i in $(seq 1 30); do
-            if (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null \
-            || { echo "e2e: postgres:5432 never opened" >&2; exit 1; }
           # The app container must sit on THIS job's own per-job network to
           # reach `postgres` by name: the network that lists a container at
           # the job's own IP (docker reports CIDR-suffixed addresses).
