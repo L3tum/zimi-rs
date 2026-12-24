@@ -13,8 +13,6 @@
 //! need only `Config` (the DSN + `zim_dir`), so they come first.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::access;
@@ -436,78 +434,70 @@ pub async fn build_state(
         // the caches built here (settings channel → full reload, catalog
         // channel → resync + DB-field refresh).
         let settings_action = settings.clone();
-        let on_settings = Box::new(
-            move |bump: u64| -> Pin<Box<dyn Future<Output = ()> + Send>> {
-                let cache = settings_action.clone();
-                Box::pin(async move {
-                    match cache.reload().await {
-                        Ok(()) => {
-                            tracing::debug!(bump, "cross-process settings invalidation: reloaded")
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                "cross-process settings invalidation: reload failed: {e}"
-                            )
-                        }
+        let on_settings = move |bump: u64| {
+            let cache = settings_action.clone();
+            async move {
+                match cache.reload().await {
+                    Ok(()) => {
+                        tracing::debug!(bump, "cross-process settings invalidation: reloaded")
                     }
-                })
-            },
-        );
+                    Err(e) => {
+                        tracing::error!("cross-process settings invalidation: reload failed: {e}")
+                    }
+                }
+            }
+        };
         let catalog_action = zims.clone();
         let refresh_pool = pool.clone();
-        let on_catalog = Box::new(
-            move |bump: u64| -> Pin<Box<dyn Future<Output = ()> + Send>> {
-                let zims = catalog_action.clone();
-                let pool = refresh_pool.clone();
-                Box::pin(async move {
-                    // Membership first (disk truth): a peer's install /
-                    // uninstall changes files in the shared directory.
-                    match zims.resync().await {
-                        Ok(report) if !report.is_empty() => {
-                            tracing::info!(
-                                bump,
-                                ?report,
-                                "cross-process catalog invalidation: resynced"
-                            )
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::error!(
-                                "cross-process catalog invalidation: resync failed: {e}"
-                            )
-                        }
+        let on_catalog = move |bump: u64| {
+            let zims = catalog_action.clone();
+            let pool = refresh_pool.clone();
+            async move {
+                // Membership first (disk truth): a peer's install /
+                // uninstall changes files in the shared directory.
+                match zims.resync().await {
+                    Ok(report) if !report.is_empty() => {
+                        tracing::info!(
+                            bump,
+                            ?report,
+                            "cross-process catalog invalidation: resynced"
+                        )
                     }
-                    // Then converge the DB-stored fields (`index_status`,
-                    // progress, feed metadata, `embed_enabled` / `category`,
-                    // integrity columns) for the names we already know —
-                    // `resync` early-outs when the disk snapshot is
-                    // unchanged, so DB-only row writes (the frequent kind:
-                    // pipeline status flips, per-ZIM settings, catalog
-                    // match) would never surface without this step (2026-12
-                    // themed review, Architecture H2). `refresh_from_db`
-                    // is membership-preserving, so a row a peer created
-                    // with no local file is ignored here (the next
-                    // resync/restart picks it up via disk).
-                    let names = zims.list_names();
-                    if !names.is_empty() {
-                        match zims.refresh_from_db(&pool, &names).await {
-                            Ok(()) => {
-                                tracing::debug!(
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::error!("cross-process catalog invalidation: resync failed: {e}")
+                    }
+                }
+                // Then converge the DB-stored fields (`index_status`,
+                // progress, feed metadata, `embed_enabled` / `category`,
+                // integrity columns) for the names we already know —
+                // `resync` early-outs when the disk snapshot is
+                // unchanged, so DB-only row writes (the frequent kind:
+                // pipeline status flips, per-ZIM settings, catalog
+                // match) would never surface without this step (2026-12
+                // themed review, Architecture H2). `refresh_from_db`
+                // is membership-preserving, so a row a peer created
+                // with no local file is ignored here (the next
+                // resync/restart picks it up via disk).
+                let names = zims.list_names();
+                if !names.is_empty() {
+                    match zims.refresh_from_db(&pool, &names).await {
+                        Ok(()) => {
+                            tracing::debug!(
                                     bump,
                                     names = names.len(),
                                     "cross-process catalog invalidation: refreshed known names from the DB"
                                 )
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "cross-process catalog invalidation: refresh_from_db failed: {e}"
-                                )
-                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "cross-process catalog invalidation: refresh_from_db failed: {e}"
+                            )
                         }
                     }
-                })
-            },
-        );
+                }
+            }
+        };
         Some(crate::db::notify::spawn_listener(
             &config.database_url,
             on_settings,

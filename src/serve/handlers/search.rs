@@ -222,12 +222,7 @@ pub async fn search(
         query,
         results,
         total,
-        degraded: state
-            .degradation
-            .degraded_snapshot()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect(),
+        degraded: state.degradation.degraded_branches(),
     }))
 }
 

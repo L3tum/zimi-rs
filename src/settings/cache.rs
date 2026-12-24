@@ -849,6 +849,21 @@ impl SettingsCache {
             .unwrap_or(false)
     }
 
+    /// Live provider for `downloads.allow_private_networks`, shaped for
+    /// `netguard::follow_pinned_get` (the per-hop SSRF re-check reads the
+    /// setting fresh on every hop, so a settings change lands mid-download).
+    /// The handle clone is cheap (an `Arc`); the view is live.
+    ///
+    /// This is the ONE construction site for this provider — the feed
+    /// fetch, the metalink resolve, the direct-download chain and the
+    /// `POST /downloads` meta4 path used to each re-spell the identical
+    /// closure (2026-01 lazy-review dedup; `netguard`'s parameter type is
+    /// `Arc<dyn Fn() -> bool + Send + Sync>`).
+    pub fn downloads_allow_private_provider(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let settings = self.clone();
+        Arc::new(move || settings.downloads_allow_private_networks())
+    }
+
     /// Typed read accessor for this setting (`torrent.enabled`).
     /// Every key is seeded by `reload()`; the `unwrap_or` is an honest
     /// fallback to the `SETTING_DEFS` seed default (opt-in `false`,

@@ -98,8 +98,6 @@
 //! handle sets the stop flag **before** aborting the tasks, so a clean
 //! shutdown never trips the supervisor.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -345,19 +343,28 @@ impl NotifyListener {
     }
 }
 
-/// Per-bump invalidation action. The persistence layer is domain-agnostic:
-/// the composition root (`startup::`) wires these to the domain caches —
-/// the settings channel drives a `SettingsCache::reload()`, the catalog
-/// channel a `ZimManager::resync()`. One call per coalesced bump: the watch
-/// channel collapses a burst of notifications into a single call, which is
-/// exactly the desired behavior since both domain actions are idempotent
-/// (each re-reads everything).
-type OnBump = Box<dyn FnMut(u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
-
 /// The bump-driven subscriber loop shared by both subscriber tasks: run
 /// `action` once per coalesced bump until the sender is dropped (graceful
 /// stop, which also aborts the task).
-async fn run_on_bumps(mut rx: tokio::sync::watch::Receiver<u64>, mut action: OnBump) {
+///
+/// The per-bump invalidation action is the composition-root closure wired
+/// by [`spawn_listener`] (the persistence layer is domain-agnostic: the
+/// settings channel drives a `SettingsCache::reload()`, the catalog
+/// channel a `ZimManager::resync()`). One call per coalesced bump: the
+/// watch channel collapses a burst of notifications into a single call,
+/// which is exactly the desired behavior since both domain actions are
+/// idempotent (each re-reads everything). The action's future is awaited
+/// to completion before the next `changed()` check — a domain action
+/// never runs concurrently with itself. (2026-01 lazy-review note: the
+/// action used to be `Box<dyn FnMut(u64) -> Pin<Box<dyn Future…>>>` — a
+/// boxed closure returning a boxed future; the subscriber is generic over
+/// the action now, so neither box is needed and the await semantics are
+/// byte-for-byte what they were.)
+async fn run_on_bumps<F, Fut>(mut rx: tokio::sync::watch::Receiver<u64>, mut action: F)
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     while rx.changed().await.is_ok() {
         let bump = *rx.borrow_and_update();
         action(bump).await;
@@ -378,12 +385,18 @@ async fn run_on_bumps(mut rx: tokio::sync::watch::Receiver<u64>, mut action: OnB
 /// shutdown channel): the supervisor raises it when a listener task dies
 /// unexpectedly, so the process exits non-zero through the normal shutdown
 /// protocol (see the module's "Fail-closed supervision" record).
-pub fn spawn_listener(
+pub fn spawn_listener<SF, SFut, CF, CFut>(
     database_url: &str,
-    on_settings: OnBump,
-    on_catalog: OnBump,
+    on_settings: SF,
+    on_catalog: CF,
     died_tx: tokio::sync::watch::Sender<bool>,
-) -> NotifyListener {
+) -> NotifyListener
+where
+    SF: FnMut(u64) -> SFut + Send + 'static,
+    SFut: std::future::Future<Output = ()> + Send + 'static,
+    CF: FnMut(u64) -> CFut + Send + 'static,
+    CFut: std::future::Future<Output = ()> + Send + 'static,
+{
     spawn_listener_as(
         database_url,
         on_settings,
@@ -398,13 +411,19 @@ pub fn spawn_listener(
 /// terminate the listener's backend in `pg_stat_activity` to exercise the
 /// reconnect path. `died_tx` is the process die-flag sender the supervisor
 /// raises on an unexpected worker death (see [`spawn_listener`]).
-pub(crate) fn spawn_listener_as(
+pub(crate) fn spawn_listener_as<SF, SFut, CF, CFut>(
     database_url: &str,
-    on_settings: OnBump,
-    on_catalog: OnBump,
+    on_settings: SF,
+    on_catalog: CF,
     application_name: &str,
     died_tx: tokio::sync::watch::Sender<bool>,
-) -> NotifyListener {
+) -> NotifyListener
+where
+    SF: FnMut(u64) -> SFut + Send + 'static,
+    SFut: std::future::Future<Output = ()> + Send + 'static,
+    CF: FnMut(u64) -> CFut + Send + 'static,
+    CFut: std::future::Future<Output = ()> + Send + 'static,
+{
     let status = Arc::new(NotifyStatus::default());
     // Bump-on-notify channels: the workers only signal, the subscribers own
     // the work. A dropped subscriber (its receiver gone) turns `send_replace`
@@ -734,9 +753,9 @@ mod tests {
         // `startup::`: closures over the real caches, reproducing the
         // production per-notification behavior and log lines exactly.
         let settings_sub = settings.clone();
-        let on_settings: OnBump = Box::new(move |bump| {
+        let on_settings = move |bump: u64| {
             let cache = settings_sub.clone();
-            Box::pin(async move {
+            async move {
                 match cache.reload().await {
                     Ok(()) => {
                         tracing::debug!(bump, "cross-process settings invalidation: reloaded")
@@ -745,14 +764,14 @@ mod tests {
                         tracing::error!("cross-process settings invalidation: reload failed: {e}")
                     }
                 }
-            })
-        });
+            }
+        };
         let zims_sub = zims.clone();
         let refresh_pool = pool.clone();
-        let on_catalog: OnBump = Box::new(move |bump| {
+        let on_catalog = move |bump: u64| {
             let zims = zims_sub.clone();
             let pool = refresh_pool.clone();
-            Box::pin(async move {
+            async move {
                 // Membership first (disk truth) — mirrors the
                 // production composition-root wiring in `startup::`.
                 match zims.resync().await {
@@ -788,8 +807,8 @@ mod tests {
                         }
                     }
                 }
-            })
-        });
+            }
+        };
         // Test-side die flag: the tests never assert the fail-closed exit,
         // so a throwaway channel is enough — a tripped supervisor here
         // would just be invisible (the flag is read by no one).

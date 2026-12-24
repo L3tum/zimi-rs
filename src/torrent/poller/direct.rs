@@ -526,9 +526,7 @@ pub(super) async fn direct_download(
     // used only for IP-literal hosts (no DNS → nothing to pin).
     // (Per-download clients: downloads are infrequent, so building one per
     // hop is cheap.)
-    let settings = settings.clone();
-    let provider: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
-        std::sync::Arc::new(move || settings.downloads_allow_private_networks());
+    let provider = settings.downloads_allow_private_provider();
     let shared = http.clone();
 
     let resume_from = resume_plan(part);

@@ -182,9 +182,7 @@ pub async fn add_download(
     // publisher-declared sha-256 claim (the finalize path verifies the
     // fetched bytes against it).
     let (final_url, meta4_name, sha256_claim) = if crate::torrent::metalink::is_meta4_url(&url) {
-        let settings = state.settings.clone();
-        let provider: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
-            std::sync::Arc::new(move || settings.downloads_allow_private_networks());
+        let provider = state.settings.downloads_allow_private_provider();
         let info = match crate::torrent::metalink::resolve_metalink(&url, &provider).await {
             Ok(info) => info,
             // Transport / non-2xx failures pass through unchanged:

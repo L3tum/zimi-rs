@@ -118,9 +118,7 @@ async fn resolve_meta4_updates(
     updates: &[OpdsUpdate],
     host_pins: &[(String, std::net::SocketAddr)],
 ) -> Vec<OpdsUpdate> {
-    let settings = settings.clone();
-    let provider: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
-        std::sync::Arc::new(move || settings.downloads_allow_private_networks());
+    let provider = settings.downloads_allow_private_provider();
 
     // P1 pre-fetch dedup: only `.meta4` updates pay a fetch cost, so only
     // they are checked (plain updates pass through untouched — no DB

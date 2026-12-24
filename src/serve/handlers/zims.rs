@@ -123,12 +123,7 @@ pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRe
             // `!allow_multi && config.allow_multi_db`).
             multi_db: !crate::process::multi_instance_allowed()
                 && crate::process::multi_db_allowed(),
-            degraded: state
-                .degradation
-                .degraded_snapshot()
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect(),
+            degraded: state.degradation.degraded_branches(),
             index: IndexHealth {
                 building: state
                     .index_building

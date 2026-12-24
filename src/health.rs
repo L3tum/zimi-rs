@@ -168,6 +168,18 @@ impl DegradationTracker {
             .map(|(name, (count, _))| (name.to_string(), *count))
             .collect()
     }
+
+    /// Names of the branches with ≥ 3 consecutive failures — the names-only
+    /// projection of [`degraded_snapshot`](Self::degraded_snapshot) that
+    /// `/health` and `/search` serialize as their `degraded` field
+    /// (2026-01 lazy-review dedup: both handlers used to spell this
+    /// projection at their own call sites).
+    pub fn degraded_branches(&self) -> Vec<String> {
+        self.degraded_snapshot()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
 }
 
 #[cfg(test)]

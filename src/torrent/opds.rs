@@ -395,9 +395,7 @@ fn check_opds_budget(declared: Option<u64>, actual: usize) -> Result<()> {
 /// L1: the response body is byte-budgeted (`MAX_OPDS_BYTES`) — pre-read on
 /// `Content-Length` when present, post-read on the actual bytes.
 pub async fn fetch_catalog(settings: &SettingsCache, url: &str) -> Result<Vec<OpdsEntry>> {
-    let settings = settings.clone();
-    let provider: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
-        std::sync::Arc::new(move || settings.downloads_allow_private_networks());
+    let provider = settings.downloads_allow_private_provider();
     let PinnedResponse { response, .. } = follow_pinned_get(
         url,
         provider,
