@@ -29,7 +29,7 @@ use crate::zim::ZimManager;
 use crate::AppState;
 
 /// Single-instance guard machinery (S1 advisory lock, S2 PID lock,
-/// H1 liveness monitor, m-7 multi-DB opt-out) — M4, 2026-10 review.
+/// H1 liveness monitor) — M4, 2026-10 review.
 mod guards;
 pub use guards::*;
 
@@ -125,21 +125,24 @@ pub struct StartupRequest {
 
 impl StartupRequest {
     /// `serve`: the `cmd_serve` guard was acquired before state was built
-    /// (M-1); the qBittorrent client is part of the served state.
-    pub fn serve(advisory_lock_held: bool) -> Self {
+    /// (M-1), so this process holds the advisory lock; the qBittorrent
+    /// client is part of the served state.
+    pub fn serve() -> Self {
         Self {
             mode: StartupMode::Serve,
-            advisory_lock_held,
+            advisory_lock_held: true,
             connect_torrent: true,
         }
     }
 
-    /// A mutating subcommand (`index`, `embed`) that holds
-    /// `acquire_mutating_guard` for the command's duration.
-    pub fn mutating(advisory_lock_held: bool) -> Self {
+    /// A mutating subcommand (`index`, `embed`, `list --sync`) that holds
+    /// `acquire_mutating_guard` for the command's duration (the guard
+    /// refuses the command outright when the lock is unavailable, so a
+    /// running mutating command always holds it).
+    pub fn mutating() -> Self {
         Self {
             mode: StartupMode::Mutating,
-            advisory_lock_held,
+            advisory_lock_held: true,
             connect_torrent: true,
         }
     }
@@ -228,9 +231,9 @@ pub async fn build_state(
     // Skipped when we already own the lock (the `serve` guard or the
     // mutating-command guard) — our own dedicated lock connection would
     // otherwise be seen as a second instance. Mutating subcommands are
-    // normally refused before reaching here (H1); this arm still covers the
-    // `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1` opt-out, where they proceed and
-    // the warning is the only signal that they are staling a live server.
+    // refused before reaching here (H1), so in practice the guardless paths
+    // that still get the probe are the read-only subcommands (`status`,
+    // `mcp`, plain `list`).
     if !advisory_lock_held {
         let mut conn = pool
             .acquire()
@@ -399,23 +402,22 @@ pub async fn build_state(
     }
 
     // Cross-process cache invalidation (LISTEN/NOTIFY, `db::notify`): the
-    // serve process keeps in-memory caches (settings, ZIM catalog) that a
-    // peer instance or a mutating CLI (under the multi-instance opt-out) can
-    // stale. Spawn the listener only for `serve` — the long-running process
-    // whose freshness matters; one-shot CLI subcommands (mutating / read-only
-    // / MCP) read the DB fresh and must not keep a background listener alive.
+    // serve process keeps in-memory caches (settings, ZIM catalog) that
+    // writes from other processes can stale. Spawn the listener only for
+    // `serve` — the long-running process whose freshness matters; one-shot
+    // CLI subcommands (mutating / read-only / MCP) read the DB fresh and
+    // must not keep a background listener alive.
     //
-    // Deliberately NOT gated on
-    // `crate::process::multi_instance_allowed()` (2026 project-wide review,
-    // D1): that env var describes *this* process's lock posture, not whether
-    // peers may write to this database. A default-mode deployment is
-    // not write-protected by its own env — an opted-out peer (a second serve,
-    // or a mutating CLI run with the opt-out) can write settings/catalog rows
-    // while this server runs, and this listener is that server's only
-    // freshness path for such writes (this process's guards only keep
-    // same-posture peers out). Gating would leave exactly the mixed-posture
-    // deployment stale with no signal; the cost in a truly isolated
-    // deployment is one dedicated connection plus a few idle tasks.
+    // Spawned unconditionally, never gated on any mode flag (2026
+    // project-wide review, D1). The unconditional single-instance guards
+    // (2026-01 retirement of the opt-outs) serialize peer `serve`/mutating
+    // runs, but serialization at startup is not convergence while running:
+    // out-of-band writes (manual SQL, a restore) land on rows this server
+    // has cached, and this listener is that server's only freshness path
+    // for them — it converges on every delivered NOTIFY and re-runs a full
+    // resync of both caches on every (re)connect. The cost in a truly
+    // isolated deployment is one dedicated connection plus a few idle
+    // tasks.
     //
     // The listener starts in `reconnecting` and never blocks or fails startup
     // (a lost session degrades to the next local resync / restart and reports

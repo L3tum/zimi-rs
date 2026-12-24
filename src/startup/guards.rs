@@ -1,7 +1,7 @@
 //! Single-instance guard machinery (M4, 2026-10 review): the per-database
 //! Postgres advisory lock (S1), the per-zim_dir PID lock file (S2), the
-//! advisory-lock liveness monitor (H1), and the partial multi-DB opt-out
-//! (m-7). Split out of `startup/mod.rs` so the composition root stays
+//! advisory-lock liveness monitor (H1). Split out of `startup/mod.rs` so
+//! the composition root stays
 //! focused on `build_state`; `mod.rs` re-exports this module's public items
 //! so every `crate::startup::X` / `zimservice::startup::X` path used by
 //! main.rs keeps compiling.
@@ -9,7 +9,6 @@ use sqlx::postgres::PgConnection;
 
 use crate::config::Config;
 use crate::db;
-use crate::process;
 
 /// The exact non-blocking single-instance advisory lock query: every code
 /// path that tries to take (or verify) the per-DB instance lock runs this
@@ -37,9 +36,10 @@ pub(crate) const ADVISORY_LOCK_MATCH: &str = "l.locktype = 'advisory' AND l.objs
 /// deadpool, silently releasing the lock) and owns the `.zimservice.lock`
 /// PID lock file (S2: unlinks it on drop so a graceful shutdown does not leave a
 /// stale lock that blocks the next start). Drop order: advisory lock released
-/// first, then PID lock unlinked. Either component may be absent: the
-/// `ZIMSERVICE_ALLOW_MULTI_DB` opt-out keeps only the PID lock (per-zim_dir)
-/// guard, and `ZIMSERVICE_ALLOW_MULTI_INSTANCE` keeps neither.
+/// first, then PID lock unlinked. Both components are always present: a
+/// guard is only constructed after the advisory lock was acquired (a held
+/// lock means refusal, never a lock-less guard) and the PID lock is always
+/// taken.
 ///
 /// **Liveness contract** (H1): while `lock_task` is present, the guard
 /// monitors the advisory-lock connection for the failure the S1 guard
@@ -53,9 +53,9 @@ pub(crate) const ADVISORY_LOCK_MATCH: &str = "l.locktype = 'advisory' AND l.objs
 /// release), because a running server whose uniqueness guarantee has
 /// silently evaporated must not keep serving. A graceful drop aborts the
 /// monitor task first, which closes the connection (releasing the lock)
-/// before any further probe — no spurious die flag on shutdown. Monitoring is
-/// skipped when no advisory lock is held (`ZIMSERVICE_ALLOW_MULTI_DB`'s
-/// `None` arm: there is no connection, and hence no lock, to lose).
+/// before any further probe — no spurious die flag on shutdown. Every
+/// `SingleInstanceGuard` holds the advisory lock, so every serve guard
+/// carries its monitor.
 pub struct SingleInstanceGuard {
     /// Join handle of the H1 liveness-monitor task, which owns the dedicated
     /// connection holding the advisory lock. Aborting it (on drop) drops the
@@ -66,15 +66,6 @@ pub struct SingleInstanceGuard {
     lock_task: Option<tokio::task::JoinHandle<()>>,
     /// Path to the `.zimservice.lock` file; unlinked on drop.
     lock_path: Option<std::path::PathBuf>,
-}
-
-impl SingleInstanceGuard {
-    /// Whether this guard holds the per-database advisory lock (false when
-    /// the `ZIMSERVICE_ALLOW_MULTI_DB` opt-out let another instance keep it,
-    /// or when both guards were disabled).
-    pub fn advisory_lock_held(&self) -> bool {
-        self.lock_task.is_some()
-    }
 }
 
 impl Drop for SingleInstanceGuard {
@@ -127,7 +118,7 @@ async fn connect_and_try_instance_lock(config: &Config) -> anyhow::Result<(PgCon
 /// dedicated `PgConnection` holding the advisory lock),
 /// `Ok(None)` when another instance already holds it (the connection is
 /// closed in that case — an unacquired lock releases nothing, and the
-/// caller decides what `None` means: hard refusal, or a warned opt-out).
+/// caller turns `None` into the hard startup refusal).
 /// `Err` on connect/lock-query failure.
 async fn try_acquire_advisory_lock(config: &Config) -> anyhow::Result<Option<PgConnection>> {
     let (conn, acquired) = connect_and_try_instance_lock(config).await?;
@@ -183,34 +174,15 @@ pub struct MutatingGuard {
 /// H1: acquire a [`MutatingGuard`] for a mutating subcommand (`index`,
 /// `embed`, `list --sync`), before any mutation of the shared database.
 ///
-/// - `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1` (the full single-instance opt-out
-///   that `cmd_serve` honors): no lock, `Ok(None)` — the operator has
-///   accepted multi-instance risk, so the mutating command proceeds (the
-///   warn-only `pg_locks` notice in `build_state` remains the signal for the
-///   `index`/`embed` paths).
-/// - Lock free: acquired on a dedicated non-pooled connection; `Ok(Some)`,
-///   held until the guard drops (command end).
+/// - Lock free: acquired on a dedicated non-pooled connection; the guard is
+///   held until it drops (command end).
 /// - Lock held by another session (a running server, or a concurrent
 ///   mutating CLI): `Err` naming the holder's PID when discoverable — the
-///   command must stop before touching the shared database.
-///
-/// The opt-out is keyed off `ZIMSERVICE_ALLOW_MULTI_INSTANCE` (not
-/// `ZIMSERVICE_ALLOW_MULTI_DB`): the advisory lock is per-database, so a
-/// different-database deployment on a shared zim_dir never holds *this*
-/// database's lock and must not silence the refusal.
-pub async fn acquire_mutating_guard(config: &Config) -> anyhow::Result<Option<MutatingGuard>> {
-    if process::multi_instance_allowed() {
-        tracing::warn!(
-            "ZIMSERVICE_ALLOW_MULTI_INSTANCE=1: this mutating command will run even \
-             while a server holds this database's advisory lock — connected serves \
-             pick up settings and catalog-membership writes over LISTEN/NOTIFY, \
-             but this command's index/embed status updates are not \
-             invalidation sources, so the server's in-memory copy of them stays \
-             stale until its next resync or restart"
-        );
-        return Ok(None);
-    }
-
+///   command must stop before touching the shared database. There is no
+///   override: the lock is what serializes the `zims` DELETE/INSERT resync
+///   cycle against the server's own membership writes and against
+///   concurrent mutating runs (see the [`MutatingGuard`] notes above).
+pub async fn acquire_mutating_guard(config: &Config) -> anyhow::Result<MutatingGuard> {
     // Dedicated (non-pooled) connection, same as the `serve` guard (S1):
     // a pooled connection could be recycled and silently release the lock.
     let (mut client, acquired) = connect_and_try_instance_lock(config).await?;
@@ -241,12 +213,11 @@ pub async fn acquire_mutating_guard(config: &Config) -> anyhow::Result<Option<Mu
              index/embed status) in memory, and this command's writes would race it \
              — several of them (index/embed status updates) are not cache-invalidation \
              sources, so the server would keep serving its stale copy. Stop the server \
-             and re-run this command, use a different DATABASE_URL, or set \
-             ZIMSERVICE_ALLOW_MULTI_INSTANCE=1 to override (not recommended)."
+             and re-run this command, or use a different DATABASE_URL."
         );
     }
 
-    Ok(Some(MutatingGuard { lock_conn: client }))
+    Ok(MutatingGuard { lock_conn: client })
 }
 
 /// How often the advisory-lock liveness monitor probes the lock connection
@@ -636,9 +607,7 @@ pub async fn acquire_instance_guard(
         "the single-process advisory lock is per-database: it cannot exclude a \
          zimservice instance running against a *different* database on this shared \
          zim_dir. The PID lock guard above covers the same-zim_dir case; run at \
-         most one `serve` per zim_dir (not just per database). Set \
-         ZIMSERVICE_ALLOW_MULTI_DB=1 only if you deliberately run separate \
-         databases on a shared zim_dir."
+         most one `serve` per zim_dir (not just per database)."
     );
 
     // H1: watch the lock connection for a mid-run death (Postgres restart /
@@ -650,56 +619,6 @@ pub async fn acquire_instance_guard(
         lock_task: Some(monitor_task),
         lock_path: Some(lock_path),
     }))
-}
-
-/// m-7: the partial multi-instance opt-out. The per-zim_dir PID lock guard is
-/// still enforced (a live process using the same `zim_dir` blocks startup),
-/// but the per-database advisory lock is best-effort: when another instance
-/// holds it we warn and proceed, so *different*-database deployments can
-/// share a `zim_dir` — the scenario the full `ZIMSERVICE_ALLOW_MULTI_INSTANCE`
-/// opt-out previously covered only by disabling **all** guards.
-/// `died_tx` is the process die-flag sender the lock-liveness monitor raises
-/// on a mid-run lock-connection death (see [`acquire_instance_guard`]).
-pub async fn acquire_instance_guard_multi_db(
-    config: &Config,
-    died_tx: tokio::sync::watch::Sender<bool>,
-) -> anyhow::Result<SingleInstanceGuard> {
-    match try_acquire_advisory_lock(config).await? {
-        Some(conn) => {
-            let lock_path = acquire_zim_dir_pid_lock(config)?;
-            // The lock is free, so both guards are in force exactly as in the
-            // default path — the opt-out only changes the behavior when the
-            // lock is already held by another instance (the arm below).
-            tracing::info!(
-                "ZIMSERVICE_ALLOW_MULTI_DB=1 set, but the advisory lock was free — \
-                 running with the full single-instance guards."
-            );
-            // H1: the lock is held, so it is monitored for a mid-run loss
-            // exactly as in the default path (the opt-out's `None` arm holds
-            // no lock and spawns no monitor).
-            let monitor_task = spawn_advisory_lock_monitor(conn, died_tx);
-            Ok(SingleInstanceGuard {
-                lock_task: Some(monitor_task),
-                lock_path: Some(lock_path),
-            })
-        }
-        None => {
-            // Another instance holds this database's advisory lock — the
-            // opt-out accepts that (e.g. a second database deployment on a
-            // shared zim_dir). The PID lock guard is still enforced here.
-            let lock_path = acquire_zim_dir_pid_lock(config)?;
-            tracing::warn!(
-                "ZIMSERVICE_ALLOW_MULTI_DB=1: another instance holds the advisory \
-                 lock for this database — proceeding without the per-DB guard. The \
-                 per-zim_dir PID lock guard was enforced, so only different-database \
-                 deployments on a shared zim_dir are supported by this opt-out."
-            );
-            Ok(SingleInstanceGuard {
-                lock_task: None,
-                lock_path: Some(lock_path),
-            })
-        }
-    }
 }
 
 /// Best-effort PID liveness check. On Unix, uses `kill(pid, 0)` — the
@@ -1493,15 +1412,6 @@ mod tests {
     /// `ZIMSERVICE_REQUIRE_DB`).
     #[tokio::test]
     async fn smoke_mutating_guard_refusal() {
-        // The opt-out short-circuits the refusal this test asserts; a
-        // developer's export must not silently break it.
-        if matches!(
-            std::env::var("ZIMSERVICE_ALLOW_MULTI_INSTANCE"),
-            Ok(v) if v == "1"
-        ) {
-            eprintln!("skipping: ZIMSERVICE_ALLOW_MULTI_INSTANCE=1 is set");
-            return;
-        }
         let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
             "postgres://zimservice:zimservice@127.0.0.1:5432/zimservice".into()
         });
@@ -1555,8 +1465,7 @@ mod tests {
         assert!(released, "setup: server-sim must release the lock");
         let guard = acquire_mutating_guard(&config)
             .await
-            .expect("a free lock must be acquirable")
-            .expect("no opt-out env var is set, so the guard must be Some");
+            .expect("a free lock must be acquirable");
 
         // 3) While the guard holds the lock, a concurrently-starting `serve`
         //    must be refused (serialization in the other direction).

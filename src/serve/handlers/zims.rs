@@ -36,23 +36,6 @@ pub struct HealthResponse {
     pub db_connected: bool,
     /// qBittorrent liveness probe result (memoized, 2 s TTL).
     pub qbit_connected: bool,
-    /// True when this process started with `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1`
-    /// (M1): this instance's single-instance guards are off, so it may run
-    /// alongside peers. Connected serves still invalidate each other's
-    /// in-memory caches (settings, ZIM catalog) over `LISTEN`/`NOTIFY`
-    /// (`db::notify`); the residual gap is one-shot CLI instances and any
-    /// process whose listener is offline — their changes land here only at
-    /// the next local resync or restart. Monitors polling several instances
-    /// can surface the mode from this field.
-    pub multi_instance: bool,
-    /// True when this process started with `ZIMSERVICE_ALLOW_MULTI_DB=1`
-    /// (m-7 partial opt-out): the per-database advisory lock is best-effort
-    /// (a different-database deployment may share the zim_dir) while the
-    /// per-zim_dir PID lock stays enforced. The degraded single-instance
-    /// guarantee is visible here, not just in the startup log. Always
-    /// present (additive); mutually exclusive with `multi_instance` (the full
-    /// opt-out wins and suppresses both guards).
-    pub multi_db: bool,
     /// Branches with ≥ 3 consecutive failures (WI-5).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<String>,
@@ -115,14 +98,6 @@ pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRe
             articles_count: total_articles,
             db_connected,
             qbit_connected,
-            // M1: process-level startup decision (env-var opt-out), so it is
-            // read the same way `cmd_serve` reads it — no state field.
-            multi_instance: crate::process::multi_instance_allowed(),
-            // m-7: the partial opt-out is visible too (the full opt-out wins
-            // and reports `multi_instance` instead — mirroring `cmd_serve`'s
-            // `!allow_multi && config.allow_multi_db`).
-            multi_db: !crate::process::multi_instance_allowed()
-                && crate::process::multi_db_allowed(),
             degraded: state.degradation.degraded_branches(),
             index: IndexHealth {
                 building: state

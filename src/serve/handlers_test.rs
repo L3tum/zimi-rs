@@ -65,39 +65,6 @@ mod tests {
         assert_eq!(v["status"], "degraded");
     }
 
-    /// M1: `/health` carries the multi-instance mode as an additive field so
-    /// a monitor polling several instances can see which one is running with
-    /// the single-instance guards disabled. The value is the process-level
-    /// env opt-out, so the assertion is self-consistent under either state
-    /// (a developer's export must not break the test).
-    #[tokio::test]
-    async fn health_reports_multi_instance_flag() {
-        let app = build_router(test_state());
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
-        assert_eq!(
-            v["multi_instance"],
-            crate::process::multi_instance_allowed(),
-            "the /health flag must mirror the process-level opt-out"
-        );
-        // m-7: the partial opt-out is visible too (the full opt-out wins and
-        // suppresses it — mirroring `cmd_serve`'s `!allow_multi &&
-        // config.allow_multi_db`).
-        assert_eq!(
-            v["multi_db"],
-            !crate::process::multi_instance_allowed() && crate::process::multi_db_allowed(),
-            "the /health multi_db flag must mirror the partial opt-out"
-        );
-    }
-
     /// M-A: `/health` carries an additive `index` signal — `building` is
     /// `true` only while a `CREATE INDEX CONCURRENTLY` is in flight (the flag
     /// is the `AppState::index_building` field held by the build path, so

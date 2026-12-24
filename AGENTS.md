@@ -359,6 +359,17 @@ before pushing.
 
 ## Accepted trade-offs (review decisions)
 
+**Multi-instance opt-outs RETIRED — no opt-out: ACCEPTED** (operator
+decision, executed 2026-01). `ZIMSERVICE_ALLOW_MULTI_INSTANCE` /
+`ZIMSERVICE_ALLOW_MULTI_DB` are removed; the single-instance guards (per-DB
+advisory lock, per-`zim_dir` PID lock, mutating-CLI refusal) are
+unconditional. The `LISTEN`/`NOTIFY` convergence machinery
+(`src/db/notify.rs`) is RETAINED — it is the serve process's cache-
+invalidation path for CLI-writer and out-of-band (`NOTIFY`-fired or
+reconnect-resynced) changes, not an opt-out feature; do not delete it as
+"opt-out fallout". Revisit trigger: ever supporting >1 concurrent `serve`
+process.
+
 **Plaintext HTTP without server-side TLS: ACCEPTED** (operator decision,
 2026-09-24). The server speaks plain HTTP; TLS terminates at a reverse proxy
 (README "TLS termination"). The startup warning for password mode on a

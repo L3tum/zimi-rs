@@ -52,10 +52,12 @@
 # src/serve/ must not reference `crate::startup::` (also the
 # `use crate::startup;` form). settings/ and serve/ are lower layers; startup
 # owns orchestration and depends on settings, so reaching into it from
-# either would invert the graph. The shared live env readers both layers
-# need (`multi_instance_allowed` / `multi_db_allowed`) live in the leaf
-# module `crate::process` instead (2026-10 project-wide review layering
-# fix). Outside pure comment lines.
+# either would invert the graph. (Origin note: the rule was pinned by the
+# 2026-10 project-wide review layering fix, which moved cross-layer process-
+# mode env readers out of startup/ into the leaf module `crate::process`;
+# that module has since been retired together with the multi-instance opt-
+# outs it served, and the layering rule stands on its own.) Outside pure
+# comment lines.
 #
 # Rule P6 (the `zims` repository owns every mutation of that table): no
 # file under src/ outside src/db/zims.rs may carry a raw mutation
@@ -69,7 +71,7 @@
 # raw writer outside the repository re-opens the 2026-12 review's
 # Architecture M1 bug — a new `zims` write path that forgets the NOTIFY
 # keeps every in-process test GREEN while serving stale catalog data to
-# peer processes under ZIMSERVICE_ALLOW_MULTI_INSTANCE=1. Exemptions (all
+# peer processes. Exemptions (all
 # pinned by the self-test): src/db/zims.rs itself (the repository owns the
 # statements); pure comment lines (prose about the contract does not
 # write); a `// RAW-OK: <reason>` marker (same contract as P4 — a
@@ -227,7 +229,7 @@ mkdir -p "$selftest_dir/src/serve/handlers" "$selftest_dir/src/mcp" "$selftest_d
 } > "$selftest_dir/src/serve/b.rs"
 {
   # P5: settings → startup reference (must be reported)
-  printf '%s\n' 'let _ = crate::startup::multi_instance_allowed();'
+  printf '%s\n' 'let _ = crate::startup::build_state(&config, req, None);'
 } > "$selftest_dir/src/settings/a.rs"
 {
   # P2: SQL string literal in a handler (must be reported)

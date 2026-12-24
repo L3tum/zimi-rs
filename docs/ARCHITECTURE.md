@@ -142,13 +142,6 @@ hardlink-based file sharing, an OpenAI-compatible embedding pipeline, and an MCP
   review re-memoized the db probe, overriding PONY-N3's de-memoization).
   `DegradationTracker` records which search capabilities are degraded.
 
-- **`src/process.rs`** — live readers for the process-mode opt-out flags
-  (`multi_instance_allowed`, `multi_db_allowed`): read the two
-  `ZIMSERVICE_ALLOW_*` env vars at call time so the guards, the `/health`
-  flags, and the settings-divergence warnings all agree. Leaf module (no
-  crate-internal deps) so `settings/` and `serve/` can use it without
-  inverting the `startup` dependency graph (P5, 2026-10 layering fix).
-
 - **`src/audit.rs`** — the structured event trail (migration 020's
   `audit_log` table). One `AuditEvent` (category / action / actor / addr /
   target / status / detail) built by the auth middleware (denials, lockout
@@ -262,8 +255,10 @@ through `src/content.rs`; search handlers run the `SearchEngine` branch merge.
 
 ## Single-instance invariant
 
-zimservice is designed as a single instance per database *and* per `zim_dir`.
-A second `serve` must fail before binding the port because two live servers
+zimservice is a single instance per database *and* per `zim_dir` — a hard
+invariant with **no opt-out** (the multi-instance env opt-outs were retired
+2026-01; everything below is unconditional). A second `serve` must fail
+before binding the port because two live servers
 would race over the shared in-process state — the settings cache, the rate
 limiter, the qBittorrent client cache, and the ZIM LRU (`src/main.rs` bail,
 `README.md` "Single-instance deployment").
@@ -299,7 +294,8 @@ Enforcement (`src/startup/`):
 4. **Warn-only `pg_locks` probe.** `build_state` checks
    `pg_locks`/`pg_stat_activity` with a predicate matching the same 1-argument
    advisory lock (`ADVISORY_LOCK_MATCH`) and warns for guardless paths
-   (read-only subcommands, opt-outs).
+   (read-only subcommands; mutating subcommands are refused by item 5
+   before reaching here).
 5. **Mutating-CLI guard.** `index`, `embed`, and `list --sync` take the same
    advisory lock via `MutatingGuard` *before* any mutation and refuse when a
    running server holds it. The refusal is about writer serialization, not
@@ -313,31 +309,33 @@ Enforcement (`src/startup/`):
    buys is serialization of the `zims` DELETE/INSERT resync cycle against
    the server's own membership writes and against concurrent mutating runs
    ("resyncs must not interleave", `cmd_index`), which the advisory lock is
-   the only mechanism for — the CLI itself runs no listener, so during a
-   long opted-out overlap its *own* view is what goes stale.
-6. **Cross-process convergence (the opt-out's mitigation, not an
-   enforcement).** The `LISTEN`/`NOTIFY` machinery in `src/db/notify.rs`
-   gives the opted-out deployment a contract: every `serve` spawns its
-   listener regardless of its own opt-out posture (the env var describes
-   *this* process's lock posture, not whether peers write — D1, 2026
-   project-wide review), so a connected peer's settings commits and
-   low-frequency `zims` writes converge within one notification round-trip,
-   every (re)connect re-runs a full resync of both caches, and a
+   the only mechanism for — the CLI itself runs no listener, and with the
+   guards unconditional a CLI-over-live-server overlap never happens: the
+   refusal is what keeps both views honest.
+6. **Cross-process convergence (retained on its own merits).** The
+   `LISTEN`/`NOTIFY` machinery in `src/db/notify.rs` outlives the opt-outs
+   because the guards serialize at startup but do not converge a running
+   process's caches: every `serve` spawns its listener unconditionally (D1,
+   2026 project-wide review), so settings commits and low-frequency `zims`
+   writes fired by other processes converge in connected servers within one
+   notification round-trip (one-shot CLI writers are the routine ones;
+   out-of-band row changes — manual SQL, a restore — land at the reconnect
+   resync), every (re)connect re-runs a full resync of both caches, and a
    notification that never lands degrades to the pre-`NOTIFY` bound (stale
    until the peer's next local resync or restart) rather than corrupting
    anything. The README "Single-instance deployment" section states the
    full guarantee / best-effort / failure-mode / operator-visibility
    contract (`/diagnostic`'s `notify` section is the operator's signal).
 
-Opt-outs: `ZIMSERVICE_ALLOW_MULTI_DB=1` keeps the PID lock but makes the
-advisory lock best-effort (different-database deployments sharing a `zim_dir`);
-`ZIMSERVICE_ALLOW_MULTI_INSTANCE=1` disables all guards. Read-only subcommands
-(`status`, `mcp`, plain `list`) never take the lock — warn-only.
+No opt-outs: the guards above are unconditional (the multi-instance env
+opt-outs were retired 2026-01). Read-only subcommands (`status`, `mcp`,
+plain `list`) never take the lock — warn-only.
 
-No process-global state survives the opt-out: `src/db/random_article.rs`
+No process-global state: `src/db/random_article.rs`
 re-measures MIN/MAX `articles.id` bounds from the shared pool on each request,
-so a `ZIMSERVICE_ALLOW_MULTI_DB=1` deployment can never serve bounds measured
-against another database's article set.
+so the process can never serve bounds measured against another database's
+article set — a discipline the retired different-database sharing mode made
+necessary, still enforced.
 
 ## Persistence layer
 
@@ -555,11 +553,10 @@ Explicitly declared out of scope:
   job's DB-backed selection (one `cargo test` invocation over
   lib/bins/wiremock/integration with `ZIMSERVICE_REQUIRE_DB=1` and
   `ZIMSERVICE_LOOP_TEST_BUDGET_SECS=300`); the Makefile requires the two
-  selections to stay in sync. The `test` job is a two-leg matrix that runs
-  the suite with `ZIMSERVICE_ALLOW_MULTI_INSTANCE`/`ZIMSERVICE_ALLOW_MULTI_DB`
-  set to `"0"` and to `"1"`, so both arms of the live opt-out readers
-  (`src/process.rs`) — including the guard refusal test, which self-skips
-  on the opt-out leg — are exercised on the gate.
+  selections to stay in sync. The `test` job is a single unconditional leg:
+  the single-instance guards have no env opt-out (retired 2026-01), so the
+  guard refusal tests run on every gate and there is no mode dimension to
+  matrix over.
 - **Coverage ratchet.** The CI `coverage` job is the ratchet-only
   instrumented companion of the uninstrumented `test` regression gate (an
   llvm-cov/infra failure there cannot vacate DB-backed regression

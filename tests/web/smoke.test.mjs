@@ -55,7 +55,6 @@ const HEALTH = {
   articles_count: 0,
   db_connected: true,
   qbit_connected: false,
-  multi_instance: false,
 };
 
 // ── index.html ───────────────────────────────────────────────────────────────

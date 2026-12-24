@@ -6,7 +6,7 @@
 //! Architecture M1): the catalog invalidation used to be fired by hand at
 //! each caller of a `zims` write, so a new writer that forgot the `NOTIFY`
 //! kept every in-process test GREEN while silently serving stale catalog
-//! data to peers under `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1` — a
+//! data to peers — a
 //! hand-maintained invariant that had already drifted once. Routing every
 //! mutation through this module turns the convention into structure: a
 //! caller of a self-notifying mutation here *cannot* forget the fire, and

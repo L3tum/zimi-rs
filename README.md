@@ -772,56 +772,42 @@ spec); there is no `make` target for it yet.
 
 ### Single-instance deployment
 
-zimservice is designed as a **single-instance** service. On startup it acquires a
-Postgres advisory lock (`pg_try_advisory_lock`). The `serve` command is a hard
-gate on this: if the lock is already held by another instance, a second `serve`
-**refuses to start** (non-zero exit before the port is bound) rather than running
-side-by-side. The lock protects in-process state that two live servers would
-race — the settings cache, the rate limiter, the qBittorrent client cache, and
-the ZIM LRU. `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1` overrides the refusal and
-starts warn-only — **still not recommended**, but with a precise contract
-rather than a mood (the 2026-12 convergence work, `src/db/notify.rs`):
+zimservice is a **single-instance** service: run at most one `serve` process
+per Postgres database and per `zim_dir` — this is a hard invariant with **no
+opt-out** (the former multi-instance env opt-outs were retired in 2026-01; the
+guards are unconditional). On startup `serve` acquires a Postgres advisory
+lock (`pg_try_advisory_lock`) and a per-`zim_dir` PID lock file
+(`<zim_dir>/.zimservice.lock`); if either is held by a live process, a second
+`serve` **refuses to start** (non-zero exit before the port is bound). The
+guards protect in-process state that two live servers would race — the
+settings cache, the rate limiter, the qBittorrent client cache, and the ZIM
+LRU.
 
-- **Guaranteed, between connected `serve` processes:** every `serve` runs a
-  dedicated `LISTEN` session regardless of its own opt-out posture, so even a
-  default-posture server converges when an opted-out peer writes. A peer's
-  committed **settings** write (`SettingsCache::update`) triggers a full
-  settings re-read on every connected peer; a peer's low-frequency `zims`
-  write — install finalize (integrity record), resync membership, the index
-  pipeline's run-start and terminal `ready`/`error` flips, per-ZIM settings,
-  `POST /catalog/match` — triggers a catalog `resync()` plus DB-field
-  refresh there. Delivery is within one `NOTIFY` round-trip, and every
-  (re)connect of the session runs a full resync of both caches, so a missed
-  notification is recovered at reconnect (backoff 1 s → 30 s).
-- **Best-effort around that core:** firing the `NOTIFY` is itself
-  best-effort — a failure only logs, and peers then degrade to the
-  pre-notification bound (stale until their next local resync or restart).
-  `index_progress` ticks are deliberately not propagated (their final value
-  arrives with the terminal flip). One-shot CLI subcommands *fire*
-  notifications but run no listener, so they never *receive* them, and a
-  peer whose session is down stays stale until it reconnects and resyncs.
-- **Failure mode:** stale settings/catalog reads on a peer — an out-of-date
-  `index_status`, a missed membership change — never corruption of the
-  peer's caches, and self-healing at the next delivered notification, the
-  reconnect resync, or a restart. A listener task dying unexpectedly exits
-  the process non-zero (fail-closed supervision) instead of degrading
-  silently.
-- **Operator duty in that mode:** watch the `notify` section of
-  `/diagnostic` on every peer (session `connected`/`reconnecting` plus
-  notification/resync/disconnect counters); `/health` reports the
-  `multi_instance`/`multi_db` posture to monitors.
+The mutating subcommands (`index`, `embed`, `list --sync`) take the same
+advisory lock before touching the shared database and **refuse** while a
+server holds it (bail with the holder's PID); the read-only subcommands
+(`status`, `mcp`, plain `list`) are exempt and stay warn-only. While a serve
+instance holds the lock, the in-process `POST /index` endpoint is the
+alternative to the CLI `index` command: it indexes manually placed ZIM files
+while the server keeps running (see the API table above).
 
-Keep treating the opt-out as a supervised degraded mode, not multi-primary:
-convergence closes the cache-staleness gap, not the concurrent-writer gap —
-with the opt-out two live servers still rewrite the shared `zims` table
-unserialized. The mutating subcommands (`index`, `embed`,
-`list --sync`) **refuse** to run while a server holds the lock (bail with the
-holder's PID, unless `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1`); the read-only
-subcommands (`status`, `mcp`) stay warn-only. While a serve instance holds
-the lock, the in-process `POST /index` endpoint is the alternative to the
-CLI `index` command: it indexes manually placed ZIM files while the server
-keeps running (see the API table above). For production deployments, run
-at most one `serve` per Postgres database.
+Independently of the guards, every `serve` runs a dedicated `LISTEN` session
+(the convergence machinery of `src/db/notify.rs`): committed **settings**
+writes trigger a full settings re-read, low-frequency `zims` writes — install
+finalize, resync membership, the index pipeline's run-start and terminal
+`ready`/`error` flips, per-ZIM settings, `POST /catalog/match` — trigger a
+catalog `resync()` plus DB-field refresh, delivery within one `NOTIFY`
+round-trip, and every (re)connect of the session re-runs a full resync of
+both caches (`index_progress` ticks are deliberately not propagated; their
+final value arrives with the terminal flip). This is the server's freshness
+path for database rows that changed outside its own writes — one-shot CLI
+writers fire these notifications, and out-of-band changes (manual SQL, a
+restore) land at the next reconnect. Firing the `NOTIFY` is best-effort (a
+failure only logs; the bound degrades to the next resync or restart), one
+listener session down degrades to the reconnect resync, and a listener task
+dying unexpectedly exits the process non-zero (fail-closed supervision).
+Operator visibility: the `notify` section of `/diagnostic` (session
+`connected`/`reconnecting` plus notification/resync/disconnect counters).
 
 **`zim_dir` is a per-database guarantee.** The advisory lock is per-database, so it
 cannot exclude an instance that runs against a *different* database. If two

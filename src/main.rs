@@ -150,38 +150,21 @@ async fn cmd_serve(config: Config) -> anyhow::Result<()> {
     // DELETE/INSERT cycle on the shared database that two concurrently-
     // starting instances must not interleave. The guards need only `Config`
     // (DSN + zim_dir), so they can come first.
-    let allow_multi = zimservice::process::multi_instance_allowed();
-    // m-7 partial opt-out: parsed from `ZIMSERVICE_ALLOW_MULTI_DB` (exact "1")
-    // through `Config` at startup, like every other process concern.
-    let allow_multi_db = !allow_multi && config.allow_multi_db;
-    let guard = if allow_multi {
-        // Opt-out: skip both guards (the operator accepts multi-instance risk).
-        tracing::warn!("ZIMSERVICE_ALLOW_MULTI_INSTANCE=1: single-instance guards disabled");
-        None
-    } else if allow_multi_db {
-        // m-7 partial opt-out: the per-zim_dir PID lock guard stays enforced;
-        // only the per-database advisory lock is best-effort.
-        Some(startup::acquire_instance_guard_multi_db(&config, task_died.clone()).await?)
-    } else {
-        match startup::acquire_instance_guard(&config, task_died.clone()).await? {
-            Some(g) => Some(g),
-            None => {
-                anyhow::bail!(
-                    "another zimservice instance already holds the single-process advisory \
-                     lock for this database. A second `serve` would corrupt the shared \
-                     in-process caches (settings, rate limiter, qBittorrent client, ZIM \
-                     LRU). Stop the other instance, or set ZIMSERVICE_ALLOW_MULTI_DB=1 if \
-                     you deliberately run a different-database deployment on a shared \
-                     zim_dir, or ZIMSERVICE_ALLOW_MULTI_INSTANCE=1 to disable all guards \
-                     (not recommended)."
-                );
-            }
+    let guard = match startup::acquire_instance_guard(&config, task_died.clone()).await? {
+        Some(g) => g,
+        None => {
+            anyhow::bail!(
+                "another zimservice instance already holds the single-process advisory \
+                 lock for this database. A second `serve` would corrupt the shared \
+                 in-process caches (settings, rate limiter, qBittorrent client, ZIM \
+                 LRU). Stop the other instance and start this one only after it exits."
+            );
         }
     };
 
     let state = startup::build_state(
         &config,
-        startup::StartupRequest::serve(guard.as_ref().is_some_and(|g| g.advisory_lock_held())),
+        startup::StartupRequest::serve(),
         Some(task_died.clone()),
     )
     .await?;
@@ -422,7 +405,7 @@ async fn cmd_list(config: Config, sync: bool) -> anyhow::Result<()> {
     // must outlive the whole command, so the underscore-prefixed binding
     // (used for its lifetime, not read) is deliberate.
     let _mutating_guard = if sync {
-        startup::acquire_mutating_guard(&config).await?
+        Some(startup::acquire_mutating_guard(&config).await?)
     } else {
         None
     };
@@ -500,16 +483,11 @@ async fn cmd_index(config: Config, zim: Option<String>, all: bool) -> anyhow::Re
     // in-memory caches would be silently stale); otherwise hold the lock for
     // the whole run so concurrent mutating runs — and a concurrently-
     // starting `serve` — are serialized (resyncs must not interleave).
-    // `mutating_guard` is read once below (`is_some`) and then only lives out
-    // the rest of the command — it must NOT be dropped earlier (e.g. via
-    // `let _ =`), since that would release the lock mid-run.
-    let mutating_guard = startup::acquire_mutating_guard(&config).await?;
-    let state = startup::build_state(
-        &config,
-        startup::StartupRequest::mutating(mutating_guard.is_some()),
-        None,
-    )
-    .await?;
+    // `_mutating_guard` only lives out the rest of the command — it must NOT
+    // be dropped earlier (e.g. via `let _ =`), since that would release the
+    // lock mid-run.
+    let _mutating_guard = startup::acquire_mutating_guard(&config).await?;
+    let state = startup::build_state(&config, startup::StartupRequest::mutating(), None).await?;
 
     let target = if all { None } else { zim.as_deref() };
 
@@ -546,17 +524,11 @@ async fn cmd_mcp(config: Config) -> anyhow::Result<()> {
 
 async fn cmd_embed(config: Config, zim: Option<String>) -> anyhow::Result<()> {
     // H1: same guard as `cmd_index` — refuse while a server runs, serialize
-    // concurrent mutating runs. `mutating_guard` is read once below
-    // (`is_some`) and then only lives out the rest of the command — it must
-    // NOT be dropped earlier (e.g. via `let _ =`), since that would release
-    // the lock mid-run.
-    let mutating_guard = startup::acquire_mutating_guard(&config).await?;
-    let state = startup::build_state(
-        &config,
-        startup::StartupRequest::mutating(mutating_guard.is_some()),
-        None,
-    )
-    .await?;
+    // concurrent mutating runs. `_mutating_guard` only lives out the rest of
+    // the command — it must NOT be dropped earlier (e.g. via `let _ =`),
+    // since that would release the lock mid-run.
+    let _mutating_guard = startup::acquire_mutating_guard(&config).await?;
+    let state = startup::build_state(&config, startup::StartupRequest::mutating(), None).await?;
 
     if !state.settings.embedding_enabled() {
         anyhow::bail!("embedding is disabled — set embedding.enabled = true in settings first");

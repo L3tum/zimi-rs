@@ -2,14 +2,16 @@
 //! application channels.
 //!
 //! **Why**: a `serve` process keeps in-memory caches (settings, ZIM catalog)
-//! that peer processes can stale — a second instance (the
-//! `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1` opt-out) or a mutating CLI subcommand
-//! (`index`, `embed`, `list --sync`, which holds the advisory lock only while
-//! the server is *stopped* — not against a running one when the full opt-out
-//! is set) writes settings rows or the `zims` table, and every other process
-//! keeps serving its copy until its own resync / restart. Before this module
-//! the staleness bound was "until the next local resync or process restart";
-//! now a connected peer invalidates within one `NOTIFY` round-trip.
+//! that writes from other processes can stale, and the writer keeps serving
+//! its cached copy until its own resync / restart. The single-instance
+//! guards (unconditional since the 2026-01 retirement of the opt-outs)
+//! serialize a peer `serve` or mutating CLI against this server's lifetime,
+//! but startup-time serialization is not convergence while running:
+//! out-of-band writes (manual SQL, a restore) land on rows this server has
+//! cached, and one-shot CLI writers fire these channels as they mutate.
+//! Before this module the staleness bound was "until the next local resync
+//! or process restart"; now a delivered `NOTIFY` invalidates within one
+//! round-trip and every (re)connect re-runs a full resync.
 //!
 //! **Channels** (constants are the single source of truth — producers and
 //! the listener must agree on the exact spelling):
@@ -36,8 +38,8 @@
 //!   startup/directory `resync` membership persist and `POST
 //!   /catalog/match`, one fire per applied batch, not per row). Before
 //!   the H2 inventory the channel fired from exactly one site, so the
-//!   frequent DB-only mutations left peers stale indefinitely under
-//!   `ZIMSERVICE_ALLOW_MULTI_INSTANCE=1`. Deliberately NOT fired from
+//!   frequent DB-only mutations left peers stale indefinitely.
+//!   Deliberately NOT fired from
 //!   `index_progress` ticks — high-frequency transient display state (one
 //!   write per extraction batch); the terminal flips carry the final
 //!   state (see `db::zims::update_index_progress`). Consumer: the

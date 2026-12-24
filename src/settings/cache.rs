@@ -87,12 +87,6 @@ pub(crate) struct SettingsInner {
     /// [`SettingsCache::type_mismatches`] and surfaced by the authenticated `/diagnostic` route.
     // `pub(super)`: the accessors live in `tokens` (M1 extraction).
     pub(super) type_mismatches: RwLock<std::collections::BTreeMap<String, String>>,
-    /// M1: whether this process started with the multi-instance opt-out
-    /// (`ZIMSERVICE_ALLOW_MULTI_INSTANCE=1`), captured at construction time —
-    /// it is a process startup decision, same philosophy as `env_snapshot`
-    /// (a mid-process env mutation must not change behavior). Drives the
-    /// post-commit divergence warning (`warn_multi_instance_divergence`).
-    multi_instance: bool,
     /// SEC-L5: the 32-byte AES-256-GCM KEK for the at-rest-encrypted
     /// secret settings (`None` = `SECURITY_KEY` unset = legacy plaintext
     /// behavior). Derived ONCE from the `SECURITY_KEY` bytes
@@ -173,7 +167,6 @@ impl SettingsInner {
             generation: std::sync::atomic::AtomicU64::new(0),
             write_guard: tokio::sync::Mutex::new(()),
             type_mismatches: RwLock::new(std::collections::BTreeMap::new()),
-            multi_instance: false,
             kek: security_key.map(|k| Arc::new(encrypt::derive_kek(k))),
         })
     }
@@ -245,8 +238,6 @@ impl SettingsCache {
             generation: std::sync::atomic::AtomicU64::new(0),
             write_guard: tokio::sync::Mutex::new(()),
             type_mismatches: RwLock::new(std::collections::BTreeMap::new()),
-            // M1: the opt-out is a process startup decision — capture it now.
-            multi_instance: crate::process::multi_instance_allowed(),
             kek,
         });
 
@@ -294,9 +285,6 @@ impl SettingsCache {
                 generation: std::sync::atomic::AtomicU64::new(0),
                 write_guard: tokio::sync::Mutex::new(()),
                 type_mismatches: RwLock::new(std::collections::BTreeMap::new()),
-                // M1: same capture as `load` — the field is the process
-                // startup decision (see the struct doc).
-                multi_instance: crate::process::multi_instance_allowed(),
                 kek,
             }),
         }
@@ -709,33 +697,9 @@ impl SettingsCache {
             self.inner.token_invalidate_all();
             self.inner.ro_token_invalidate_all();
             self.inner.bump_generation();
-            // M1: re-surface the cross-instance divergence for every
-            // committed write (no-op in single-instance mode).
-            self.warn_multi_instance_divergence();
         }
 
         Ok(errors)
-    }
-
-    /// M1: re-surface the cross-instance settings divergence when this
-    /// process runs with the multi-instance opt-out. The startup opt-out
-    /// warning is one-shot, but a committed change on one instance is
-    /// invisible to the other until it reloads — connected serve processes
-    /// now invalidate each other over `LISTEN`/`NOTIFY` (`crate::db::notify`),
-    /// so the residual gap is narrow: a *CLI* instance (or a process whose
-    /// listener is offline) stays stale until its own resync or restart.
-    /// [`Self::update`] therefore still calls this after **every**
-    /// successful commit. No-op in single-instance mode. The `/health`
-    /// `multi_instance` field exposes the mode to monitors in the meantime.
-    fn warn_multi_instance_divergence(&self) {
-        if self.inner.multi_instance {
-            tracing::warn!(
-                "multi-instance mode (ZIMSERVICE_ALLOW_MULTI_INSTANCE=1): settings \
-                 written — connected serve peers reload via LISTEN/NOTIFY; CLI \
-                 instances and offline listeners stay stale until their own \
-                 resync or restart"
-            );
-        }
     }
 
     /// Get per-ZIM settings from the zims table.
@@ -944,7 +908,6 @@ mod tests {
                 generation: std::sync::atomic::AtomicU64::new(0),
                 write_guard: tokio::sync::Mutex::new(()),
                 type_mismatches: RwLock::new(std::collections::BTreeMap::new()),
-                multi_instance: false,
                 // SEC-L5: no KEK — these write-path tests exercise the
                 // legacy plaintext boundary (stored_value_for is a no-op).
                 kek: None,
@@ -2097,56 +2060,6 @@ mod tests {
             String::from_utf8_lossy(&buf).into_owned()
         };
         text
-    }
-
-    /// M1: the divergence warning trigger. A cache built in multi-instance
-    /// mode must warn on a committed settings write; one built in
-    /// single-instance mode (the default — `cache_with_locks` sets the flag
-    /// explicitly, so the test is independent of the developer's env) must
-    /// stay silent. The flag is captured at construction (process startup
-    /// decision), so the assertions hold under any process env.
-    #[test]
-    fn multi_instance_divergence_warns_only_when_flag_set() {
-        // Multi-instance: the warn fires, naming the mode and the restart
-        // requirement.
-        let text = capture_warnings(|| {
-            let cache = SettingsCache {
-                inner: Arc::new(SettingsInner {
-                    cache: RwLock::new(HashMap::new()),
-                    env_locked: RwLock::new(HashMap::new()),
-                    env_snapshot: HashMap::new(),
-                    pool: dead_pool(),
-                    token_cache: RwLock::new(VerifiedTokenCache::default()),
-                    ro_token_cache: RwLock::new(VerifiedTokenCache::default()),
-                    generation: std::sync::atomic::AtomicU64::new(0),
-                    write_guard: tokio::sync::Mutex::new(()),
-                    type_mismatches: RwLock::new(std::collections::BTreeMap::new()),
-                    multi_instance: true,
-                    // SEC-L5: no KEK — irrelevant to this (divergence
-                    // warning) test; the boundary stays legacy.
-                    kek: None,
-                }),
-            };
-            cache.warn_multi_instance_divergence();
-        });
-        assert!(
-            text.contains("multi-instance mode"),
-            "multi-instance mode must warn — got: {text:?}"
-        );
-        assert!(
-            text.contains("resync or restart"),
-            "the warn must state the CLI-staleness escape (own resync or restart) — got: {text:?}"
-        );
-
-        // Single-instance (flag explicitly off): no warn at all.
-        let text = capture_warnings(|| {
-            let cache = cache_with_locks(HashMap::new(), HashMap::new());
-            cache.warn_multi_instance_divergence();
-        });
-        assert!(
-            text.trim().is_empty(),
-            "single-instance mode must stay silent — got: {text:?}"
-        );
     }
 
     // ── type-mismatch observability (ARCH Major #3) ──────────────────────
