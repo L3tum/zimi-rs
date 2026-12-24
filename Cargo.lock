@@ -710,9 +710,9 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "deformat"
-version = "0.15.3"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84bb4809b79a422fe4f33bc60e84eed908d7eae8cbabaf24f01674f5205d4aec"
+checksum = "48d4672f0250c56a90a24be9f86fb3298e4ac5e7d1710bbc5523ec5fb449667d"
 dependencies = [
  "dom_smoothie",
  "memchr",
