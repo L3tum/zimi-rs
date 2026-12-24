@@ -110,7 +110,7 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 wiremock = "0.6"
-dtor = "0.0.7"
+dtor = "0.14.0"
 # zstd: the #[cfg(test)] libzim-v2 writer in src/zim/index.rs's test module
 # builds zstd-cluster fixture archives (production archives are zstd — the
 # cluster-shared decompression path under test only exists for compressed
