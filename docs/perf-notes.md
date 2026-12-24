@@ -219,16 +219,44 @@ intentionally deferred to a future pass:
    Deferred because the I/O-bound COPY is the bottleneck and Postgres itself
    serialises concurrent COPY to the same table; gains would be marginal for
    the typical < 20 ZIM deployment.
-5. **ZIM index build cost at archive scale (2026-01 review, Perf M1)** – The
-   review reported the article path as superlinear (a per-article lookup where
-   a single traversal would do). The reviewer's own numbers were synthetic
-   (11 articles), and the extraction loop here is rayon-parallel over entries
-   with the COPY as the declared bottleneck (`IndexBundle`, `src/zim/index.rs`),
-   so the claim is plausible but **not reproduced**. Deferred behind
-   measurement: profile the largest real archive in use before restructuring
-   entry iteration — the order and the `urlencoded`/`title` keys the COPY
-   depends on are load-bearing, so a speculative rewrite risks correctness for
-   an unmeasured gain.
+5. **ZIM index build cost at archive scale (2026-01 review, Perf M1) —
+   MEASURED, CLAIM DISPROVED, RESTRUCTURE SHIPPED (2026-01, second round;
+   was "deferred behind measurement").** The first round refused the
+   review's superlinear claim as unreproduced and deferred it behind
+   measurement; the operator then confirmed >1M-entry archives are
+   incoming, so the measurement happened (gitignored scratch battery under
+   `tmp/perf-m1/` — a DB-free copy of the production extraction seam over
+   deterministic corpus10k-shape zstd archives, libzim-default 2 MiB
+   clusters; the artifacts do not ship, the conclusions are restated
+   here). Findings: the superlinearity claim is **false** — per-entry cost
+   is flat within ±10 % from 100k to 1M — but the constant is enormous:
+   92–95 % of wall time sat in `entry_content`, because
+   zim 0.5 has **no cluster cache**: every entry re-decompressed its whole
+   2 MiB cluster (~100× read amplification, ~2 TiB of decompress work at
+   1M), while dirent traversal
+   (`get_by_url_index` + `resolve`) measured ~0.03 %. 1M-entry extraction
+   took **114–133 s** (17 threads). The shipped restructure extracts each
+   10k-entry chunk by **cluster traversal**: walk dirents in url order
+   (free), group the gated-in entries by their RESOLVED cluster, decompress
+   each cluster **once** per chunk, and fill the same url-ordered
+   `Vec<Option<ArticleRow>>` at chunk-local ordinals — the chunk/progress
+   shape and the COPY payload are untouched. Same seam at 1M:
+   **3.5–9.4 s** (12–38×, spread across flags/reps). The production code
+   itself is re-measured by the ignored `perf_m1_timed_100k_old_vs_new`
+   (`--release`): **16.4 s → 0.22 s, 73×** (105k entries, 32 threads), with
+   the old and new paths asserting equal row counts every rep. The
+   load-bearing invariant — chunk row ORDER and every COPY column (the
+   `urlencoded`/`title` keys) must equal the old entry-order path exactly —
+   is pinned in-tree: the old path survives verbatim as the test-only
+   `extract_reference`, and the `clustered_equals_reference_*` tests
+   (10k corpus-shape fixture at production chunking, zero-article,
+   single-article, one-cluster-per-article, one-shared-cluster, and the
+   skipped-kinds matrix incl. dangling targets and redirect chains) assert
+   exact full-column equality at both `is_wikipedia` settings. What
+   remains unmeasured: the COPY side (`bulk_insert`) at 1M entries — the
+   perf box has no Postgres — and with extraction now sub-second-scale it
+   is the dominant remaining build cost; measure it there first if 1M
+   ingest still hurts.
 6. **Search total-count CTE → estimate (2026-01 review, Perf m6)** – Every
    search runs an exact `COUNT(*)` over the matched set in addition to the
    page. `EXPLAIN` row estimates would remove it, but the total is a

@@ -7,6 +7,7 @@
 //! 4. Bulk insert: COPY to staging → upsert to main (tsvector computed in Postgres)
 //! 5. Progress tracking with checkpoint file for resumability
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -676,13 +677,18 @@ async fn index_body(
         // don't each drive the full-width default pool.
         let rp = rayon_pool.clone();
         let rows: Vec<Option<ArticleRow>> = tokio::task::spawn_blocking(move || {
+            // Perf M1 (2026-01 review): cluster-traversal extraction. The
+            // old per-entry map (`extract_entry` per url index) re-read —
+            // zstd-decompressed — the entry's WHOLE 2 MiB cluster through
+            // `entry_content` (zim 0.5 has no cluster cache); that was
+            // 92–95 % of extraction cost. The clustered path walks the chunk,
+            // groups by resolved cluster, and decompresses each cluster
+            // ONCE. Output is the same url-ordered `Vec<Option<ArticleRow>>`
+            // (chunk-local indices), so the chunk/progress shape, the
+            // filter_map, and the COPY payload are untouched. Measurements
+            // and equivalence proof: docs/perf-notes.md item 5.
             let map_all = |r: std::ops::Range<u64>| {
-                r.into_par_iter()
-                    .map(|i| {
-                        let global_idx = (start_global + i) as u32;
-                        extract_entry(&zim_ref, global_idx, &lang, is_wiki)
-                    })
-                    .collect::<Vec<Option<ArticleRow>>>()
+                extract_chunk_clustered(&zim_ref, start_global as u32, r, &lang, is_wiki)
             };
             match &rp {
                 Some(p) => p.install(|| map_all(range)),
@@ -834,15 +840,60 @@ fn strip_head(html: &str) -> &str {
     &html[..end]
 }
 
-/// Extract a single entry: resolve redirects, decompress, extract text.
-fn extract_entry(
-    archive: &zim::Zim,
-    idx: u32,
-    language: &str,
-    is_wikipedia: bool,
-) -> Option<ArticleRow> {
-    // Get the directory entry
-    let entry = archive.get_by_url_index(idx).ok()?;
+// ── Cluster-traversal extraction (Perf M1, 2026-01 review) ──────────────
+// The old entry-order loop spent 92–95 % of extraction time in `entry_content`:
+// zim 0.5 has no cluster cache, so every entry re-decompressed its whole
+// (libzim-default 2 MiB) cluster — ~100× amplification, flat-linear but with
+// a huge constant — while the dirent traversal (`get_by_url_index` +
+// `resolve`, measured at ~0.03%) is free. Grouping each 10k chunk by resolved
+// cluster and reading every cluster once cut 1M-entry extraction from
+// 114-133 s to 3.5-9.4 s (17 threads, corpus10k-shape fixture) with
+// row-for-row identical output. Full method + error bars:
+// docs/perf-notes.md item 5.
+
+/// Cap for the bytes of one entry's content fed into the text pipeline
+/// (B11b): snippet (≤200 chars) and preview (PREVIEW_CHARS) both come from
+/// the head of the article, and FTS is built from title + preview — a 32MB
+/// bound is ~10× the largest realistic head-of-article need and caps
+/// worst-case per-entry memory for a pathological entry. The clustered path
+/// applies it to the borrowed blob slice (the old path applied it inside
+/// `content.with` before the copy — same consumed span, no copy at all).
+const MAX_ENTRY_SCAN_BYTES: usize = 32 * 1024 * 1024;
+
+/// WP5.5: bound on the extracted *text* before the O(n) post-processing
+/// (collapse_newlines) and the downstream head-of-article scans. Every
+/// produced output reads only from the head — the content preview is the
+/// first PREVIEW_CHARS (2000) chars, FTS indexes title + that preview, and
+/// the snippet uses Readability on the full (byte-capped) html or falls back
+/// to the first long line near the top — so truncating here is lossless for
+/// all outputs while capping worst-case per-article cost on a pathological
+/// entry. `text.len()` (bytes) is O(1); a byte length at or below the cap
+/// guarantees the char count is too (each char is ≥1 byte).
+const MAX_TEXT_CHARS: usize = 64_000;
+
+/// One planned article: where its bytes live (`cluster`/`blob` of the
+/// RESOLVED entry) plus the path/title materialized from the ORIGINAL dirent
+/// — a redirect row carries its own url and title, exactly as the old path.
+struct EntryPlan {
+    cluster: u32,
+    blob: u32,
+    path: String,
+    title: String,
+}
+
+/// Traversal half of the old `extract_entry`: read the dirent, apply the mime
+/// gate, follow redirects, derive the title — WITHOUT touching content. Every
+/// early `None` here is a `None` the old per-entry path also produced, so
+/// entries outside the cluster walk stay skipped exactly as before:
+/// * unreadable dirent / redirect loop → `None` (old: `ok()?` / `Err → None`);
+/// * non-`text/*` entries — images, CSS, JS, and redirect-MimeType dirents
+///   — are skipped by the same gate, pre-resolve, as before;
+/// * a resolved entry that stores no cluster blob (a redirect chain that
+///   dead-ends in another no-content dirent, or the deprecated
+///   linktarget/deleted entries) → `None`, matching the old path's
+///   `entry_content` → `Ok(None)` handling.
+fn plan_entry(archive: &zim::Zim, global_idx: u32) -> Option<EntryPlan> {
+    let entry = archive.get_by_url_index(global_idx).ok()?;
 
     // Clone what we need before the entry may be moved into resolve()
     let original_path = entry.url.clone();
@@ -859,9 +910,12 @@ fn extract_entry(
     }
 
     // Resolve redirects (bounded — the crate handles this internally)
-    let resolved = match archive.resolve(entry) {
-        Ok(e) => e,
-        Err(_) => return None,
+    let resolved = archive.resolve(entry).ok()?;
+    let (cluster, blob) = match resolved.target {
+        Some(zim::Target::Cluster(c, b)) => (c, b),
+        // No cluster target -> no content: the old path's
+        // `entry_content` returned Ok(None) for exactly this set.
+        _ => return None,
     };
 
     let title = if entry_title.is_empty() {
@@ -870,32 +924,33 @@ fn extract_entry(
     } else {
         entry_title
     };
+    Some(EntryPlan {
+        cluster,
+        blob,
+        path: original_path,
+        title,
+    })
+}
 
-    // Get content from the resolved entry
-    let content = match archive.entry_content(&resolved) {
-        Ok(Some(c)) => c,
-        Ok(None) => return None, // redirect with no content target
-        Err(_) => return None,
-    };
-
-    // Read bytes, capped (B11b): snippet (≤200 chars) and preview
-    // (PREVIEW_CHARS) both come from the head of the article, and FTS is
-    // built from title + preview — a 32MB bound is ~10× the largest
-    // realistic head-of-article need and caps worst-case per-entry memory
-    // for a pathological entry (same guard API as `read_zim_entry_blocking`).
-    const MAX_ENTRY_SCAN_BYTES: usize = 32 * 1024 * 1024;
-    let html_bytes =
-        match content.with(|b: &[u8]| b.get(..MAX_ENTRY_SCAN_BYTES).unwrap_or(b).to_vec()) {
-            Ok(b) => b,
-            Err(_) => return None,
-        };
-
+/// The text pipeline half of the old `extract_entry`, applied to BORROWED
+/// blob bytes (the cluster guard's decompressed buffer, or a `Content`
+/// slice). Same semantics as the old content half, code moved verbatim: the
+/// 32 MiB content cap, the empty-content skips, the strip-input cap (H3),
+/// the text cap (WP5.5), snippet/preview/Q-ID.
+fn row_from_bytes(
+    path: String,
+    title: String,
+    language: &str,
+    is_wikipedia: bool,
+    html_bytes: &[u8],
+) -> Option<ArticleRow> {
     if html_bytes.is_empty() {
         return None;
     }
+    let html_bytes = html_bytes.get(..MAX_ENTRY_SCAN_BYTES).unwrap_or(html_bytes);
 
     // Extract text with deformat
-    let html_str = String::from_utf8_lossy(&html_bytes);
+    let html_str = String::from_utf8_lossy(html_bytes);
 
     // H3 (2026-09 review): cap the strip *input* to a head prefix. Every
     // consumer of the stripped text reads only the document head (the
@@ -915,16 +970,6 @@ fn extract_entry(
         return None;
     }
 
-    // WP5.5: bound the extracted *text* before the O(n) post-processing
-    // (collapse_newlines) and the downstream head-of-article scans. Every
-    // produced output reads only from the head — the content preview is the
-    // first PREVIEW_CHARS (2000) chars, FTS indexes title + that preview, and
-    // the snippet uses Readability on the full (byte-capped) `html_str` or
-    // falls back to the first long line near the top — so truncating here is
-    // lossless for all outputs while capping worst-case per-article cost on a
-    // pathological entry. `text.len()` (bytes) is O(1); a byte length at or
-    // below the cap guarantees the char count is too (each char is ≥1 byte).
-    const MAX_TEXT_CHARS: usize = 64_000;
     let text = if text.len() > MAX_TEXT_CHARS {
         text.chars().take(MAX_TEXT_CHARS).collect()
     } else {
@@ -935,7 +980,7 @@ fn extract_entry(
     let text = collapse_newlines(&text);
 
     // Generate snippet
-    let snippet = generate_snippet(&text, &html_str, &original_path);
+    let snippet = generate_snippet(&text, &html_str, &path);
 
     // Content preview: first PREVIEW_CHARS chars
     let content_preview: String = text.chars().take(PREVIEW_CHARS).collect();
@@ -948,13 +993,84 @@ fn extract_entry(
     };
 
     Some(ArticleRow {
-        path: original_path,
+        path,
         title,
         content_preview: Some(content_preview),
         snippet,
         language: language.to_string(),
         qid,
     })
+}
+
+/// Chunk extraction with ONE cluster read per cluster (Perf M1). `range` is
+/// the chunk's global-within-namespace url-index range (as in `index_body`),
+/// `start_global` the namespace's first url index; output is chunk-local
+/// ordinal-ordered — the same url-ordered `Vec<Option<ArticleRow>>` the old
+/// per-entry `collect::<Vec<_>>()` produced (skipped entries stay `None` at
+/// their ordinal), so the downstream `filter_map` and COPY row order are
+/// unchanged. There is no intra-chunk cancel in either path (progress is
+/// per chunk, in `index_body`).
+///
+/// Decisions:
+/// * Traversal is sequential (measured ~free); the content work is parallel
+///   OVER CLUSTERS, so a cluster's decompression (peak ≈ one decompressed
+///   cluster per worker, as before) is shared by every planned entry in it.
+/// * Grouping is by the RESOLVED target cluster: a redirect (whose own mime
+///   passed the gate) whose content lives in another cluster is read from
+///   that target cluster — bytes identical to the old per-entry fetch; the
+///   cost is one extra read of a rare cluster when it also appears as its
+///   own group in the same chunk.
+/// * A cluster read failure (corrupt region) yields `None` for every entry
+///   in that group — the same Nones the old path produced, where each of
+///   those entries' own `entry_content`/`with` call failed the same way.
+/// * A cluster that spans a chunk boundary is simply read once per chunk
+///   (bounded by the chunk's cluster set, as the old path was per entry).
+fn extract_chunk_clustered(
+    archive: &zim::Zim,
+    start_global: u32,
+    range: std::ops::Range<u64>,
+    language: &str,
+    is_wikipedia: bool,
+) -> Vec<Option<ArticleRow>> {
+    let mut rows: Vec<Option<ArticleRow>> = std::iter::repeat_with(|| None)
+        .take((range.end - range.start) as usize)
+        .collect();
+    // Traversal is sequential (it is ~free); content work is parallel.
+    let mut by_cluster: BTreeMap<u32, Vec<(usize, EntryPlan)>> = BTreeMap::new();
+    for (ordinal, i) in range.enumerate() {
+        if let Some(plan) = plan_entry(archive, start_global + i as u32) {
+            by_cluster
+                .entry(plan.cluster)
+                .or_default()
+                .push((ordinal, plan));
+        }
+    }
+    let cluster_rows: Vec<Vec<(usize, Option<ArticleRow>)>> = by_cluster
+        .into_par_iter()
+        .map(|(cluster, group)| {
+            let ords: Vec<usize> = group.iter().map(|(ordinal, _)| *ordinal).collect();
+            let read = (|| -> zim::Result<Vec<(usize, Option<ArticleRow>)>> {
+                let cluster = archive.get_cluster(cluster)?;
+                let guard = cluster.read()?;
+                Ok(group
+                    .into_iter()
+                    .map(|(ordinal, plan)| {
+                        let row = guard.blob(plan.blob).ok().and_then(|bytes| {
+                            row_from_bytes(plan.path, plan.title, language, is_wikipedia, bytes)
+                        });
+                        (ordinal, row)
+                    })
+                    .collect())
+            })();
+            read.unwrap_or_else(|_| ords.into_iter().map(|o| (o, None)).collect())
+        })
+        .collect();
+    for group in cluster_rows {
+        for (ordinal, row) in group {
+            rows[ordinal] = row;
+        }
+    }
+    rows
 }
 
 /// Derive a human-readable title from a ZIM URL path.
@@ -1504,14 +1620,15 @@ fn file_mtime_u64(path: &Path) -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        checkpoint_file_path, checkpoint_resumable, escape_copy_text_into, extract_qid,
-        extract_qid_windowed, find_article_namespace, first_entry_content_key, generate_snippet,
-        is_wikipedia, mark_index_error, open_zim_blocking, parse_zim_date, run_index, run_nonce,
-        strip_head, truncate_at_sentence, Checkpoint, PREVIEW_CHARS, QID_SCAN_BYTES,
-        STRIP_HEAD_BYTES,
+        checkpoint_file_path, checkpoint_resumable, escape_copy_text_into, extract_chunk_clustered,
+        extract_qid, extract_qid_windowed, find_article_namespace, first_entry_content_key,
+        generate_snippet, is_wikipedia, mark_index_error, open_zim_blocking, parse_zim_date,
+        run_index, run_nonce, strip_head, truncate_at_sentence, Checkpoint, PREVIEW_CHARS,
+        QID_SCAN_BYTES, STRIP_HEAD_BYTES,
     };
     use crate::error::Error;
     use chrono::NaiveDate;
+    use rayon::prelude::*;
 
     // ── checkpoint path identity (2026-01 review L1) ────────────────────
 
@@ -2269,5 +2386,951 @@ mod tests {
         let archive2 = zim::Zim::new(path).expect("fixture opens (reopen)");
         let (_, range2) = find_article_namespace(&archive2).expect("article namespace present");
         assert_eq!(first_entry_content_key(&archive2, range2.start), k1);
+    }
+
+    // ── Perf M1: cluster-traversal extraction vs the entry-order reference ─
+    //
+    // `extract_reference` below is the OLD entry-order `extract_entry` kept
+    // verbatim — pipeline duplicated on purpose, so these tests pin the
+    // OLD output rather than the refactored helpers' current behavior (the
+    // equivalence proof is only meaningful against a frozen reference).
+    // The fixture builder (`zimfx`) is ported from
+    // tmp/perf-m1/perfbench/src/zimwriter.rs — the scratch writer
+    // tmp/perf-m1/REPORT.md `verify`s against this same reader stack — and
+    // extended with the edge-case knobs: tunable cluster size (one-article
+    // clusters or one shared cluster), non-text entries, dangling
+    // (cluster, blob) targets, and redirects that target other redirects
+    // (chains, cycles).
+
+    /// The old entry-order extraction, verbatim (was the production
+    /// `extract_entry`): per-entry `entry_content` (fresh cluster
+    /// decompression per call), same gates, same caps, same pipeline.
+    fn extract_reference(
+        archive: &zim::Zim,
+        idx: u32,
+        language: &str,
+        is_wikipedia: bool,
+    ) -> Option<super::ArticleRow> {
+        let entry = archive.get_by_url_index(idx).ok()?;
+        let original_path = entry.url.clone();
+        let entry_title = entry.title.clone();
+        let is_html = matches!(
+            &entry.mime_type,
+            zim::MimeType::Type(s) if s == "text/html" || s.starts_with("text/")
+        );
+        if !is_html {
+            return None;
+        }
+        let resolved = match archive.resolve(entry) {
+            Ok(e) => e,
+            Err(_) => return None,
+        };
+        let title = if entry_title.is_empty() {
+            super::derive_title_from_path(&original_path)
+        } else {
+            entry_title
+        };
+        let content = match archive.entry_content(&resolved) {
+            Ok(Some(c)) => c,
+            Ok(None) => return None,
+            Err(_) => return None,
+        };
+        let html_bytes = match content
+            .with(|b: &[u8]| b.get(..super::MAX_ENTRY_SCAN_BYTES).unwrap_or(b).to_vec())
+        {
+            Ok(b) => b,
+            Err(_) => return None,
+        };
+        if html_bytes.is_empty() {
+            return None;
+        }
+        let html_str = String::from_utf8_lossy(&html_bytes);
+        let strip_input = strip_head(&html_str);
+        let text = deformat::html::strip_to_text_with_options(
+            strip_input,
+            &deformat::html::StripOptions::wikipedia(),
+        );
+        if text.trim().is_empty() {
+            return None;
+        }
+        let text = if text.len() > super::MAX_TEXT_CHARS {
+            text.chars().take(super::MAX_TEXT_CHARS).collect()
+        } else {
+            text
+        };
+        let text = super::collapse_newlines(&text);
+        let snippet = generate_snippet(&text, &html_str, &original_path);
+        let content_preview: String = text.chars().take(PREVIEW_CHARS).collect();
+        let qid = if is_wikipedia {
+            extract_qid_windowed(&html_str)
+        } else {
+            None
+        };
+        Some(super::ArticleRow {
+            path: original_path,
+            title,
+            content_preview: Some(content_preview),
+            snippet,
+            language: language.to_string(),
+            qid,
+        })
+    }
+
+    /// The old `index_body` step-4 map, verbatim: rayon per-entry extraction
+    /// over the chunk's range, url-ordered collect. `range` is relative to
+    /// the namespace start (as in production), so the global url index is
+    /// `start_global + i`.
+    fn extract_reference_range(
+        archive: &zim::Zim,
+        start_global: u32,
+        range: std::ops::Range<u64>,
+        language: &str,
+        is_wikipedia: bool,
+    ) -> Vec<Option<super::ArticleRow>> {
+        (range.start..range.end)
+            .into_par_iter()
+            .map(|i| {
+                extract_reference(
+                    archive,
+                    (start_global as u64 + i) as u32,
+                    language,
+                    is_wikipedia,
+                )
+            })
+            .collect()
+    }
+
+    /// Full-column row equality (the COPY consumes exactly these fields).
+    fn row_eq(a: &Option<super::ArticleRow>, b: &Option<super::ArticleRow>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                x.path == y.path
+                    && x.title == y.title
+                    && x.content_preview == y.content_preview
+                    && x.snippet == y.snippet
+                    && x.language == y.language
+                    && x.qid == y.qid
+            }
+            _ => false,
+        }
+    }
+
+    /// The load-bearing assertion: run the production clustered path and
+    /// the entry-order reference chunk-by-chunk over the namespace (as
+    /// `index_body` does) and require EXACT equality — same length, same
+    /// url order, same `None` positions, all columns equal — at both
+    /// `is_wikipedia` settings. Returns the valid-row count.
+    fn assert_clustered_equals_reference(
+        archive: &zim::Zim,
+        ns_start: u32,
+        total: u64,
+        chunk: u64,
+    ) -> usize {
+        let mut valid = 0usize;
+        let mut completed = 0u64;
+        while completed < total {
+            let range = completed..(completed + chunk).min(total);
+            let new_rows = extract_chunk_clustered(archive, ns_start, range.clone(), "en", false);
+            let old_rows = extract_reference_range(archive, ns_start, range.clone(), "en", false);
+            assert_eq!(
+                new_rows.len(),
+                old_rows.len(),
+                "chunk {range:?}: row-count mismatch"
+            );
+            for (i, (n, o)) in new_rows.iter().zip(old_rows.iter()).enumerate() {
+                assert!(
+                    row_eq(n, o),
+                    "chunk {range:?} ordinal {i}: new={n:?} vs old={o:?}"
+                );
+            }
+            let wiki_new = extract_chunk_clustered(archive, ns_start, range.clone(), "en", true);
+            let wiki_old = extract_reference_range(archive, ns_start, range.clone(), "en", true);
+            for (i, (n, o)) in wiki_new.iter().zip(wiki_old.iter()).enumerate() {
+                assert!(
+                    row_eq(n, o),
+                    "chunk {range:?} ordinal {i} (wiki=true): new={n:?} vs old={o:?}"
+                );
+            }
+            valid += new_rows.iter().filter(|r| r.is_some()).count();
+            completed = range.end;
+        }
+        valid
+    }
+
+    /// Corpus10k-shaped article html (the perfbench fixture shape: the
+    /// `zimservice::testing::trgm_corpus` word grid, a Q-ID link, ~1.4 KiB).
+    fn corpus_html(i: usize) -> String {
+        use crate::testing::trgm_corpus::WORDS;
+        let w = |k: usize| WORDS[k % 40];
+        let title = corpus_title(i);
+        let mut paras = String::new();
+        for p in 0..8usize {
+            paras.push_str(&format!(
+                "<p>{w1} {w2} {w3} entry {i} body text. The {w2} beside the {w3} repeats for \
+                 full-text matching and ranking, as the {w1} through the {w3} illustrates the \
+                 shape of a deterministic corpus article.</p>",
+                w1 = w(i + p),
+                w2 = w(i / 40 + p),
+                w3 = w(i / 1600 + p * 7),
+            ));
+        }
+        format!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title>\n\
+             <link rel=\"alternate\" href=\"https://www.wikidata.org/wiki/Q{}#identifiers\" />\n\
+             </head><body><article><h1>{title}</h1>\n{paras}\n</article></body></html>",
+            1_000_000 + i
+        )
+    }
+
+    fn corpus_title(i: usize) -> String {
+        use crate::testing::trgm_corpus::WORDS;
+        format!(
+            "{} {} {} entry {i}",
+            WORDS[i % 40],
+            WORDS[(i / 40) % 40],
+            WORDS[(i / 1600) % 40]
+        )
+    }
+
+    /// The fixture corpus the REPORT used: `n` articles (every 31st with an
+    /// empty dirent title → path-derived), 5% redirects (i%20==0), the six
+    /// metadata entries. Returns (articles, redirects) in perfbench
+    /// `build_corpus` shape.
+    fn corpus10k_build(n: usize) -> (Vec<zimfx::Art>, Vec<(String, String, usize)>) {
+        let mut articles = Vec::with_capacity(n);
+        let mut redirects = Vec::new();
+        for i in 0..n {
+            let title = if i % 31 == 7 {
+                String::new()
+            } else {
+                corpus_title(i)
+            };
+            articles.push(zimfx::Art {
+                url: format!("A/bench_{i:05}"),
+                title,
+                html: corpus_html(i).into_bytes(),
+                target_override: None,
+            });
+            if i % 20 == 0 {
+                redirects.push((format!("A/redir_{i:05}"), format!("Redirect {i}"), i));
+            }
+        }
+        (articles, redirects)
+    }
+
+    fn corpus_metadata() -> Vec<(String, String)> {
+        vec![
+            ("Creator".into(), "zimfx scratch".into()),
+            ("Date".into(), "2026-01-01".into()),
+            ("Description".into(), "Perf M1 fixture archive".into()),
+            ("Language".into(), "en".into()),
+            ("Publisher".into(), "none".into()),
+            ("Title".into(), "zimfx fixture".into()),
+        ]
+    }
+
+    /// Build a fixture archive and open it through the repo's reader stack.
+    fn write_and_open(spec: zimfx::Spec, name: &str) -> (tempfile::TempDir, zim::Zim) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(name);
+        zimfx::write_archive(&path, spec).expect("write fixture archive");
+        let archive = zim::Zim::new(&path).expect("fixture opens through the repo reader");
+        (dir, archive)
+    }
+
+    /// The 10k fixture, end to end: the writer round-trips through the
+    /// repo's reader (counts, metadata, byte-identical blobs) and the
+    /// clustered path equals the entry-order reference row-for-row at
+    /// production chunking (10k), covering multi-chunk spans and clusters
+    /// that straddle a chunk boundary. wiki=true drives the Q-ID column.
+    #[test]
+    fn clustered_equals_reference_corpus10k() {
+        let (articles, redirects) = corpus10k_build(10_000);
+        let (_dir, archive) = write_and_open(
+            zimfx::Spec {
+                articles,
+                redirects,
+                non_html: Vec::new(),
+                metadata: corpus_metadata(),
+                cluster_target: zimfx::CLUSTER_TARGET,
+            },
+            "corpus10k.zim",
+        );
+
+        // Writer sanity (perfbench `verify` port): namespace shape and
+        // byte-identical content through the repo reader.
+        let (ns, range) = find_article_namespace(&archive).expect("article namespace");
+        assert_eq!(
+            ns,
+            zim::Namespace::UserContent,
+            "writer emits the C namespace"
+        );
+        let total = (range.end - range.start) as u64;
+        assert_eq!(total, 10_000 + 500, "articles + 5% redirects");
+        for &i in &[0usize, 4_999, 9_999] {
+            let e = archive
+                .get_by_url_index(range.start + i as u32)
+                .expect("dirent");
+            assert_eq!(e.url, format!("A/bench_{i:05}"));
+            let resolved = archive.resolve(e).expect("resolve");
+            let bytes = archive
+                .entry_content(&resolved)
+                .expect("content")
+                .expect("has content")
+                .with(|b: &[u8]| b.to_vec())
+                .expect("read");
+            assert_eq!(
+                bytes,
+                corpus_html(i).into_bytes(),
+                "entry {i} byte-identical"
+            );
+        }
+        assert!(
+            archive.metadata("Title").unwrap().is_some(),
+            "metadata readable"
+        );
+        assert!(
+            !first_entry_content_key(&archive, range.start).is_empty(),
+            "the resume gate's first-entry key must be readable"
+        );
+
+        let valid = assert_clustered_equals_reference(&archive, range.start, total, 10_000);
+        assert_eq!(
+            valid, 10_000,
+            "gate-skipped redirects leave exactly the 10k articles"
+        );
+    }
+
+    /// Zero articles: a namespace of nothing but redirects (Redirect
+    /// MimeType → gate-skipped before resolve in both paths) — 0 rows,
+    /// every ordinal None, both paths.
+    #[test]
+    fn clustered_equals_reference_zero_articles() {
+        // A namespace of nothing but redirects: one 40-long redirect chain
+        // (Redirect MimeType dirents — the gate skips them before resolve
+        // in BOTH paths; zim-0.5 parses redirection from the mime id, so a
+        // gated-in entry never sees a Redirect target). Zero rows, every
+        // ordinal None, both paths.
+        let redirects: Vec<(String, String, usize)> = (0..40)
+            .map(|j| (format!("A/redir_{j:05}"), format!("R{j}"), (j + 1) % 40))
+            .collect();
+        let (_dir, archive) = write_and_open(
+            zimfx::Spec {
+                articles: Vec::new(),
+                redirects,
+                non_html: Vec::new(),
+                metadata: corpus_metadata(),
+                cluster_target: zimfx::CLUSTER_TARGET,
+            },
+            "zero.zim",
+        );
+        let (_ns, range) = find_article_namespace(&archive).expect("article namespace");
+        let total = (range.end - range.start) as u64;
+        assert_eq!(total, 40);
+        let valid = assert_clustered_equals_reference(&archive, range.start, total, 7);
+        assert_eq!(valid, 0, "redirects-only namespace yields zero rows");
+    }
+
+    /// One article, one cluster: the degenerate chunk.
+    #[test]
+    fn clustered_equals_reference_single_article() {
+        let (articles, _) = corpus10k_build(1);
+        let (_dir, archive) = write_and_open(
+            zimfx::Spec {
+                articles,
+                redirects: Vec::new(),
+                non_html: Vec::new(),
+                metadata: corpus_metadata(),
+                cluster_target: zimfx::CLUSTER_TARGET,
+            },
+            "single.zim",
+        );
+        let (_ns, range) = find_article_namespace(&archive).expect("article namespace");
+        let valid = assert_clustered_equals_reference(&archive, range.start, 1, 10_000);
+        assert_eq!(valid, 1);
+    }
+
+    /// A cluster per article (cluster_target = 1 byte forces a split after
+    /// every blob): the shared-decompression grouping degenerates to
+    /// one-entry groups, and the walk crosses many cluster borders.
+    #[test]
+    fn clustered_equals_reference_cluster_per_article() {
+        let (articles, redirects) = corpus10k_build(60);
+        let (_dir, archive) = write_and_open(
+            zimfx::Spec {
+                articles,
+                redirects,
+                non_html: Vec::new(),
+                metadata: Vec::new(),
+                cluster_target: 1,
+            },
+            "perarticle.zim",
+        );
+        let (_ns, range) = find_article_namespace(&archive).expect("article namespace");
+        let total = (range.end - range.start) as u64;
+        assert_eq!(
+            archive.header.cluster_count, 60,
+            "builder must emit exactly one cluster per article blob"
+        );
+        let valid = assert_clustered_equals_reference(&archive, range.start, total, 7);
+        assert_eq!(valid, 60);
+    }
+
+    /// The decompression-shared path: every article in ONE cluster (the
+    /// cluster is read once for all 200 rows — 200× amortization — while
+    /// the reference decompresses it 200 times).
+    #[test]
+    fn clustered_equals_reference_shared_cluster() {
+        let (articles, _) = corpus10k_build(200);
+        let (_dir, archive) = write_and_open(
+            zimfx::Spec {
+                articles,
+                redirects: Vec::new(),
+                non_html: Vec::new(),
+                metadata: Vec::new(),
+                cluster_target: 64 * 1024 * 1024,
+            },
+            "shared.zim",
+        );
+        let (_ns, range) = find_article_namespace(&archive).expect("article namespace");
+        assert_eq!(archive.header.cluster_count, 1, "all blobs in one cluster");
+        let valid = assert_clustered_equals_reference(&archive, range.start, 200, 64);
+        assert_eq!(valid, 200);
+    }
+
+    /// The kinds the POC skipped, in one archive — old and new must agree
+    /// on every one: an image entry (mime gate), a text/plain entry
+    /// (indexed by the text/* coverage rule), an empty-title article
+    /// (path-derived title), an empty-content article and a
+    /// whitespace-only article (the empty checks), a dangling CLUSTER
+    /// target (out-of-range cluster: fetch fails in the group read, like
+    /// the old `entry_content` error), a dangling BLOB target (out-of-
+    /// range blob inside a valid cluster: `get_blob` fails on both paths),
+    /// a redirect chain (r0 → r1 → article) and a redirect cycle
+    /// (c0 → c1 → c0) — Redirect-MimeType dirents, gate-skipped before
+    /// resolve in both paths (zim-0.5 parses redirection from the mime id,
+    /// so a gated-in entry never sees a Redirect target — the resolve in
+    /// `plan_entry` stays the same no-op it was in the old code).
+    #[test]
+    fn clustered_equals_reference_skipped_entry_kinds() {
+        let (mut articles, _) = corpus10k_build(4);
+        debug_assert_eq!(articles.len(), 4);
+        // [4] empty title (path-derived), [5] empty content, [6]
+        // whitespace-only, [7]/[8]: the dangling targets.
+        articles.push(zimfx::Art {
+            url: "A/empty_title".into(),
+            title: String::new(),
+            html: corpus_html(100).into_bytes(),
+            target_override: None,
+        });
+        articles.push(zimfx::Art {
+            url: "A/empty_content".into(),
+            title: "Empty".into(),
+            html: Vec::new(),
+            target_override: None,
+        });
+        articles.push(zimfx::Art {
+            url: "A/whitespace".into(),
+            title: "Blank".into(),
+            html: b"   <p></p>  \n\t ".to_vec(),
+            target_override: None,
+        });
+        articles.push(zimfx::Art {
+            url: "A/dangling_cluster".into(),
+            title: "Gone cluster".into(),
+            html: Vec::new(),
+            // Past the last cluster index (MAX u32 is out of range for
+            // sure): the group read fails, as the old entry_content did.
+            target_override: Some((u32::MAX, 0)),
+        });
+        articles.push(zimfx::Art {
+            url: "A/dangling_blob".into(),
+            title: "Gone blob".into(),
+            html: Vec::new(),
+            // Valid cluster (0), blob index past the blob list: get_blob
+            // fails on both paths.
+            target_override: Some((0, u32::MAX)),
+        });
+        // Kind ordinals: articles [0,9), redirects [9,13) (r0=9, r1=10,
+        // c0=11, c1=12), non-html [13,15). r0 → r1 → article 0 is a chain;
+        // c0 → c1 → c0 is a cycle — Redirect-Mime dirents, gate-skipped
+        // before resolve in both paths.
+        let redirects = vec![
+            ("A/r0".into(), "R0".into(), 10usize),
+            ("A/r1".into(), "R1".into(), 0usize),
+            ("A/c0".into(), "C0".into(), 12usize),
+            ("A/c1".into(), "C1".into(), 11usize),
+        ];
+        let non_html = vec![
+            (
+                "A/image.png".into(),
+                "Pic".into(),
+                vec![0x89u8, b'P', b'N', b'G', 1, 2, 3],
+                2u16, // image/png — gate-skipped
+            ),
+            (
+                "A/plain.txt".into(),
+                "Plain".into(),
+                b"<p>plain text body, indexed by the text/* rule</p>".to_vec(),
+                1u16, // text/plain — indexed by the text/* gate arm
+            ),
+        ];
+        let (_dir, archive) = write_and_open(
+            zimfx::Spec {
+                articles,
+                redirects,
+                non_html,
+                metadata: corpus_metadata(),
+                cluster_target: 4096,
+            },
+            "kinds.zim",
+        );
+        let (_ns, range) = find_article_namespace(&archive).expect("article namespace");
+        let total = (range.end - range.start) as u64;
+        assert_eq!(total, 9 + 4 + 2, "9 articles + 4 redirects + 2 non-html");
+        let valid = assert_clustered_equals_reference(&archive, range.start, total, 3);
+        // 4 corpus + empty-title + text/plain body = 6; empty/whitespace/
+        // dangling × 2/image drop out (the exact split matters less than
+        // the per-ordinal old==new asserted inside).
+        assert_eq!(valid, 6, "kinds matrix valid-row count");
+    }
+
+    /// Perf M1 re-measure on this box (production code, not the seam):
+    /// 100k-entry zstd-cluster fixture, production 10k chunking, old
+    /// entry-order vs clustered — interleaved warm reps (the REPORT's
+    /// cold-start artifact), min-of-2. `#[ignore]`d: needs `--release`
+    /// (the debug pipeline is ~10× slower than the measured regime).
+    /// Run: cargo test --lib --release -- --ignored perf_m1_timed
+    #[test]
+    #[ignore = "Perf M1 timing battery: build + measure a 100k archive under --release"]
+    fn perf_m1_timed_100k_old_vs_new() {
+        let (articles, redirects) = corpus10k_build(100_000);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("corpus100000.zim");
+        zimfx::write_archive(
+            &path,
+            zimfx::Spec {
+                articles,
+                redirects,
+                non_html: Vec::new(),
+                metadata: corpus_metadata(),
+                cluster_target: zimfx::CLUSTER_TARGET,
+            },
+        )
+        .expect("write 100k fixture");
+        let archive = zim::Zim::new(&path).expect("open");
+        let (_ns, range) = find_article_namespace(&archive).expect("namespace");
+        let total = (range.end - range.start) as u64;
+        const CHUNK: u64 = 10_000;
+
+        let old_pass = || -> usize {
+            let mut valid = 0;
+            let mut done = 0u64;
+            while done < total {
+                let r = done..(done + CHUNK).min(total);
+                valid += extract_reference_range(&archive, range.start, r, "en", false)
+                    .iter()
+                    .filter(|x| x.is_some())
+                    .count();
+                done += CHUNK;
+            }
+            valid
+        };
+        let new_pass = || -> usize {
+            let mut valid = 0;
+            let mut done = 0u64;
+            while done < total {
+                let r = done..(done + CHUNK).min(total);
+                valid += extract_chunk_clustered(&archive, range.start, r, "en", false)
+                    .iter()
+                    .filter(|x| x.is_some())
+                    .count();
+                done += CHUNK;
+            }
+            valid
+        };
+
+        let (mut old_best, mut new_best) = (f64::MAX, f64::MAX);
+        for rep in 0..2 {
+            let t = std::time::Instant::now();
+            let ov = old_pass();
+            let os = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            let nv = new_pass();
+            let ns = t.elapsed().as_secs_f64();
+            assert_eq!(ov, nv, "rep {rep}: old and new must emit the same rows");
+            old_best = old_best.min(os);
+            new_best = new_best.min(ns);
+            println!(
+                "PERFM1-100k rep={rep} old_s={os:.3} new_s={ns:.3} valid={ov} threads={}",
+                rayon::current_num_threads()
+            );
+        }
+        println!(
+            "PERFM1-100k BEST old_s={old_best:.3} new_s={new_best:.3} speedup={:.1}x (entries={total})",
+            old_best / new_best
+        );
+        assert!(
+            old_best / new_best >= 5.0,
+            "cluster traversal must deliver >=5x (old {old_best:.3}s vs new {new_best:.3}s)"
+        );
+    }
+
+    // ── zimfx: the fixture writer (perfbench zimwriter port + extensions) ──
+
+    mod zimfx {
+        // Minimal libzim-v2 (format 6.1) writer with zstd clusters — ported
+        // from tmp/perf-m1/perfbench/src/zimwriter.rs, the scratch writer
+        // tmp/perf-m1/REPORT.md validates against the repo's own reader
+        // stack (url-index → dirent → resolve → blob bytes == generator
+        // bytes, all metadata listings). Extensions for the edge matrix:
+        // tunable cluster target, non-text entries (mime id 2), dangling
+        // (cluster, blob) dirent targets, and redirect targets that may
+        // point at other redirects (chains/cycles).
+        //
+        // Layout (zim-0.5 treats the LAST cluster as running to the
+        // checksum, so the cluster region is last, matching real libzim):
+        //   header:      80 B (magic 72173914, v6.1, uuid, counts, pos)
+        //   mime list:   "text/html\0text/plain\0image/png\0\0"
+        //   url ptr:     entry_count × u64 (dirent offset of the
+        //                url-sorted slot)
+        //   cluster ptr: cluster_count × u64
+        //   dirents:     (ns, url)-ordered: mime u16, parameter u8, ns u8,
+        //                revision u32, target (cluster u32 + blob u32, or
+        //                url-index u32 for mime-0xFFFF redirects), then
+        //                url NUL, title NUL
+        //   clusters:    [info u8 = 0x05][zstd(blob table ++ blob data)]
+        //   checksum:    16 zero bytes (the reader never verifies)
+
+        use rayon::prelude::*;
+        use std::fs::File;
+        use std::io::{BufWriter, Write};
+        use std::path::Path;
+
+        pub const HEADER_SIZE: u64 = 80;
+        /// libzim's default cluster size (2 MiB uncompressed).
+        pub const CLUSTER_TARGET: usize = 2 * 1024 * 1024;
+
+        const MIME_ID_HTML: u16 = 0;
+        const MIME_ID_TEXT: u16 = 1;
+        #[allow(dead_code)] // documents the fixture mime list (non-html entries pass their own id)
+        const MIME_ID_PNG: u16 = 2;
+        const MIME_ID_REDIRECT: u16 = 0xFFFF;
+
+        /// One article dirent. `target_override` writes the given
+        /// (cluster, blob) as the dirent target instead of the assigned
+        /// position — craft dangling targets both extraction paths must
+        /// reject identically (the blob, if any, simply goes unread).
+        pub struct Art {
+            pub url: String,
+            pub title: String,
+            pub html: Vec<u8>,
+            pub target_override: Option<(u32, u32)>,
+        }
+
+        pub struct Spec {
+            pub articles: Vec<Art>,
+            /// (url, title, kind ordinal) — ordinals are articles first,
+            /// then redirects (then non-html); may point at a redirect
+            /// (chain/cycle). The gate skips Redirect-mime dirents before
+            /// resolve, so chains/cycles only exercise the writer and the
+            /// gate — they are never followed into content.
+            pub redirects: Vec<(String, String, usize)>,
+            /// (url, title, bytes, mime id) content entries with a
+            /// non-article mime: 1 = text/plain (indexed by the text/*
+            /// gate arm), 2 = image/png (gate-skipped).
+            pub non_html: Vec<(String, String, Vec<u8>, u16)>,
+            pub metadata: Vec<(String, String)>,
+            pub cluster_target: usize,
+        }
+
+        enum Kind {
+            /// ns 'C' content entry; blob assigned at layout unless
+            /// `target_override`.
+            Article {
+                url: String,
+                title: String,
+                html: Vec<u8>,
+                target_override: Option<(u32, u32)>,
+            },
+            /// ns 'C' redirect (mime 0xFFFF) to a kind ordinal's url slot.
+            Redirect {
+                url: String,
+                title: String,
+                target: usize,
+            },
+            /// ns 'C' non-text content entry with an explicit mime id.
+            NonHtml {
+                url: String,
+                title: String,
+                bytes: Vec<u8>,
+                mime: u16,
+            },
+            /// ns 'M' metadata entry (value in a cluster blob).
+            Metadata { url: String, value: String },
+        }
+
+        pub fn write_archive(path: &Path, spec: Spec) -> std::io::Result<u64> {
+            let Spec {
+                articles,
+                redirects,
+                non_html,
+                metadata,
+                cluster_target,
+            } = spec;
+            let mut kinds: Vec<Kind> = Vec::new();
+            for a in articles {
+                kinds.push(Kind::Article {
+                    url: a.url,
+                    title: a.title,
+                    html: a.html,
+                    target_override: a.target_override,
+                });
+            }
+            let c_kind_count = kinds.len() + redirects.len() + non_html.len();
+            for (url, title, target) in redirects {
+                assert!(
+                    target < c_kind_count,
+                    "redirect target ordinal {target} outside the C kinds ({c_kind_count})"
+                );
+                kinds.push(Kind::Redirect { url, title, target });
+            }
+            for (url, title, bytes, mime) in non_html {
+                kinds.push(Kind::NonHtml {
+                    url,
+                    title,
+                    bytes,
+                    mime,
+                });
+            }
+
+            // C entries sorted by url (unique; M entries always sort after
+            // C in the global url-index order).
+            let mut c_order: Vec<usize> = (0..kinds.len()).collect();
+            c_order.sort_unstable_by_key(|&k| url_of(&kinds[k]).clone());
+
+            // Cluster the CONTENT blobs (articles without an override,
+            // non-html, metadata) in URL order to cluster_target.
+            let mut clusters: Vec<Vec<usize>> = vec![Vec::new()];
+            let mut cur_len = 0usize;
+            for &k in &c_order {
+                let len = blob_of(&kinds[k]).map(|b| b.len()).unwrap_or(0);
+                if blob_of(&kinds[k]).is_none() {
+                    continue;
+                }
+                if cur_len + len > cluster_target && !clusters.last().unwrap().is_empty() {
+                    clusters.push(Vec::new());
+                    cur_len = 0;
+                }
+                clusters.last_mut().unwrap().push(k);
+                cur_len += len;
+            }
+            // Metadata rides the final cluster (tiny; never splits it).
+            for (url, value) in metadata {
+                kinds.push(Kind::Metadata { url, value });
+                clusters.last_mut().unwrap().push(kinds.len() - 1);
+            }
+
+            let mut assign = vec![(u32::MAX, u32::MAX); kinds.len()];
+            for (ci, cl) in clusters.iter().enumerate() {
+                for (bi, &k) in cl.iter().enumerate() {
+                    assign[k] = (ci as u32, bi as u32);
+                }
+            }
+
+            // Compress clusters (rayon): blob table (N+1 u32 offsets,
+            // table-relative) ++ blob data, zstd level 3, info byte 0x05
+            // (non-extended, zstd).
+            let compressed: Vec<Vec<u8>> = clusters
+                .par_iter()
+                .map(|cl| {
+                    let blobs: Vec<&[u8]> = cl
+                        .iter()
+                        .map(|&k| blob_of(&kinds[k]).expect("clustered kinds carry a blob"))
+                        .collect();
+                    let n = blobs.len();
+                    let table_bytes = 4 * (n + 1);
+                    let body_len: usize = blobs.iter().map(|b| b.len()).sum();
+                    let mut block: Vec<u8> = Vec::with_capacity(table_bytes + body_len);
+                    let mut pos = table_bytes;
+                    block.extend_from_slice(&(pos as u32).to_le_bytes());
+                    for b in &blobs {
+                        pos += b.len();
+                        block.extend_from_slice(&(pos as u32).to_le_bytes());
+                    }
+                    for b in &blobs {
+                        block.extend_from_slice(b);
+                    }
+                    let mut payload: Vec<u8> = Vec::with_capacity(block.len() / 3 + 8);
+                    payload.push(0x05u8);
+                    {
+                        let mut enc =
+                            zstd::stream::Encoder::new(&mut payload, 3).expect("zstd encode");
+                        std::io::copy(&mut block.as_slice(), &mut enc).expect("zstd encode");
+                        enc.finish().expect("zstd finish");
+                    }
+                    payload
+                })
+                .collect();
+
+            // Dirents in final (ns, url) order: 0-based url slot of every
+            // C entry (redirect targets):
+            let mut c_slot = vec![0u32; kinds.len()];
+            for (pos, &k) in c_order.iter().enumerate() {
+                c_slot[k] = pos as u32;
+            }
+            let mut m_order: Vec<usize> = Vec::new();
+            for (k, kind) in kinds.iter().enumerate() {
+                if matches!(kind, Kind::Metadata { .. }) {
+                    m_order.push(k);
+                }
+            }
+            m_order.sort_unstable_by_key(|&k| url_of(&kinds[k]).clone());
+
+            let entry_count = kinds.len() as u32; // C slots then M slots
+            let cluster_count = clusters.len() as u32;
+
+            let mut dirent_bytes: Vec<Vec<u8>> = Vec::with_capacity(entry_count as usize);
+            for &k in c_order.iter().chain(m_order.iter()) {
+                let mut d: Vec<u8> = Vec::with_capacity(64);
+                let mime = match &kinds[k] {
+                    Kind::Redirect { .. } => MIME_ID_REDIRECT,
+                    Kind::Metadata { .. } => MIME_ID_TEXT,
+                    Kind::Article { .. } => MIME_ID_HTML,
+                    Kind::NonHtml { mime, .. } => *mime,
+                };
+                let ns = if matches!(kinds[k], Kind::Metadata { .. }) {
+                    b'M'
+                } else {
+                    b'C'
+                };
+                d.extend_from_slice(&mime.to_le_bytes());
+                d.push(0u8); // parameter_len
+                d.push(ns);
+                d.extend_from_slice(&0u32.to_le_bytes()); // revision
+                match &kinds[k] {
+                    Kind::Redirect { target, .. } => {
+                        d.extend_from_slice(&c_slot[*target].to_le_bytes())
+                    }
+                    Kind::Article {
+                        target_override: Some(t),
+                        ..
+                    } => {
+                        d.extend_from_slice(&t.0.to_le_bytes());
+                        d.extend_from_slice(&t.1.to_le_bytes());
+                    }
+                    _ => {
+                        let (cluster, blob) = assign[k];
+                        d.extend_from_slice(&cluster.to_le_bytes());
+                        d.extend_from_slice(&blob.to_le_bytes());
+                    }
+                }
+                d.extend_from_slice(url_of(&kinds[k]).as_bytes());
+                d.push(0);
+                d.extend_from_slice(title_of(&kinds[k]).as_bytes());
+                d.push(0);
+                dirent_bytes.push(d);
+            }
+
+            // Layout arithmetic + write (header | mime | url ptr | cluster
+            // ptr | dirents | clusters | checksum).
+            let mime_list = "text/html\0text/plain\0image/png\0\0";
+            let url_ptr_pos = HEADER_SIZE + mime_list.len() as u64;
+            let cluster_ptr_pos = url_ptr_pos + 8 * entry_count as u64;
+            let dirent_pos = cluster_ptr_pos + 8 * cluster_count as u64;
+            let dirent_len: u64 = dirent_bytes.iter().map(|d| d.len() as u64).sum();
+            let cluster_start = dirent_pos + dirent_len;
+            let clusters_len: u64 = compressed.iter().map(|c| c.len() as u64).sum();
+            let checksum_pos = cluster_start + clusters_len;
+            let file_len = checksum_pos + 16;
+
+            let f = File::create(path)?;
+            let mut w = BufWriter::with_capacity(4 << 20, f);
+
+            let mut h: Vec<u8> = Vec::with_capacity(80);
+            h.extend_from_slice(&72173914u32.to_le_bytes()); // magic
+            h.extend_from_slice(&6u16.to_le_bytes()); // major
+            h.extend_from_slice(&1u16.to_le_bytes()); // minor
+            h.extend_from_slice(&[7u8; 16]); // uuid
+            h.extend_from_slice(&entry_count.to_le_bytes());
+            h.extend_from_slice(&cluster_count.to_le_bytes());
+            h.extend_from_slice(&url_ptr_pos.to_le_bytes());
+            h.extend_from_slice(&u64::MAX.to_le_bytes()); // deprecated title list
+            h.extend_from_slice(&cluster_ptr_pos.to_le_bytes());
+            h.extend_from_slice(&HEADER_SIZE.to_le_bytes()); // mime_list_pos
+            h.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // main page
+            h.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // layout
+            h.extend_from_slice(&checksum_pos.to_le_bytes());
+            debug_assert_eq!(h.len(), 80);
+            w.write_all(&h)?;
+            w.write_all(mime_list.as_bytes())?;
+
+            let url_offsets: Vec<u64> = {
+                let mut p = dirent_pos;
+                dirent_bytes
+                    .iter()
+                    .map(|d| {
+                        let o = p;
+                        p += d.len() as u64;
+                        o
+                    })
+                    .collect()
+            };
+            for o in &url_offsets {
+                w.write_all(&o.to_le_bytes())?;
+            }
+            let mut cpos = cluster_start;
+            for c in &compressed {
+                w.write_all(&cpos.to_le_bytes())?;
+                cpos += c.len() as u64;
+            }
+            debug_assert_eq!(cpos, checksum_pos);
+            for d in &dirent_bytes {
+                w.write_all(d)?;
+            }
+            for c in &compressed {
+                w.write_all(c)?;
+            }
+            w.write_all(&[0u8; 16])?;
+            w.flush()?;
+            Ok(file_len)
+        }
+
+        fn url_of(k: &Kind) -> &String {
+            match k {
+                Kind::Article { url, .. }
+                | Kind::Redirect { url, .. }
+                | Kind::NonHtml { url, .. }
+                | Kind::Metadata { url, .. } => url,
+            }
+        }
+
+        fn title_of(k: &Kind) -> &String {
+            match k {
+                Kind::Article { title, .. }
+                | Kind::Redirect { title, .. }
+                | Kind::NonHtml { title, .. } => title,
+                // libzim writes the metadata dirent's title as its url.
+                Kind::Metadata { url, .. } => url,
+            }
+        }
+
+        /// The bytes this kind contributes to a cluster (`None` = no blob:
+        /// redirects, or an article whose target was overridden).
+        fn blob_of(k: &Kind) -> Option<&[u8]> {
+            match k {
+                Kind::Article {
+                    html,
+                    target_override,
+                    ..
+                } => target_override
+                    .as_ref()
+                    .map_or(Some(html.as_slice()), |_| None),
+                Kind::NonHtml { bytes, .. } => Some(bytes.as_slice()),
+                Kind::Metadata { value, .. } => Some(value.as_bytes()),
+                Kind::Redirect { .. } => None,
+            }
+        }
     }
 }
