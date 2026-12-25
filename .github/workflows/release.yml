@@ -45,13 +45,13 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
         env:
           POSTGRES_USER: zimservice
           POSTGRES_PASSWORD: zimservice
           POSTGRES_DB: zimservice
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # `VERSION` build-arg → build.rs stamps ZIMSERVICE_VERSION → /health
       # reports the release tag (empty on non-release triggers → the
       # Cargo.toml version fallback).
@@ -206,7 +206,7 @@ jobs:
   publish-forgejo:
     needs: [test, should-push]
     if: github.server_url != 'https://github.com' && needs.should-push.outputs.should_push == 'true'
-    uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@main
+    uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@efab7e124a72d628e440969535952b1d08ee090e # main
     with:
       PUSH: ${{ needs.should-push.outputs.should_push }}
       # Stamp the binary with the release tag (this job only runs on a
@@ -224,7 +224,7 @@ jobs:
   publish-gchr:
     needs: [test, should-push]
     if: github.server_url == 'https://github.com' && needs.should-push.outputs.should_push == 'true'
-    uses: l3tum/reusable-workflows/.github/workflows/publish-gchr.yml@main
+    uses: l3tum/reusable-workflows/.github/workflows/publish-gchr.yml@efab7e124a72d628e440969535952b1d08ee090e # main
     with:
       PUSH: ${{ needs.should-push.outputs.should_push }}
       BUILD_ARGS_JSON: '{"VERSION": "${{ github.ref_name }}"}'
