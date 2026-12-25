@@ -366,8 +366,11 @@ jobs:
           set -euo pipefail
           zim_dir=$(mktemp -d)
           log=$(mktemp)
-          # Never leave a server behind if an assertion below fails.
-          trap '[ -n "${SERVER_PID:-}" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$zim_dir" "$log" "$log.re"; true' EXIT
+          # Never leave a server behind if an assertion below fails. Cleanup
+          # must not override the step result: after a successful `wait`, the
+          # recorded PID is already gone, and a failing `kill` under `set -e`
+          # otherwise turns a verified shutdown into exit code 1.
+          trap 'if [ -n "${SERVER_PID:-}" ]; then kill -9 "$SERVER_PID" 2>/dev/null || true; fi; rm -rf "$zim_dir" "$log" "$log.re" || true' EXIT
           ZIM_DIR="$zim_dir" \
           DATABASE_URL=postgres://zimservice:zimservice@postgres:5432/zimservice \
           ZIMSERVICE_REQUIRE_DB=1 \
